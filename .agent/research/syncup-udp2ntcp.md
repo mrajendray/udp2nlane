@@ -123,3 +123,40 @@ Reading: udp2ntcp wins single-stream download (463 vs 381) and loaded latency; p
 4. Is it reasonable to stop here and use udp2ntcp for download and latency, per-flow lanes for upload, or must one tool do both?
 5. Test design for the evening peak (19:00-22:00): which comparisons and how many alternating rounds?
 6. Lane-death re-queue is still unverified (a deterministic fault-injection flag, e.g. kill lane 0 after N packets, is the planned way).
+
+---
+
+# Update 3 (14:50): v0.0.5, v0.0.6 and the alternating results
+
+## v0.0.5 against 4 per-flow lanes (alternating, 13:18-13:48, 36 runs each, medians [Q1-Q3], Mbps up/down)
+| | 1 str up | 1 str down | 8 str up | 8 str down | ping8 p50 (worst) | relay CPU |
+|---|---|---|---|---|---|---|
+| 4 per-flow lanes | 294 [248-416] | 442 [370-455] | 462 [460-464] | 484 | 39/50 (199/225) | 48% |
+| udp2ntcp v0.0.5 (`-lowat 65536 -fast 150 -batch 32 -hedge 1`) | **406 [369-412]** | **459 [455-464]** | 403 [376-415] | 462 | **24/40 (83/117)** | **37%** |
+Counters: tail drops 0, late 0, skipped 0 on both ends in all 36 runs. v0.0.5 = backpressure instead of tail drop (a full lane queue makes the UDP reader wait; the kernel UDP buffer, 1 MB, is the only place packets are lost), default wait 500 ms (never skip), late and duplicate frames dropped at the receiver, fresh session expects sequence 0, queue 256, `-kill-lane0-after N` (lane-death re-queue verified: 50,000 packets, drops 0, skipped 0, late 0).
+
+## v0.0.6 (three switchable features) built and tested
+- `-soft-qlen`: lane score = queued frames + kernel backlog (notsent_bytes/1400, offset 144) + congestion-state penalty; no hard skip except a running RTO.
+- `-parity N`: one XOR frame per N data frames (len bit 14, seq = block base); the receiver keeps a running XOR per block and rebuilds the single missing frame at once. Cost 1/N extra traffic.
+- `-replay-on-recovery`: when a lane enters TCP recovery or `tcpi_lost` rises (offset 32; 25 ms cooldown), copies of its last up to 32 frames (`tcpi_unacked`, offset 24) go to the best other lane.
+- Netns test (20 ms RTT, 0.3% loss each way, 30,000 packets/s, 4 BBR lanes, 240,000 packets, nothing reordered, 99.9% delivered): delay p99 / packets over 100 ms: baseline 72.8 ms / 179, parity 4 61.6 / 2 (+25% traffic), replay 53.8 / 47 (+2%), soft-qlen 70.6 / 51, all three 59.2 / 14. A 1 s maximum delay remained in every variant.
+
+## v0.0.5 alternating with each v0.0.6 feature on the real link (14:03-14:44, off-peak, 3 repeats per setup, medians [Q1-Q3], Mbps up/down)
+| setup | n | 1 str up | 1 str down | 8 str up | 8 str down | ping8 p50 up/down | relay CPU |
+|---|---|---|---|---|---|---|---|
+| v0.0.5 (4 occurrences) | 48 | 422 [414-432] | 456 [452-465] | 419 [417-427] | 461 [454-463] | 28/41 | 39% |
+| v0.0.6 `-soft-qlen` | 12 | 439 [417-445] | 423 [414-472] | 418 [411-429] | 463 [449-471] | 30/31 | 38% |
+| v0.0.6 `-replay-on-recovery` | 12 | 414 [373-437] | 450 [447-451] | 411 [399-422] | 459 [450-464] | 27/38 | 39% |
+| v0.0.6 `-parity 8` | 12 | 354 [344-364] | 416 [410-416] | 337 [336-346] | 406 [391-413] | 22/39 | 35% |
+| 4 per-flow lanes (control, 1 occurrence) | 12 | 415 [279-429] | 450 [437-466] | 452 [417-454] | 483 [463-486] | 37/50 | 51% |
+Counters (sums over all runs): replay: 199,931 frames replayed, 113,990 late-dropped, 85,941 duplicates dropped; parity 8: 925,450 parity frames, 575,718 "recoveries" (mostly speculative: the original arrived afterwards), 484,567 late-dropped; soft-qlen and base: all zero.
+
+## Reading
+v0.0.5 is as good as or better than per-flow lanes on single streams and latency, and within ~7% of it on 8-stream upload (419 vs 452). None of the v0.0.6 features beats v0.0.5 off-peak; parity 8 is clearly worse; replay sends a lot of redundant data for no gain; soft-qlen is neutral. Untested: evening peak (19:00-22:00), where uplink loss is much more frequent and these features might matter.
+
+## Questions for the review
+1. Is the verdict "freeze v0.0.5, shelve the v0.0.6 features, test them once at peak" right, or is there a flaw in how the features were implemented or tested (please read `src/main.rs`)?
+2. What explains the remaining 7% 8-stream upload gap to per-flow lanes, and is it worth closing (6/8 lanes, lowat 32K, per-lane sequence groups)?
+3. Design for the evening-peak test: comparisons, repeats, thresholds.
+4. Is the tool worth maintaining vs per-flow lanes + tuned buffers (+ CAKE)? What would make it clearly better?
+5. Any bugs, races or protocol risks in the code that we should fix before relying on it (lane death, session resync, parity/replay interaction, memory growth)?
