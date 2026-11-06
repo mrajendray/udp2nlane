@@ -45,3 +45,15 @@ Same protocol and flags as the Go prototype (they interoperate: Go client with R
 ring of 8192 slots (no hash map); no garbage collector. Built with `cargo build --release` (lto, panic=abort). Reason for the port: removing the
 Go runtime (GC pauses, scheduler) from the packet path; the lab runs both builds on identical setups (matrices `u2n` and `u2nrs`).
 Bug found while testing: session creation must be under one lock, otherwise lanes that connect at the same moment each create their own session.
+
+## Feedback from the reviewer, 2026-11-06 (implemented in the Rust build behind switches)
+| Suggestion | Switch | Notes |
+|---|---|---|
+| Lane health from TCP_INFO: penalty after new retransmits, skip lanes in RTO recovery | `-health 1` | polled every 25 ms; score = queued frames + penalty (8, halves every 25 ms) |
+| Adaptive reorder wait from the RTT spread between lanes | `-adaptive 1 -waitmin 5ms -wait 15ms` | wait = 2 ms + 1.5 x spread, clamped to [waitmin, wait] |
+| Small-packet fast path: no sequence number, no reorder wait, front of the least loaded lane | `-fast 150` | flag in bit 15 of the length field (not understood by the Go build) |
+| Hedged copies of small packets on two lanes | `-hedge 1` | WireGuard's replay window drops the second copy |
+| recvmmsg / sendmmsg batching, no global send lock | `-batch 32` | send state is lock-free now (atomic sequence counter) |
+| Lane count 4, lowat 128 KB, queue 8-10 | `-lowat 131072 -queue 10` | configuration only |
+Not taken as written: "queue of 10 ms = 10-15 frames". At 120 Mbps per lane, 10 ms is about 150 KB, roughly 100 frames; the 16-frame queue is only about 1.5 ms. The standing delay is more likely the kernel's unsent bytes (lowat 64 KB is about 4 ms at 120 Mbps), the reorder wait, and BBR's own in-flight queue.
+Lab matrix `u2nx` runs the features one at a time (baseline, +fast, +hedge, +adaptive wait, +health, +batching) on 4 lanes, then 8 and 16 lanes.
