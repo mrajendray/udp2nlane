@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter, Interest};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, Interest};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{lookup_host, TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Mutex as TMutex, Notify};
@@ -49,6 +49,8 @@ struct Cfg {
     health: bool,       // lane health from TCP_INFO: penalty after retransmits, skip lanes in RTO recovery
     batch: usize,       // recvmmsg/sendmmsg batch size (1 = off)
     qdelay: Duration,   // per-lane queue limit as a time budget at the lane's pacing rate (0 = fixed -queue frames); -queue is then the floor
+    qmax: usize,        // ceiling for the time-budget queue limit, in frames
+    poll: Duration,     // how often TCP_INFO is read
 }
 
 fn dur(s: &str) -> Duration {
@@ -64,7 +66,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 8, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 4 << 20, queue: 16, wait: Duration::from_millis(30), stats: Duration::from_secs(10),
-        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO };
+        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25) };
     let mut i = 0;
     while i < args.len() {
         let k = args[i].trim_start_matches('-').to_string();
@@ -90,6 +92,8 @@ fn parse(args: &[String]) -> Cfg {
             "waitmin" => c.waitmin = dur(&v),
             "health" => c.health = v == "1",
             "qdelay" => c.qdelay = dur(&v),
+            "qmax" => c.qmax = v.parse().unwrap_or(1024),
+            "poll" => c.poll = dur(&v),
             "batch" => c.batch = v.parse::<usize>().unwrap_or(1).clamp(1, 64),
             _ => {
                 eprintln!("unknown flag -{k}");
@@ -143,7 +147,8 @@ struct Lane {
     ntx: mpsc::UnboundedSender<Vec<u8>>,  // normal frames
     ftx: mpsc::UnboundedSender<Vec<u8>>,  // fast-path frames (served first)
     rxs: TMutex<(mpsc::UnboundedReceiver<Vec<u8>>, mpsc::UnboundedReceiver<Vec<u8>>)>, // held by the lane's current writer
-    qlen: AtomicUsize, // frames queued or being written
+    qlen: AtomicUsize, // frames queued or being written (counted until the kernel has accepted them)
+    pending: Mutex<Vec<Vec<u8>>>, // the batch the writer is putting into the socket (re-queued if the lane dies)
     kick: Notify,
     gen: AtomicU64,
     fd: AtomicI32,
@@ -162,7 +167,7 @@ impl Lane {
     fn new(idx: usize, fpool: FramePool) -> Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
-        Lane { idx, fpool, alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), kick: Notify::new(),
+        Lane { idx, fpool, alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
             gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
@@ -174,6 +179,7 @@ struct Reorder {
     slots: Vec<Option<Vec<u8>>>,
     held: usize,
     oldest: Instant,
+    at: Vec<Instant>, // arrival time per slot
     pool: Vec<Vec<u8>>, // recycled payload buffers (no allocation per received packet in steady state)
 }
 
@@ -224,7 +230,7 @@ impl Session {
     /// every 25 ms: read TCP_INFO of each live lane; penalty after new retransmits, skip lanes in RTO recovery, adaptive reorder wait
     async fn poll_lanes(self: Arc<Self>) {
         loop {
-            sleep(Duration::from_millis(25)).await;
+            sleep(self.cfg.poll).await;
             let (mut lo, mut hi, mut n) = (u32::MAX, 0u32, 0);
             for l in &self.lanes {
                 let fd = l.fd.load(Relaxed);
@@ -238,19 +244,25 @@ impl Session {
                     continue;
                 }
                 let u32at = |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-                let (retransmits, rtt, total) = (buf[2], u32at(68), u32at(100));
+                let (ca, retransmits, rtt, total) = (buf[1], buf[2], u32at(68), u32at(100)); // tcpi_ca_state: 0 open, 1 disorder, 2 cwr, 3 recovery, 4 loss
                 let prev = l.last_retrans.swap(total, Relaxed);
-                let mut pen = l.pen.load(Relaxed) / 2; // decays by half every 25 ms
+                let old = l.pen.load(Relaxed);
+                let mut pen = if self.cfg.poll < Duration::from_millis(12) { old * 4 / 5 } else { old / 2 }; // decay per poll
                 if total != prev {
                     pen = 8; // new retransmissions on this lane
                 }
+                if ca >= 3 {
+                    pen = pen.max(16); // fast recovery or RTO loss: the lane is head-of-line blocked
+                } else if ca >= 1 {
+                    pen = pen.max(4);
+                }
                 l.pen.store(pen, Relaxed);
-                l.rto.store(retransmits > 0, Relaxed);
+                l.rto.store(retransmits > 0 || ca >= 3, Relaxed);
                 l.rtt_us.store(rtt, Relaxed);
                 if !self.cfg.qdelay.is_zero() && len >= 112 {
                     let pacing = u64::from_ne_bytes([buf[104], buf[105], buf[106], buf[107], buf[108], buf[109], buf[110], buf[111]]); // bytes per second
                     let frames = (pacing as f64 * self.cfg.qdelay.as_secs_f64() / 1400.0) as usize;
-                    l.cap.store(frames.clamp(self.cfg.queue, 1024), Relaxed);
+                    l.cap.store(frames.clamp(self.cfg.queue, self.cfg.qmax.max(self.cfg.queue)), Relaxed);
                 }
                 if rtt > 0 {
                     lo = lo.min(rtt);
@@ -270,31 +282,61 @@ impl Session {
     fn pick(&self, not: Option<usize>, fast: bool) -> Option<&Arc<Lane>> {
         let n = self.lanes.len();
         let start = self.rr.fetch_add(1, Relaxed) % n;
-        let mut best: Option<&Arc<Lane>> = None;
-        let mut bs = usize::MAX;
-        for k in 0..n {
-            let l = &self.lanes[(start + k) % n];
-            if !l.alive.load(Relaxed) || Some(l.idx) == not {
-                continue;
+        for pass in 0..2 {
+            let mut best: Option<&Arc<Lane>> = None;
+            let mut bs = usize::MAX;
+            for k in 0..n {
+                let l = &self.lanes[(start + k) % n];
+                if !l.alive.load(Relaxed) || Some(l.idx) == not {
+                    continue;
+                }
+                if self.cfg.health && pass == 0 && l.rto.load(Relaxed) {
+                    self.skipped_rto.fetch_add(1, Relaxed);
+                    continue;
+                }
+                let q = l.qlen.load(Relaxed);
+                if !fast && q >= l.cap.load(Relaxed) {
+                    continue;
+                }
+                let score = q + if self.cfg.health { l.pen.load(Relaxed) } else { 0 };
+                if score < bs {
+                    best = Some(l);
+                    bs = score;
+                    if score == 0 {
+                        break;
+                    }
+                }
             }
-            if self.cfg.health && l.rto.load(Relaxed) {
-                self.skipped_rto.fetch_add(1, Relaxed);
-                continue;
+            if best.is_some() || !self.cfg.health {
+                return best;
             }
-            let q = l.qlen.load(Relaxed);
-            if !fast && q >= l.cap.load(Relaxed) {
-                continue;
+            // every lane is flagged (recovery / RTO): use the least loaded one anyway instead of dropping
+        }
+        None
+    }
+
+    /// frames that never reached the kernel of a lane that ended go to the other live lanes (their sequence numbers are taken,
+    /// so the receiver would otherwise wait for them until the reorder timeout)
+    async fn requeue(&self, l: &Lane) {
+        let mut frames: Vec<Vec<u8>> = std::mem::take(&mut *l.pending.lock().unwrap());
+        {
+            let mut g = l.rxs.lock().await;
+            while let Ok(f) = g.1.try_recv() {
+                frames.push(f);
             }
-            let score = q + if self.cfg.health { l.pen.load(Relaxed) } else { 0 };
-            if score < bs {
-                best = Some(l);
-                bs = score;
-                if score == 0 {
-                    break;
+            while let Ok(f) = g.0.try_recv() {
+                frames.push(f);
+            }
+        }
+        l.qlen.store(0, Relaxed);
+        for fr in frames {
+            match self.pick(Some(l.idx), true) {
+                Some(o) => Self::enqueue(o, fr, false),
+                None => {
+                    self.drops.fetch_add(1, Relaxed);
                 }
             }
         }
-        best
     }
 
     fn frame(&self) -> Vec<u8> {
@@ -424,7 +466,8 @@ impl Session {
 
     /// the task that owns the reorder buffer: lane readers send (seq, payload) here; it restores the order and delivers
     async fn reorder_task(self: Arc<Self>, mut rx: mpsc::Receiver<(u32, Vec<u8>)>) {
-        let mut rb = Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: Instant::now(), pool: Vec::new() };
+        let now0 = Instant::now();
+        let mut rb = Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; HOLD_SLOTS], pool: Vec::new() };
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -476,8 +519,9 @@ impl Session {
                 if rb.slots[i].is_none() {
                     rb.held += 1;
                 }
+                rb.at[i] = Instant::now();
                 if rb.held == 1 {
-                    rb.oldest = Instant::now();
+                    rb.oldest = rb.at[i];
                 }
                 rb.slots[i] = Some(p);
                 self.reordered.fetch_add(1, Relaxed);
@@ -505,7 +549,14 @@ impl Session {
             }
         }
         if rb.held > 0 {
-            rb.oldest = Instant::now();
+            // the packets still waiting have been waiting since they arrived, not since now
+            for d in 0..HOLD_SLOTS {
+                let i = (rb.next.wrapping_add(d as u32) as usize) & (HOLD_SLOTS - 1);
+                if rb.slots[i].is_some() {
+                    rb.oldest = rb.at[i];
+                    break;
+                }
+            }
         }
     }
 
@@ -624,56 +675,76 @@ async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) 
     }
 }
 
-async fn writer(mut w: BufWriter<OwnedWriteHalf>, l: Arc<Lane>) {
+async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>) {
     let mut g = l.rxs.lock().await; // one writer per lane at a time
     let (nrx, frx) = &mut *g;
+    let mut buf: Vec<u8> = Vec::with_capacity(32768);
     loop {
-        let fr = if let Ok(f) = frx.try_recv() {
+        // the first frame (waiting for it if the lane is idle), fast-path frames first
+        let first = if let Ok(f) = frx.try_recv() {
             f
         } else if let Ok(f) = nrx.try_recv() {
             f
         } else {
-            if w.flush().await.is_err() {
-                return;
-            }
             tokio::select! {
                 biased;
                 f = frx.recv() => match f { Some(f) => f, None => return },
                 n = nrx.recv() => match n { Some(n) => n, None => return },
             }
         };
-        if w.write_all(&fr).await.is_err() {
+        let mut batch = std::mem::take(&mut *l.pending.lock().unwrap());
+        batch.clear();
+        buf.clear();
+        buf.extend_from_slice(&first);
+        batch.push(first);
+        while buf.len() < 14000 {
+            let f = if let Ok(f) = frx.try_recv() {
+                f
+            } else if let Ok(f) = nrx.try_recv() {
+                f
+            } else {
+                break;
+            };
+            buf.extend_from_slice(&f);
+            batch.push(f);
+        }
+        let count = batch.len();
+        *l.pending.lock().unwrap() = batch; // kept here while the write is in progress, so a dying lane can hand them over
+        if w.write_all(&buf).await.is_err() {
             return;
         }
-        l.qlen.fetch_sub(1, Relaxed);
-        l.tx_pk.fetch_add(1, Relaxed);
-        let mut pool = l.fpool.lock().unwrap();
-        if pool.len() < 8192 {
-            pool.push(fr);
+        // only now are they in the kernel socket
+        l.qlen.fetch_sub(count, Relaxed);
+        l.tx_pk.fetch_add(count as u64, Relaxed);
+        let mut done = std::mem::take(&mut *l.pending.lock().unwrap());
+        {
+            let mut pool = l.fpool.lock().unwrap();
+            for fr in done.drain(..) {
+                if pool.len() < 8192 {
+                    pool.push(fr);
+                }
+            }
         }
+        *l.pending.lock().unwrap() = done;
     }
 }
 
 async fn run_lane(s: Arc<Session>, l: Arc<Lane>, stream: TcpStream) {
     l.kick.notify_waiters(); // end a previous connection of this lane
     let my = l.gen.fetch_add(1, Relaxed) + 1;
-    {
-        let mut g = l.rxs.lock().await; // waits for the previous writer to stop
-        while g.0.try_recv().is_ok() {}
-        while g.1.try_recv().is_ok() {}
-    }
-    l.qlen.store(0, Relaxed);
+    s.requeue(&l).await; // frames left by a previous connection of this lane go to the other lanes
     l.alive.store(true, Relaxed);
     l.fd.store(stream.as_raw_fd(), Relaxed);
     l.pen.store(0, Relaxed);
     l.rto.store(false, Relaxed);
     let (r, w) = stream.into_split();
     let rd = reader(BufReader::with_capacity(64 << 10, r), s.clone(), l.clone());
-    let wr = writer(BufWriter::with_capacity(64 << 10, w), l.clone());
+    let wr = writer(w, l.clone());
     tokio::select! { _ = rd => {}, _ = wr => {}, _ = l.kick.notified() => {} }
     if l.gen.load(Relaxed) == my {
         l.alive.store(false, Relaxed);
         l.fd.store(-1, Relaxed);
+        s.requeue(&l).await;
     }
 }
 
