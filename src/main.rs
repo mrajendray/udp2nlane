@@ -285,13 +285,14 @@ impl Lane {
 }
 
 /// the -rate-auto law (kbit/s in, kbit/s out): share = retransmitted bytes in % of sent bytes over the last second
-fn auto_next(cur: u64, share: f64, target: f64, binding: f64, min: u64, max: u64) -> u64 {
+/// `clean_run` = consecutive clean steps so far: up to 9 the climb is 2% of MAX per step, from 10 it is 5%
+fn auto_next(cur: u64, share: f64, target: f64, binding: f64, min: u64, max: u64, clean_run: u32) -> u64 {
     let next = if share > 2.0 * target {
         (cur as f64 * 0.85) as u64
     } else if share > target {
         (cur as f64 * 0.97) as u64
     } else if share < target / 2.0 && binding > 0.2 {
-        cur + max * 10
+        cur + max * if clean_run >= 10 { 50 } else { 20 }
     } else {
         cur
     };
@@ -554,9 +555,10 @@ impl Session {
         let n = self.lanes.len();
         let mut prev = vec![(0u64, 0u64); n];
         let mut prev_blocked = 0u64;
+        let mut clean_run = 0u32;
         let t0 = Instant::now();
         loop {
-            sleep(Duration::from_secs(1)).await;
+            sleep(Duration::from_millis(500)).await;
             let (mut ds, mut dr, mut up) = (0u64, 0u64, 0);
             for (i, l) in self.lanes.iter().enumerate() {
                 if !l.alive.load(Relaxed) {
@@ -574,8 +576,11 @@ impl Session {
             let binding = (blocked - prev_blocked) as f64 / 1e9;
             prev_blocked = blocked;
             let cur = self.rate_kbit.load(Relaxed);
-            let share = if ds > 100_000 { dr as f64 / ds as f64 * 100.0 } else { f64::NAN };
-            let next = if up > 0 && share.is_finite() { auto_next(cur, share, self.cfg.loss_target, binding, min, max) } else { cur };
+            let share = if ds > 50_000 { dr as f64 / ds as f64 * 100.0 } else { f64::NAN };
+            let next = if up > 0 && share.is_finite() { auto_next(cur, share, self.cfg.loss_target, binding * 2.0, min, max, clean_run) } else { cur };
+            if share.is_finite() {
+                clean_run = if share <= self.cfg.loss_target { clean_run + 1 } else { 0 };
+            }
             if next != cur {
                 self.rate_kbit.store(next, Relaxed);
                 self.ra_changes.fetch_add(1, Relaxed);
@@ -2026,13 +2031,14 @@ mod tests {
     fn the_adaptive_rate_law() {
         // MIN 250, MAX 520 Mbit; target 0.5%
         let (min, max) = (250, 520);
-        assert_eq!(auto_next(520_000, 1.5, 0.5, 0.9, min, max), 442_000); // above 2 x target: x 0.85
-        assert_eq!(auto_next(500_000, 0.7, 0.5, 0.9, min, max), 485_000); // above target: x 0.97
-        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.5, min, max), 405_200); // clean and binding: + 1% of MAX
-        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.1, min, max), 400_000); // clean but not binding: hold
-        assert_eq!(auto_next(400_000, 0.4, 0.5, 0.9, min, max), 400_000); // between half target and target: hold
-        assert_eq!(auto_next(519_000, 0.0, 0.5, 1.0, min, max), 520_000); // clamp to MAX
-        assert_eq!(auto_next(255_000, 3.0, 0.5, 1.0, min, max), 250_000); // clamp to MIN
+        assert_eq!(auto_next(520_000, 1.5, 0.5, 0.9, min, max, 0), 442_000); // above 2 x target: x 0.85
+        assert_eq!(auto_next(500_000, 0.7, 0.5, 0.9, min, max, 0), 485_000); // above target: x 0.97
+        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.5, min, max, 0), 410_400); // clean and binding: + 2% of MAX
+        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.5, min, max, 10), 426_000); // after 10 clean steps: + 5% of MAX
+        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.1, min, max, 0), 400_000); // clean but not binding: hold
+        assert_eq!(auto_next(400_000, 0.4, 0.5, 0.9, min, max, 0), 400_000); // between half target and target: hold
+        assert_eq!(auto_next(519_000, 0.0, 0.5, 1.0, min, max, 0), 520_000); // clamp to MAX
+        assert_eq!(auto_next(255_000, 3.0, 0.5, 1.0, min, max, 0), 250_000); // clamp to MIN
     }
 
     #[test]
