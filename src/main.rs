@@ -56,6 +56,7 @@ struct Cfg {
     session_idle: Duration, // server: a session with no live lane and no traffic for this long is removed
     testrest: Option<(usize, i64, i64)>, // test only: -test-rest K:FROM_MS:TO_MS: lane K gets no frames (fast path included) between those times after the first datagram
     intake: Duration,   // -intake-delay MS: user-space intake queue with CoDel (target = this value, interval 100 ms); zero = off
+    lane_rest: bool,    // -lane-rest 1: track each lane's BBR min-RTT timer (TCP_CC_INFO) and rest the lane across its expiry, one lane at a time
     lossless: bool,     // -lossless 1: keep written frames per lane until the kernel reports them acknowledged; a dying lane re-sends them on the others
     kill_rst: bool,     // test only: -kill-lane0-after closes with a reset (linger 0) instead of a clean shutdown
     epoch: bool,        // -epoch 1 (both ends): magic U2N2, server nonce, server epoch in the answer; the client resets once when the epoch changes
@@ -80,7 +81,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, lossless: false, kill_rst: false, epoch: false, seq_start: 0, rate_auto: None, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
+        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, lane_rest: false, lossless: false, kill_rst: false, epoch: false, seq_start: 0, rate_auto: None, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
     let mut udp_set = false;
     while i < args.len() {
@@ -128,6 +129,7 @@ fn parse(args: &[String]) -> Cfg {
                 }
             }
             "loss-target" => c.loss_target = v.parse().unwrap_or(0.5),
+            "lane-rest" => c.lane_rest = v == "1",
             "lossless" => c.lossless = v == "1",
             "test-kill-rst" => c.kill_rst = v == "1",
             "epoch" => c.epoch = v == "1",
@@ -241,6 +243,12 @@ struct Lane {
     wb: AtomicU64,
     ring: Mutex<VecDeque<(u64, Vec<u8>)>>, // lossless: (cumulative end offset on this connection, frame) for written data frames not yet acknowledged
     woff: AtomicU64,
+    cc_min: AtomicU32, // last bbr_min_rtt seen (us); a change = the lane's 10 s timer restarted
+    stamp: AtomicI64,  // time of that restart (0 = unknown)
+    resting: AtomicBool,
+    rest_t0: AtomicI64,
+    rest_rel: AtomicI64, // time of the last release, 0 = already judged
+    rest_ep: AtomicU64,  // collapse episodes at release
     d_bsent: AtomicU64, d_bretx: AtomicU64, // tcp_info bytes_sent / bytes_retrans (cumulative per socket)
     d_busy: AtomicU64, d_rwnd: AtomicU64, d_sndl: AtomicU64, d_dr: AtomicU64, d_pr: AtomicU64, d_cw: AtomicU64, // tcp_info snapshots: busy / rwnd-limited / sndbuf-limited ms, delivery and pacing rate (B/s), cwnd
     rx_pk: AtomicU64,
@@ -253,7 +261,7 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
 
@@ -361,6 +369,10 @@ struct Session {
     ra_min: AtomicU64,
     ra_max: AtomicU64,
     ra_changes: AtomicU64,
+    rests: AtomicU64,
+    rest_ok: AtomicU64,
+    rest_bad: AtomicU64,
+    rest_ms: AtomicU64,
     iq: Mutex<VecDeque<(i64, Vec<u8>)>>, // intake queue: (arrival ns, datagram)
     iq_bytes: AtomicUsize,
     iq_wake: Notify,
@@ -403,7 +415,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -500,6 +512,47 @@ impl Session {
         }
     }
 
+    /// -lane-rest: BBR drops a lane to 4 packets for ~200 ms when its min-RTT is 10 s old, unless the connection is idle at that moment.
+    /// The timer is observable: tcp_bbr_info.bbr_min_rtt (TCP_CC_INFO, optname 26) changes whenever it restarts. A lane rests from
+    /// stamp + 10 s - 80 ms until it is drained (nothing unacked or unsent) and past stamp + 10 s + 10 ms; at most 400 ms; one lane at a time.
+    fn lane_rest_step(&self, l: &Lane, fd: i32, now: i64, unacked: u32, notsent: u32) {
+        let mut cc = [0u8; 20];
+        let mut cl = cc.len() as u32;
+        let r = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, 26, cc.as_mut_ptr() as *mut libc::c_void, &mut cl) };
+        if r == 0 && cl >= 12 {
+            let min_rtt = u32::from_ne_bytes([cc[8], cc[9], cc[10], cc[11]]);
+            if min_rtt != l.cc_min.swap(min_rtt, Relaxed) || l.stamp.load(Relaxed) == 0 {
+                l.stamp.store(now, Relaxed);
+            }
+        }
+        let stamp = l.stamp.load(Relaxed);
+        const T: i64 = 10_000_000_000;
+        // judge the last rest 2 s after its release
+        let rel = l.rest_rel.load(Relaxed);
+        if rel != 0 && now - rel > 2_000_000_000 {
+            if l.cw4_episodes.load(Relaxed) > l.rest_ep.load(Relaxed) {
+                self.rest_bad.fetch_add(1, Relaxed);
+            } else {
+                self.rest_ok.fetch_add(1, Relaxed);
+            }
+            l.rest_rel.store(0, Relaxed);
+        }
+        if l.resting.load(Relaxed) {
+            let t0 = l.rest_t0.load(Relaxed);
+            let drained = unacked == 0 && notsent == 0;
+            if (drained && now >= stamp + T + 10_000_000) || now - t0 > 400_000_000 {
+                l.resting.store(false, Relaxed);
+                self.rest_ms.fetch_add(((now - t0) / 1_000_000) as u64, Relaxed);
+                l.rest_rel.store(now, Relaxed);
+                l.rest_ep.store(l.cw4_episodes.load(Relaxed), Relaxed);
+            }
+        } else if stamp != 0 && now >= stamp + T - 80_000_000 && now < stamp + T + 300_000_000 && !self.lanes.iter().any(|o| o.resting.load(Relaxed)) {
+            l.resting.store(true, Relaxed);
+            l.rest_t0.store(now, Relaxed);
+            self.rests.fetch_add(1, Relaxed);
+        }
+    }
+
     /// reader side of the intake: fast-path datagrams go straight out; the rest wait in the queue (never blocks the reader)
     async fn intake(&self, p: &[u8]) {
         if self.cfg.intake.is_zero() || p.len() > MAX_DATAGRAM || (self.cfg.fast > 0 && p.len() <= self.cfg.fast) {
@@ -575,6 +628,7 @@ impl Session {
                         let t0 = self.first_tx.load(Relaxed);
                         eprintln!("cwnd4 lane={} start={:.2}s dur={}ms", l.idx, (since - t0) as f64 / 1e9, (now - since) / 1_000_000);
                         l.cw4_since.store(0, Relaxed);
+                        l.stamp.store(now, Relaxed);
                     }
                     let pc = l.ca_prev.load(Relaxed);
                     if ca == 4 && pc != 4 {
@@ -584,6 +638,10 @@ impl Session {
                         l.recov_entries.fetch_add(1, Relaxed);
                     }
                     l.ca_prev.store(ca, Relaxed);
+                    if self.cfg.lane_rest && self.cfg.cc == "bbr" {
+                        let notsent = if len >= 148 { u32at(144) } else { 0 };
+                        self.lane_rest_step(l, fd, now, unacked, notsent);
+                    }
                 }
                 l.last_retrans.store(total, Relaxed);
                 l.rtt_us.store(rtt, Relaxed);
@@ -629,7 +687,7 @@ impl Session {
         let mut bs = usize::MAX;
         for k in 0..n {
             let l = &self.lanes[(start + k) % n];
-            if !l.alive.load(Relaxed) || Some(l.idx) == not {
+            if !l.alive.load(Relaxed) || Some(l.idx) == not || l.resting.load(Relaxed) {
                 continue;
             }
             if let Some((k, from, to)) = self.cfg.testrest {
@@ -1537,8 +1595,8 @@ fn print_stats(name: &str, s: &Session) {
         rbytes += b;
     }
     let hist: Vec<String> = s.hold_hist.iter().map(|h| h.load(Relaxed).to_string()).collect();
-    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} wait={}ms oversize={} hold_hist={} hold_max_ms={:.1} overflow={} rate_blocked_ms={} iq_codel={} iq_cap={} iq_peak={} iq_hist={} rate_now={} rate_min={} rate_max={} rate_changes={} resets={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
-        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, s.iq_codel.load(Relaxed), s.iq_cap.load(Relaxed), s.iq_peak.load(Relaxed), s.iq_hist.iter().map(|h| h.load(Relaxed).to_string()).collect::<Vec<_>>().join(","), s.rate_kbit.load(Relaxed) / 1000, s.ra_min.load(Relaxed) / 1000, s.ra_max.load(Relaxed) / 1000, s.ra_changes.load(Relaxed), s.resets.load(Relaxed), rsegs, rbytes,
+    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} wait={}ms oversize={} hold_hist={} hold_max_ms={:.1} overflow={} rate_blocked_ms={} iq_codel={} iq_cap={} iq_peak={} iq_hist={} rate_now={} rate_min={} rate_max={} rate_changes={} resets={} rests={} rest_ok={} rest_bad={} rest_ms={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
+        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, s.iq_codel.load(Relaxed), s.iq_cap.load(Relaxed), s.iq_peak.load(Relaxed), s.iq_hist.iter().map(|h| h.load(Relaxed).to_string()).collect::<Vec<_>>().join(","), s.rate_kbit.load(Relaxed) / 1000, s.ra_min.load(Relaxed) / 1000, s.ra_max.load(Relaxed) / 1000, s.ra_changes.load(Relaxed), s.resets.load(Relaxed), s.rests.load(Relaxed), s.rest_ok.load(Relaxed), s.rest_bad.load(Relaxed), s.rest_ms.load(Relaxed), rsegs, rbytes,
         s.lanes.iter().map(|l| l.cw4_episodes.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.cw4_longest_ns.load(Relaxed)).max().unwrap_or(0) as f64 / 1e6,
         s.lanes.iter().map(|l| l.loss_entries.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.recov_entries.load(Relaxed)).sum::<u64>());
     for l in &s.lanes {
