@@ -38,3 +38,10 @@ WireGuard on the client uses `Endpoint = 127.0.0.1:3400`. MTU: the frame adds 6 
 ## Status
 - Loopback test: 4 lanes, 20,000 datagrams, none lost, all in order. 1 lane with a 50-packet burst drops 4.5% (queue of 16 frames).
 - Next: lab runs over the real link (site-a to vps-a) with WireGuard on top, 1 and 8 streams, against per-flow lanes (matrix `u2n`).
+
+## Rust build (`udp2ntcp-rs`, binary `bin/udp2ntcp-rs`)
+Same protocol and flags as the Go prototype (they interoperate: Go client with Rust server and the reverse were tested on loopback,
+20,000 datagrams in order, none lost). tokio multi-thread runtime; options per socket via `setsockopt` before connect; the reorder buffer is a fixed
+ring of 8192 slots (no hash map); no garbage collector. Built with `cargo build --release` (lto, panic=abort). Reason for the port: removing the
+Go runtime (GC pauses, scheduler) from the packet path; the lab runs both builds on identical setups (matrices `u2n` and `u2nrs`).
+Bug found while testing: session creation must be under one lock, otherwise lanes that connect at the same moment each create their own session.
