@@ -56,6 +56,7 @@ struct Cfg {
     session_idle: Duration, // server: a session with no live lane and no traffic for this long is removed
     testrest: Option<(usize, i64, i64)>, // test only: -test-rest K:FROM_MS:TO_MS: lane K gets no frames (fast path included) between those times after the first datagram
     intake: Duration,   // -intake-delay MS: user-space intake queue with CoDel (target = this value, interval 100 ms); zero = off
+    redial: bool,       // -lane-redial 1 (client): a lane whose retransmitted share stays far above the others' is closed with a reset and dialled again from a new source port
     lane_rest: bool,    // -lane-rest 1: track each lane's BBR min-RTT timer (TCP_CC_INFO) and rest the lane across its expiry, one lane at a time
     lossless: bool,     // -lossless 1: keep written frames per lane until the kernel reports them acknowledged; a dying lane re-sends them on the others
     kill_rst: bool,     // test only: -kill-lane0-after closes with a reset (linger 0) instead of a clean shutdown
@@ -81,7 +82,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, lane_rest: false, lossless: false, kill_rst: false, epoch: false, seq_start: 0, rate_auto: None, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
+        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, redial: false, lane_rest: false, lossless: false, kill_rst: false, epoch: false, seq_start: 0, rate_auto: None, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
     let mut udp_set = false;
     while i < args.len() {
@@ -129,6 +130,7 @@ fn parse(args: &[String]) -> Cfg {
                 }
             }
             "loss-target" => c.loss_target = v.parse().unwrap_or(0.5),
+            "lane-redial" => c.redial = v == "1",
             "lane-rest" => c.lane_rest = v == "1",
             "lossless" => c.lossless = v == "1",
             "test-kill-rst" => c.kill_rst = v == "1",
@@ -249,6 +251,7 @@ struct Lane {
     rest_t0: AtomicI64,
     rest_rel: AtomicI64, // time of the last release, 0 = already judged
     rest_ep: AtomicU64,  // collapse episodes at release
+    lport: AtomicU64, // local TCP port of the current connection
     d_ua: AtomicU64, d_ca: AtomicU64, d_ns: AtomicU64, // tcp_info snapshots: unacked packets, congestion-avoidance state, unsent bytes
     d_bsent: AtomicU64, d_bretx: AtomicU64, // tcp_info bytes_sent / bytes_retrans (cumulative per socket)
     d_busy: AtomicU64, d_rwnd: AtomicU64, d_sndl: AtomicU64, d_dr: AtomicU64, d_pr: AtomicU64, d_cw: AtomicU64, // tcp_info snapshots: busy / rwnd-limited / sndbuf-limited ms, delivery and pacing rate (B/s), cwnd
@@ -262,7 +265,7 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
 
@@ -370,6 +373,7 @@ struct Session {
     ra_min: AtomicU64,
     ra_max: AtomicU64,
     ra_changes: AtomicU64,
+    redials: AtomicU64,
     rests: AtomicU64,
     rest_ok: AtomicU64,
     rest_bad: AtomicU64,
@@ -416,7 +420,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -427,6 +431,11 @@ impl Session {
         {   // the poll task always runs now: it also keeps the lane-state counters
             let t = s.clone();
             let h = tokio::spawn(async move { t.poll_lanes().await });
+            s.tasks.lock().unwrap().push(h.abort_handle());
+        }
+        if s.cfg.redial && !connected {
+            let t = s.clone();
+            let h = tokio::spawn(async move { t.redial_loop().await });
             s.tasks.lock().unwrap().push(h.abort_handle());
         }
         if s.cfg.rate_auto.is_some() {
@@ -440,6 +449,84 @@ impl Session {
             s.tasks.lock().unwrap().push(h.abort_handle());
         }
         s
+    }
+
+    /// -lane-redial (client only): once per second per lane, the retransmitted share over the last 3 s (tcp_info bytes_retrans / bytes_sent deltas; a lane
+    /// that sent under 1 MB in the window is ignored). Weak = share > 1% and > 3 x the median of the other lanes, twice in a row. Action: close that lane
+    /// with a reset (the connect loop dials it again from a new source port; -lossless re-queues what it held). One lane at a time, 5 s cooldown per
+    /// lane, at most 10 re-dials per minute.
+    async fn redial_loop(self: Arc<Self>) {
+        let n = self.lanes.len();
+        let mut hist: Vec<VecDeque<(u64, u64)>> = vec![VecDeque::new(); n];
+        let mut strikes = vec![0u32; n];
+        let mut last_redial = vec![0i64; n];
+        let mut minute: VecDeque<i64> = VecDeque::new();
+        loop {
+            sleep(Duration::from_secs(1)).await;
+            let now = now_ns();
+            let mut share: Vec<Option<f64>> = vec![None; n];
+            for (i, l) in self.lanes.iter().enumerate() {
+                if !l.alive.load(Relaxed) {
+                    hist[i].clear();
+                    continue;
+                }
+                let cur = (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed));
+                if let Some(&(_, sb)) = hist[i].back() {
+                    if cur.1 < sb {
+                        hist[i].clear(); // a new connection: the counters restarted
+                    }
+                }
+                hist[i].push_back(cur);
+                while hist[i].len() > 4 {
+                    hist[i].pop_front();
+                }
+                if hist[i].len() >= 4 {
+                    let (r0, s0) = hist[i][0];
+                    let (ds, dr) = (cur.1.saturating_sub(s0), cur.0.saturating_sub(r0));
+                    if ds >= 1_000_000 {
+                        share[i] = Some(dr as f64 / ds as f64 * 100.0);
+                    }
+                }
+            }
+            let mut weak: Option<(usize, f64, f64)> = None;
+            for i in 0..n {
+                let Some(sh) = share[i] else { strikes[i] = 0; continue };
+                let mut others: Vec<f64> = (0..n).filter(|&j| j != i).filter_map(|j| share[j]).collect();
+                others.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = if others.is_empty() { 0.0 } else { others[others.len() / 2] };
+                if sh > 1.0 && sh > 3.0 * med {
+                    strikes[i] += 1;
+                    if strikes[i] >= 2 && weak.map(|w| sh > w.1).unwrap_or(true) {
+                        weak = Some((i, sh, med));
+                    }
+                } else {
+                    strikes[i] = 0;
+                }
+            }
+            eprintln!("lane_share {}", (0..n).map(|i| format!("L{}={}", i, share[i].map(|x| format!("{x:.2}%")).unwrap_or_else(|| "-".into()))).collect::<Vec<_>>().join(" "));
+            while minute.front().map(|&t| now - t > 60_000_000_000).unwrap_or(false) {
+                minute.pop_front();
+            }
+            if let Some((i, sh, med)) = weak {
+                if now - last_redial[i] > 5_000_000_000 && minute.len() < 10 {
+                    let l = &self.lanes[i];
+                    eprintln!("redial lane={} port={} share={:.2}% others_median={:.2}%", i, l.lport.load(Relaxed), sh, med);
+                    let lg = libc::linger { l_onoff: 1, l_linger: 0 };
+                    let fd = l.fd.load(Relaxed);
+                    if fd >= 0 {
+                        unsafe {
+                            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER, &lg as *const libc::linger as *const libc::c_void, std::mem::size_of::<libc::linger>() as u32);
+                        }
+                    }
+                    l.kick.notify_waiters();
+                    self.redials.fetch_add(1, Relaxed);
+                    last_redial[i] = now;
+                    minute.push_back(now);
+                    strikes[i] = 0;
+                    hist[i].clear();
+                }
+            }
+        }
     }
 
     /// -rate-auto: once per second, from the share of retransmitted bytes over all lanes (tcp_info bytes_retrans / bytes_sent):
@@ -1321,6 +1408,7 @@ async fn run_lane(s: Arc<Session>, l: Arc<Lane>, stream: TcpStream) {
     l.alive.store(true, Relaxed);
     l.room.notify_waiters();
     l.fd.store(stream.as_raw_fd(), Relaxed);
+    l.lport.store(stream.local_addr().map(|a| a.port() as u64).unwrap_or(0), Relaxed);
     let (r, w) = stream.into_split();
     let rd = reader(BufReader::with_capacity(64 << 10, r), s.clone(), l.clone());
     let wr = writer(w, l.clone(), s.clone(), s.cfg.kill0, s.cfg.testdrop);
@@ -1599,13 +1687,13 @@ fn print_stats(name: &str, s: &Session) {
         rbytes += b;
     }
     let hist: Vec<String> = s.hold_hist.iter().map(|h| h.load(Relaxed).to_string()).collect();
-    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} wait={}ms oversize={} hold_hist={} hold_max_ms={:.1} overflow={} rate_blocked_ms={} iq_codel={} iq_cap={} iq_peak={} iq_hist={} rate_now={} rate_min={} rate_max={} rate_changes={} resets={} rests={} rest_ok={} rest_bad={} rest_ms={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
-        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, s.iq_codel.load(Relaxed), s.iq_cap.load(Relaxed), s.iq_peak.load(Relaxed), s.iq_hist.iter().map(|h| h.load(Relaxed).to_string()).collect::<Vec<_>>().join(","), s.rate_kbit.load(Relaxed) / 1000, s.ra_min.load(Relaxed) / 1000, s.ra_max.load(Relaxed) / 1000, s.ra_changes.load(Relaxed), s.resets.load(Relaxed), s.rests.load(Relaxed), s.rest_ok.load(Relaxed), s.rest_bad.load(Relaxed), s.rest_ms.load(Relaxed), rsegs, rbytes,
+    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} wait={}ms oversize={} hold_hist={} hold_max_ms={:.1} overflow={} rate_blocked_ms={} iq_codel={} iq_cap={} iq_peak={} iq_hist={} rate_now={} rate_min={} rate_max={} rate_changes={} resets={} redials={} rests={} rest_ok={} rest_bad={} rest_ms={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
+        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, s.iq_codel.load(Relaxed), s.iq_cap.load(Relaxed), s.iq_peak.load(Relaxed), s.iq_hist.iter().map(|h| h.load(Relaxed).to_string()).collect::<Vec<_>>().join(","), s.rate_kbit.load(Relaxed) / 1000, s.ra_min.load(Relaxed) / 1000, s.ra_max.load(Relaxed) / 1000, s.ra_changes.load(Relaxed), s.resets.load(Relaxed), s.redials.load(Relaxed), s.rests.load(Relaxed), s.rest_ok.load(Relaxed), s.rest_bad.load(Relaxed), s.rest_ms.load(Relaxed), rsegs, rbytes,
         s.lanes.iter().map(|l| l.cw4_episodes.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.cw4_longest_ns.load(Relaxed)).max().unwrap_or(0) as f64 / 1e6,
         s.lanes.iter().map(|l| l.loss_entries.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.recov_entries.load(Relaxed)).sum::<u64>());
     for l in &s.lanes {
-        line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={} wr={} wb={} busy={} rwnd={} sndl={} dr={} pr={} cw={} ua={} ca={} ns={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
-            l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed), l.wr.load(Relaxed), l.wb.load(Relaxed), l.d_busy.load(Relaxed), l.d_rwnd.load(Relaxed), l.d_sndl.load(Relaxed), l.d_dr.load(Relaxed), l.d_pr.load(Relaxed), l.d_cw.load(Relaxed), l.d_ua.load(Relaxed), l.d_ca.load(Relaxed), l.d_ns.load(Relaxed));
+        line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={} wr={} wb={} busy={} rwnd={} sndl={} dr={} pr={} cw={} ua={} ca={} ns={} lp={} rb={} sb={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
+            l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed), l.wr.load(Relaxed), l.wb.load(Relaxed), l.d_busy.load(Relaxed), l.d_rwnd.load(Relaxed), l.d_sndl.load(Relaxed), l.d_dr.load(Relaxed), l.d_pr.load(Relaxed), l.d_cw.load(Relaxed), l.d_ua.load(Relaxed), l.d_ca.load(Relaxed), l.d_ns.load(Relaxed), l.lport.load(Relaxed), l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed));
     }
     eprintln!("{line}");
 }
