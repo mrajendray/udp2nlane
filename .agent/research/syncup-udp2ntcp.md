@@ -100,8 +100,13 @@ Single-stream download became stable: all six runs 460-475. Confirms: a skipped 
 | 4 per-flow lanes, tcp 64M / udp 1M / lowat 64K | 343 [294-416] | 359 [295-462] | **461 [429-466]** | **484** | 52/57 (194/256) | 50% |
 Per round (1 str up): queue 16 171, 298, 270 then 273, 199, 142; queue 128 430, 358, 355 then 249, 215, 134. The second round is lower for both, so the link degraded between rounds and the queue effect is not separable. The same build gave 1-stream upload 407 [383-442] in test D one hour earlier. Tail drops stay at ~0.2% of packets (12-15k per 24 runs) even with queue 128 and the 8 ms time budget.
 
-## F. Running now (ends ~13:22)
-`vs`: 4 per-flow lanes and udp2ntcp (never skip, queue 128) ALTERNATING inside one sweep, 3 setups each, so link drift hits both. Result to be added.
+## F. Fair comparison: per-flow lanes and udp2ntcp v0.0.4 alternating inside one sweep (12:48-13:18, 36 runs each)
+| | 1 str up | 1 str down | 8 str up | 8 str down | ping8 p50 (worst) | relay CPU | late / tail drops |
+|---|---|---|---|---|---|---|---|
+| 4 per-flow lanes (64M/1M/64K) | 297 [136-432] | 381 [350-452] | **456 [450-458]** | **484** | 36/48 (106/207) | 50% | - |
+| udp2ntcp v0.0.4, never skip, queue 128 | 205 [175-377] | **463 [457-469]** | 255 [226-336] | 467 | **19**/51 (**49**/140) | 34% | 650 / **47,902** |
+Per setup in order (1 str up | 1 str down | 8 str up | 8 str down): per-flow [297,432,95] [367,296,294] [452,442,450] [484,481,484]; udp2ntcp [180,172,205] [469,476,457] [256,255,236] [471,471,467]; per-flow [272,437,443] [350,427,452] [444,457,464] [486,487,471]; udp2ntcp [278,173,175] [449,461,466] [186,193,226] [467,466,464]; per-flow [136,386,82] [381,471,480] [470,458,456] [474,484,473]; udp2ntcp [386,402,377] [438,469,463] [395,336,358] [473,473,461].
+Reading: udp2ntcp wins single-stream download (463 vs 381) and loaded latency; per-flow wins upload (8 str 456 vs 255). The udp2ntcp upload deficit coincides with ~48,000 tail drops, so v0.0.5 (backpressure instead of drop) is the next measurement; one udp2ntcp round (the third) reached 386/402/377 and 395/336/358 on upload.
 
 ## G. What we now believe
 1. Download is solved in udp2ntcp: never skipping gives a steady 456-468 Mbps for one stream and ~465 for eight, better and steadier than per-flow (359 [295-462] for one stream).
