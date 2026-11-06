@@ -5,10 +5,10 @@
 //!
 //! Frame: len u16 | seq u32 | payload. Each datagram goes to the least loaded live lane; the receiver restores the order
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +52,10 @@ struct Cfg {
     qmax: usize,        // ceiling for the time-budget queue limit, in frames
     poll: Duration,     // how often TCP_INFO is read
     kill0: u64,         // test only: lane 0 closes its connection after writing this many frames (0 = off)
+    soft: bool,         // -soft-qlen: lane score = queued frames + kernel backlog (notsent bytes) + congestion-state penalty; never a hard skip
+    parity: usize,      // -parity N: one XOR parity frame per N data frames (N = 2, 4, 8 or 16; 0 = off)
+    testdrop: u64,      // test only: the writer silently skips every Nth data frame (simulates a frame lost on the wire)
+    replay: bool,       // -replay-on-recovery: when a lane enters TCP recovery, copies of its last frames go out on a healthy lane
 }
 
 fn dur(s: &str) -> Duration {
@@ -67,10 +71,19 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 8, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0 };
+        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, soft: false, parity: 0, replay: false, testdrop: 0 };
     let mut i = 0;
+    let mut poll_set = false;
     while i < args.len() {
         let k = args[i].trim_start_matches('-').to_string();
+        if k == "soft-qlen" || k == "replay-on-recovery" {
+            // boolean flags: bare, or with 0/1
+            let has_val = args.get(i + 1).map(|x| !x.starts_with('-')).unwrap_or(false);
+            let on = if has_val { args[i + 1] != "0" } else { true };
+            if k == "soft-qlen" { c.soft = on } else { c.replay = on }
+            i += if has_val { 2 } else { 1 };
+            continue;
+        }
         let v = args.get(i + 1).cloned().unwrap_or_default();
         match k.as_str() {
             "listen" => c.listen = v,
@@ -94,7 +107,12 @@ fn parse(args: &[String]) -> Cfg {
             "health" => c.health = v == "1",
             "qdelay" => c.qdelay = dur(&v),
             "qmax" => c.qmax = v.parse().unwrap_or(1024),
-            "poll" => c.poll = dur(&v),
+            "poll" => {
+                c.poll = dur(&v);
+                poll_set = true;
+            }
+            "parity" => c.parity = v.parse().unwrap_or(0),
+            "test-drop-every" => c.testdrop = v.parse().unwrap_or(0),
             "kill-lane0-after" => c.kill0 = v.parse().unwrap_or(0),
             "batch" => c.batch = v.parse::<usize>().unwrap_or(1).clamp(1, 64),
             _ => {
@@ -103,6 +121,9 @@ fn parse(args: &[String]) -> Cfg {
             }
         }
         i += 2;
+    }
+    if (c.soft || c.replay) && !poll_set {
+        c.poll = Duration::from_millis(5); // these features need a fresh view of the kernel state
     }
     c
 }
@@ -157,6 +178,13 @@ struct Lane {
     gen: AtomicU64,
     fd: AtomicI32,
     pen: AtomicUsize,      // scheduler penalty from lane health
+    kq: AtomicUsize,       // frames estimated to wait in the kernel socket (notsent bytes / 1400)
+    capen: AtomicUsize,    // congestion-state penalty (soft scoring)
+    rtofull: AtomicBool,   // a retransmission timeout is running on this lane
+    ca_prev: AtomicU8,
+    lost_prev: AtomicU32,
+    last_replay_ns: AtomicI64,
+    ring: Mutex<VecDeque<Vec<u8>>>, // the last data frames written to this lane (for replay)
     cap: AtomicUsize,      // queue limit in frames (dynamic with -qdelay)
     rto: AtomicBool,       // lane is in RTO recovery
     last_retrans: AtomicU32,
@@ -172,11 +200,33 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), kq: AtomicUsize::new(0), capen: AtomicUsize::new(0), rtofull: AtomicBool::new(false), ca_prev: AtomicU8::new(0), lost_prev: AtomicU32::new(0), last_replay_ns: AtomicI64::new(0), ring: Mutex::new(VecDeque::new()), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
 
 // ------------------------------------------------------------------ session
+enum Msg {
+    Data(u32, Vec<u8>),
+    Parity(u32, Vec<u8>), // base sequence of the block, XOR payload
+}
+
+/// receive-side bookkeeping for one parity block: which data frames arrived and the XOR of them
+struct RecvBlock {
+    base: u32,
+    valid: bool,
+    mask: u32,
+    acc: Vec<u8>,
+    parity: Option<Vec<u8>>,
+}
+
+struct ParityAcc {
+    count: usize,
+    base: u32,
+    max_len: usize,
+    bad: bool,
+    buf: Vec<u8>,
+}
+
 struct Reorder {
     next: u32,
     started: bool,
@@ -184,6 +234,7 @@ struct Reorder {
     held: usize,
     oldest: Instant,
     at: Vec<Instant>, // arrival time per slot
+    blocks: Vec<RecvBlock>, // parity blocks (empty without -parity)
     pool: Vec<Vec<u8>>, // recycled payload buffers (no allocation per received packet in steady state)
 }
 
@@ -205,7 +256,11 @@ struct Session {
     fast_tx: AtomicU64,
     fast_rx: AtomicU64,
     skipped_rto: AtomicU64,
-    rtx: mpsc::Sender<(u32, Vec<u8>)>, // lane readers -> the reorder task (it owns the reorder buffer: no lock)
+    pacc: Mutex<ParityAcc>,
+    parity_tx: AtomicU64,
+    parity_recovered: AtomicU64,
+    replayed: AtomicU64,
+    rtx: mpsc::Sender<Msg>, // lane readers -> the reorder task (it owns the reorder buffer: no lock)
     held: AtomicUsize,
     delivered: AtomicU64,
     late: AtomicU64,
@@ -219,16 +274,17 @@ impl Session {
     fn new(cfg: &Cfg, n: usize, udp: Arc<UdpSocket>, connected: bool) -> Arc<Session> {
         let fpool: FramePool = Arc::new(Mutex::new(Vec::new()));
         let room = Arc::new(Notify::new());
-        let (rtx, rrx) = mpsc::channel::<(u32, Vec<u8>)>(8192);
+        let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
             cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(0), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0), skipped_rto: AtomicU64::new(0),
-            rtx, held: AtomicUsize::new(0),
+            rtx, held: AtomicUsize::new(0), pacc: Mutex::new(ParityAcc { count: 0, base: 0, max_len: 0, bad: false, buf: vec![0u8; 2050] }),
+            parity_tx: AtomicU64::new(0), parity_recovered: AtomicU64::new(0), replayed: AtomicU64::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
             last_rx: AtomicI64::new(now_ns()),
         });
         tokio::spawn(s.clone().reorder_task(rrx));
-        if cfg.health || cfg.adaptive || !cfg.qdelay.is_zero() {
+        if cfg.health || cfg.adaptive || !cfg.qdelay.is_zero() || cfg.soft || cfg.replay {
             let t = s.clone();
             tokio::spawn(async move { t.poll_lanes().await });
         }
@@ -253,6 +309,22 @@ impl Session {
                 }
                 let u32at = |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
                 let (ca, retransmits, rtt, total) = (buf[1], buf[2], u32at(68), u32at(100)); // tcpi_ca_state: 0 open, 1 disorder, 2 cwr, 3 recovery, 4 loss
+                let (unacked, lost, notsent) = (u32at(24), u32at(32), if len >= 148 { u32at(144) } else { 0 }); // offsets from linux/tcp.h on this kernel
+                l.rtofull.store(retransmits > 0, Relaxed);
+                if self.cfg.soft {
+                    l.kq.store(notsent as usize / 1400, Relaxed);
+                    l.capen.store(if ca >= 3 { 16 } else if ca == 1 { 4 } else { 0 }, Relaxed);
+                }
+                if self.cfg.replay {
+                    let prev_ca = l.ca_prev.swap(ca, Relaxed);
+                    let prev_lost = l.lost_prev.swap(lost, Relaxed);
+                    let entered = (ca >= 3 && prev_ca < 3) || (lost > 0 && prev_lost == 0);
+                    let now = now_ns();
+                    if entered && now - l.last_replay_ns.load(Relaxed) >= 25_000_000 {
+                        l.last_replay_ns.store(now, Relaxed);
+                        self.replay_from(l, (unacked as usize).clamp(1, 32));
+                    }
+                }
                 let prev = l.last_retrans.swap(total, Relaxed);
                 let old = l.pen.load(Relaxed);
                 let mut pen = if self.cfg.poll < Duration::from_millis(12) { old * 4 / 5 } else { old / 2 }; // decay per poll
@@ -298,7 +370,7 @@ impl Session {
                 if !l.alive.load(Relaxed) || Some(l.idx) == not {
                     continue;
                 }
-                if self.cfg.health && pass == 0 && l.rto.load(Relaxed) {
+                if pass == 0 && ((self.cfg.health && l.rto.load(Relaxed)) || (self.cfg.soft && l.rtofull.load(Relaxed))) {
                     self.skipped_rto.fetch_add(1, Relaxed);
                     continue;
                 }
@@ -306,7 +378,7 @@ impl Session {
                 if !fast && q >= l.cap.load(Relaxed) {
                     continue;
                 }
-                let score = q + if self.cfg.health { l.pen.load(Relaxed) } else { 0 };
+                let score = q + if self.cfg.health { l.pen.load(Relaxed) } else { 0 } + if self.cfg.soft { l.kq.load(Relaxed) + l.capen.load(Relaxed) } else { 0 };
                 if score < bs {
                     best = Some(l);
                     bs = score;
@@ -315,7 +387,7 @@ impl Session {
                     }
                 }
             }
-            if best.is_some() || !self.cfg.health {
+            if best.is_some() || !(self.cfg.health || self.cfg.soft) {
                 return best;
             }
             // every lane is flagged (recovery / RTO): use the least loaded one anyway instead of dropping
@@ -387,17 +459,74 @@ impl Session {
         }
     }
 
+    /// copy the last k data frames of lane l (they may be stuck in its TCP recovery) onto the best other lane; the receiver drops
+    /// whichever copy arrives second
+    fn replay_from(&self, l: &Lane, k: usize) {
+        let frames: Vec<Vec<u8>> = {
+            let ring = l.ring.lock().unwrap();
+            let n = ring.len();
+            ring.iter().skip(n.saturating_sub(k)).cloned().collect()
+        };
+        if frames.is_empty() {
+            return;
+        }
+        if let Some(t) = self.pick(Some(l.idx), true) {
+            for fr in frames {
+                self.replayed.fetch_add(1, Relaxed);
+                Self::enqueue(t, fr, true);
+            }
+        }
+    }
+
+    /// sender side of -parity: fold the frame into the block accumulator; after the last frame of a block send the XOR frame
+    fn parity_add(&self, g: &mut ParityAcc, seq: u32, p: &[u8]) {
+        let n = self.cfg.parity as u32;
+        if seq % n == 0 {
+            g.base = seq;
+            g.count = 0;
+            g.max_len = 0;
+            g.bad = false;
+            g.buf.iter_mut().for_each(|b| *b = 0);
+        }
+        if p.len() + 2 > g.buf.len() {
+            g.bad = true;
+        } else {
+            let lb = (p.len() as u16).to_le_bytes();
+            g.buf[0] ^= lb[0];
+            g.buf[1] ^= lb[1];
+            for (a, b) in g.buf[2..2 + p.len()].iter_mut().zip(p) {
+                *a ^= *b;
+            }
+            g.max_len = g.max_len.max(p.len() + 2);
+        }
+        g.count += 1;
+        if seq % n == n - 1 && !g.bad && g.count == n as usize {
+            if let Some(l) = self.pick(None, true) {
+                let mut fr = self.frame();
+                fr.extend_from_slice(&((g.max_len as u16) | 0x4000).to_be_bytes());
+                fr.extend_from_slice(&g.base.to_be_bytes());
+                fr.extend_from_slice(&g.buf[..g.max_len]);
+                self.parity_tx.fetch_add(1, Relaxed);
+                Self::enqueue(l, fr, false);
+            }
+        }
+    }
+
     /// queue a normal datagram on the least loaded lane; false when every lane is full (nothing is consumed: no sequence number)
     fn try_send_normal(&self, p: &[u8]) -> bool {
         let Some(l) = self.pick(None, false) else {
             return false;
         };
+        let mut guard = if self.cfg.parity > 0 { Some(self.pacc.lock().unwrap()) } else { None }; // sequence and parity block stay in step
         let seq = self.seq.fetch_add(1, Relaxed);
         let mut fr = self.frame();
         fr.extend_from_slice(&(p.len() as u16).to_be_bytes());
         fr.extend_from_slice(&seq.to_be_bytes());
         fr.extend_from_slice(p);
         Self::enqueue(l, fr, false);
+        if let Some(g) = guard.as_mut() {
+            self.parity_add(g, seq, p);
+        }
         true
     }
 
@@ -500,20 +629,22 @@ impl Session {
     }
 
     /// the task that owns the reorder buffer: lane readers send (seq, payload) here; it restores the order and delivers
-    async fn reorder_task(self: Arc<Self>, mut rx: mpsc::Receiver<(u32, Vec<u8>)>) {
+    async fn reorder_task(self: Arc<Self>, mut rx: mpsc::Receiver<Msg>) {
         let now0 = Instant::now();
-        let mut rb = Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; HOLD_SLOTS], pool: Vec::new() };
+        let nblocks = if self.cfg.parity > 0 { HOLD_SLOTS / self.cfg.parity } else { 0 };
+        let mut rb = Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; HOLD_SLOTS],
+            blocks: (0..nblocks).map(|_| RecvBlock { base: 0, valid: false, mask: 0, acc: Vec::new(), parity: None }).collect(), pool: Vec::new() };
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 m = rx.recv() => {
-                    let Some((seq, p)) = m else { return };
-                    self.push_owned(&mut rb, &mut out, seq, p);
+                    let Some(m) = m else { return };
+                    self.handle(&mut rb, &mut out, m);
                     for _ in 0..63 {
                         match rx.try_recv() {
-                            Ok((s2, p2)) => self.push_owned(&mut rb, &mut out, s2, p2),
+                            Ok(m2) => self.handle(&mut rb, &mut out, m2),
                             Err(_) => break,
                         }
                     }
@@ -530,8 +661,117 @@ impl Session {
         }
     }
 
+    fn handle(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, m: Msg) {
+        match m {
+            Msg::Data(seq, p) => self.push_owned(rb, out, seq, p),
+            Msg::Parity(base, p) => {
+                if self.cfg.parity > 0 {
+                    self.block_parity(rb, out, base, p);
+                }
+            }
+        }
+    }
+
+    fn block_data(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, seq: u32, p: &[u8]) {
+        let n = self.cfg.parity as u32;
+        let nb = rb.blocks.len();
+        let base = seq - seq % n;
+        let bi = ((seq / n) as usize) & (nb - 1);
+        {
+            let b = &mut rb.blocks[bi];
+            if !b.valid || b.base != base {
+                b.valid = true;
+                b.base = base;
+                b.mask = 0;
+                b.acc.clear();
+                b.parity = None;
+            }
+            let j = (seq - base) as usize;
+            if b.mask & (1 << j) != 0 {
+                return; // duplicate: already folded in
+            }
+            b.mask |= 1 << j;
+            if b.acc.len() < p.len() + 2 {
+                b.acc.resize(p.len() + 2, 0);
+            }
+            let lb = (p.len() as u16).to_le_bytes();
+            b.acc[0] ^= lb[0];
+            b.acc[1] ^= lb[1];
+            for (a, x) in b.acc[2..2 + p.len()].iter_mut().zip(p) {
+                *a ^= *x;
+            }
+        }
+        self.block_try(rb, out, bi);
+    }
+
+    fn block_parity(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, base: u32, payload: Vec<u8>) {
+        let n = self.cfg.parity as u32;
+        let nb = rb.blocks.len();
+        if base % n != 0 {
+            return;
+        }
+        let bi = ((base / n) as usize) & (nb - 1);
+        {
+            let b = &mut rb.blocks[bi];
+            if !b.valid || b.base != base {
+                b.valid = true;
+                b.base = base;
+                b.mask = 0;
+                b.acc.clear();
+            }
+            b.parity = Some(payload);
+        }
+        self.block_try(rb, out, bi);
+    }
+
+    /// a block with exactly one missing data frame and its parity frame present: rebuild the missing frame now
+    fn block_try(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, bi: usize) {
+        let n = self.cfg.parity as u32;
+        let full: u32 = (1u32 << n) - 1;
+        let (base, mask, has_par) = {
+            let b = &rb.blocks[bi];
+            (b.base, b.mask, b.parity.is_some())
+        };
+        if !has_par {
+            return;
+        }
+        if mask == full {
+            rb.blocks[bi].parity = None;
+            return;
+        }
+        if mask.count_ones() != n - 1 {
+            return;
+        }
+        let j = (!mask & full).trailing_zeros();
+        let seq = base + j;
+        if seq.wrapping_sub(rb.next) >= 0x8000_0000 {
+            rb.blocks[bi].parity = None; // that sequence is behind us already
+            return;
+        }
+        let payload = {
+            let b = &mut rb.blocks[bi];
+            let par = b.parity.take().unwrap();
+            let len = par.len().max(b.acc.len());
+            let mut rec = vec![0u8; len];
+            rec[..par.len()].copy_from_slice(&par);
+            for (r, a) in rec.iter_mut().zip(b.acc.iter()) {
+                *r ^= *a;
+            }
+            let l = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+            if 2 + l > rec.len() {
+                return;
+            }
+            rec[2..2 + l].to_vec()
+        };
+        self.parity_recovered.fetch_add(1, Relaxed);
+        self.push_owned(rb, out, seq, payload);
+    }
+
     fn push_owned(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, seq: u32, p: Vec<u8>) {
         self.last_rx.store(now_ns(), Relaxed);
+        if self.cfg.parity > 0 {
+            self.block_data(rb, out, seq, &p);
+        }
         rb.started = true; // a fresh session expects sequence 0; a session that resumes far ahead is resynchronised below
         loop {
             let d = seq.wrapping_sub(rb.next);
@@ -694,7 +934,7 @@ async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) 
             return;
         }
         let raw = u16::from_be_bytes([h[0], h[1]]);
-        let (fast, n) = (raw & 0x8000 != 0, (raw & 0x7fff) as usize);
+        let (fast, par, n) = (raw & 0x8000 != 0, raw & 0x8000 == 0 && raw & 0x4000 != 0, (raw & 0x3fff) as usize);
         let seq = u32::from_be_bytes([h[2], h[3], h[4], h[5]]);
         if r.read_exact(&mut buf[..n]).await.is_err() {
             return;
@@ -704,16 +944,21 @@ async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) 
             s.fast_rx.fetch_add(1, Relaxed);
             s.last_rx.store(now_ns(), Relaxed);
             s.deliver(&buf[..n]); // no sequence number: bypasses the reorder buffer
+        } else if par {
+            if s.rtx.send(Msg::Parity(seq, buf[..n].to_vec())).await.is_err() {
+                return;
+            }
         } else {
             let p = buf[..n].to_vec();
-            if s.rtx.send((seq, p)).await.is_err() {
+            if s.rtx.send(Msg::Data(seq, p)).await.is_err() {
                 return;
             }
         }
     }
 }
 
-async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, kill0: u64) {
+async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, kill0: u64, replay: bool, testdrop: u64) {
+    let mut dcount: u64 = 0;
     let mut g = l.rxs.lock().await; // one writer per lane at a time
     let (nrx, frx) = &mut *g;
     let mut buf: Vec<u8> = Vec::with_capacity(32768);
@@ -733,7 +978,12 @@ async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, kill0: u64) {
         let mut batch = std::mem::take(&mut *l.pending.lock().unwrap());
         batch.clear();
         buf.clear();
-        buf.extend_from_slice(&first);
+        if testdrop > 0 && first.len() >= HDR && first[0] & 0xc0 == 0 {
+            dcount += 1;
+        }
+        if !(testdrop > 0 && first.len() >= HDR && first[0] & 0xc0 == 0 && dcount % testdrop == 0) {
+            buf.extend_from_slice(&first);
+        }
         batch.push(first);
         while buf.len() < 14000 {
             let f = if let Ok(f) = frx.try_recv() {
@@ -743,6 +993,13 @@ async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, kill0: u64) {
             } else {
                 break;
             };
+            if testdrop > 0 && f.len() >= HDR && f[0] & 0xc0 == 0 {
+                dcount += 1;
+                if dcount % testdrop == 0 {
+                    batch.push(f); // counted as sent, never written
+                    continue;
+                }
+            }
             buf.extend_from_slice(&f);
             batch.push(f);
         }
@@ -756,6 +1013,18 @@ async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, kill0: u64) {
         l.tx_pk.fetch_add(count as u64, Relaxed);
         l.room.notify_waiters();
         let mut done = std::mem::take(&mut *l.pending.lock().unwrap());
+        if replay {
+            let mut ring = l.ring.lock().unwrap();
+            for fr in done.iter() {
+                if fr.len() >= HDR && fr[0] & 0xc0 == 0 {
+                    // data frames only (not fast-path, not parity)
+                    if ring.len() >= 64 {
+                        ring.pop_front();
+                    }
+                    ring.push_back(fr.clone());
+                }
+            }
+        }
         {
             let mut pool = l.fpool.lock().unwrap();
             for fr in done.drain(..) {
@@ -785,7 +1054,7 @@ async fn run_lane(s: Arc<Session>, l: Arc<Lane>, stream: TcpStream) {
     l.rto.store(false, Relaxed);
     let (r, w) = stream.into_split();
     let rd = reader(BufReader::with_capacity(64 << 10, r), s.clone(), l.clone());
-    let wr = writer(w, l.clone(), s.cfg.kill0);
+    let wr = writer(w, l.clone(), s.cfg.kill0, s.cfg.replay, s.cfg.testdrop);
     tokio::select! { _ = rd => {}, _ = wr => {}, _ = l.kick.notified() => {} }
     if l.gen.load(Relaxed) == my {
         l.alive.store(false, Relaxed);
@@ -977,8 +1246,8 @@ async fn run_server(cfg: Cfg) {
 
 fn print_stats(name: &str, s: &Session) {
     let held = s.held.load(Relaxed);
-    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
-        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000);
+    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms parity_tx={} parity_recovered={} replayed={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
+        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.parity_tx.load(Relaxed), s.parity_recovered.load(Relaxed), s.replayed.load(Relaxed));
     for l in &s.lanes {
         line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
             l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed));
@@ -998,6 +1267,10 @@ async fn main() {
         std::process::exit(2);
     }
     let cfg = parse(&args[2..]);
+    if ![0, 2, 4, 8, 16].contains(&cfg.parity) {
+        eprintln!("-parity must be 0, 2, 4, 8 or 16");
+        std::process::exit(2);
+    }
     if cfg.psk.is_empty() || cfg.listen.is_empty() {
         eprintln!("-psk and -listen are required");
         std::process::exit(2);
