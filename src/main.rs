@@ -5,7 +5,7 @@
 //!
 //! Frame: len u16 | seq u32 | payload. Each datagram goes to the least loaded live lane; the receiver restores the order
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -17,7 +17,7 @@ use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter, Interest};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{lookup_host, TcpListener, TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Mutex as TMutex, Notify};
 use tokio::time::{sleep, timeout};
 
 const HDR: usize = 6;
@@ -140,9 +140,10 @@ struct Lane {
     idx: usize,
     fpool: FramePool,
     alive: AtomicBool,
-    q: Mutex<VecDeque<Vec<u8>>>,
+    ntx: mpsc::UnboundedSender<Vec<u8>>,  // normal frames
+    ftx: mpsc::UnboundedSender<Vec<u8>>,  // fast-path frames (served first)
+    rxs: TMutex<(mpsc::UnboundedReceiver<Vec<u8>>, mpsc::UnboundedReceiver<Vec<u8>>)>, // held by the lane's current writer
     qlen: AtomicUsize, // frames queued or being written
-    notify: Notify,
     kick: Notify,
     gen: AtomicU64,
     fd: AtomicI32,
@@ -159,7 +160,9 @@ struct Lane {
 
 impl Lane {
     fn new(idx: usize, fpool: FramePool) -> Lane {
-        Lane { idx, fpool, alive: AtomicBool::new(false), q: Mutex::new(VecDeque::new()), qlen: AtomicUsize::new(0), notify: Notify::new(), kick: Notify::new(),
+        let (ntx, nrx) = mpsc::unbounded_channel();
+        let (ftx, frx) = mpsc::unbounded_channel();
+        Lane { idx, fpool, alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), kick: Notify::new(),
             gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
@@ -172,15 +175,6 @@ struct Reorder {
     held: usize,
     oldest: Instant,
     pool: Vec<Vec<u8>>, // recycled payload buffers (no allocation per received packet in steady state)
-}
-
-impl Reorder {
-    fn take(&mut self, p: &[u8]) -> Vec<u8> {
-        let mut v = self.pool.pop().unwrap_or_default();
-        v.clear();
-        v.extend_from_slice(p);
-        v
-    }
 }
 
 type FramePool = Arc<Mutex<Vec<Vec<u8>>>>; // recycled send frames, shared by the sender and the lane writers
@@ -198,7 +192,8 @@ struct Session {
     fast_tx: AtomicU64,
     fast_rx: AtomicU64,
     skipped_rto: AtomicU64,
-    rb: Mutex<Reorder>,
+    rtx: mpsc::Sender<(u32, Vec<u8>)>, // lane readers -> the reorder task (it owns the reorder buffer: no lock)
+    held: AtomicUsize,
     delivered: AtomicU64,
     late: AtomicU64,
     skipped: AtomicU64,
@@ -210,26 +205,15 @@ struct Session {
 impl Session {
     fn new(cfg: &Cfg, n: usize, udp: Arc<UdpSocket>, connected: bool) -> Arc<Session> {
         let fpool: FramePool = Arc::new(Mutex::new(Vec::new()));
+        let (rtx, rrx) = mpsc::channel::<(u32, Vec<u8>)>(8192);
         let s = Arc::new(Session {
             cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(0), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0), skipped_rto: AtomicU64::new(0),
-            rb: Mutex::new(Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: Instant::now(), pool: Vec::new() }),
+            rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
             last_rx: AtomicI64::new(now_ns()),
         });
-        let t = s.clone();
-        tokio::spawn(async move {
-            loop {
-                sleep(Duration::from_millis(2)).await;
-                let mut rb = t.rb.lock().unwrap();
-                if rb.held > 0 && rb.oldest.elapsed() > Duration::from_nanos(t.wait_ns.load(Relaxed)) {
-                    let mut out = Vec::new();
-                    t.skip(&mut rb, &mut out);
-                    let rbm = &mut *rb;
-                    t.drain_out(&mut out, &mut rbm.pool);
-                }
-            }
-        });
+        tokio::spawn(s.clone().reorder_task(rrx));
         if cfg.health || cfg.adaptive || !cfg.qdelay.is_zero() {
             let t = s.clone();
             tokio::spawn(async move { t.poll_lanes().await });
@@ -321,15 +305,7 @@ impl Session {
 
     fn enqueue(l: &Lane, fr: Vec<u8>, front: bool) {
         l.qlen.fetch_add(1, Relaxed);
-        {
-            let mut q = l.q.lock().unwrap();
-            if front {
-                q.push_front(fr);
-            } else {
-                q.push_back(fr);
-            }
-        }
-        l.notify.notify_one();
+        let _ = if front { l.ftx.send(fr) } else { l.ntx.send(fr) };
     }
 
     /// frame one datagram and queue it on the least loaded live lane; drop it when every lane is full
@@ -446,10 +422,38 @@ impl Session {
         }
     }
 
-    fn push(&self, seq: u32, p: &[u8]) {
-        self.last_rx.store(now_ns(), Relaxed);
+    /// the task that owns the reorder buffer: lane readers send (seq, payload) here; it restores the order and delivers
+    async fn reorder_task(self: Arc<Self>, mut rx: mpsc::Receiver<(u32, Vec<u8>)>) {
+        let mut rb = Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: Instant::now(), pool: Vec::new() };
         let mut out: Vec<Vec<u8>> = Vec::new();
-        let mut rb = self.rb.lock().unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                m = rx.recv() => {
+                    let Some((seq, p)) = m else { return };
+                    self.push_owned(&mut rb, &mut out, seq, p);
+                    for _ in 0..63 {
+                        match rx.try_recv() {
+                            Ok((s2, p2)) => self.push_owned(&mut rb, &mut out, s2, p2),
+                            Err(_) => break,
+                        }
+                    }
+                    self.drain_out(&mut out, &mut rb.pool);
+                }
+                _ = tick.tick() => {
+                    if rb.held > 0 && rb.oldest.elapsed() > Duration::from_nanos(self.wait_ns.load(Relaxed)) {
+                        self.skip(&mut rb, &mut out);
+                        self.drain_out(&mut out, &mut rb.pool);
+                    }
+                }
+            }
+            self.held.store(rb.held, Relaxed);
+        }
+    }
+
+    fn push_owned(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, seq: u32, p: Vec<u8>) {
+        self.last_rx.store(now_ns(), Relaxed);
         if !rb.started {
             rb.started = true;
             rb.next = seq;
@@ -457,23 +461,15 @@ impl Session {
         loop {
             let d = seq.wrapping_sub(rb.next);
             if d == 0 {
-                if self.cfg.batch > 1 {
-                    let v = rb.take(p);
-                    out.push(v);
-                } else {
-                    self.deliver(p); // in order: straight from the read buffer, no copy
-                }
+                self.emit(&mut rb.pool, out, p);
                 rb.next = rb.next.wrapping_add(1);
-                self.flush(&mut rb, &mut out);
-                let rbm = &mut *rb;
-                self.drain_out(&mut out, &mut rbm.pool);
+                self.flush(rb, out);
                 return;
             } else if d >= 0x8000_0000 {
                 // arrived after its gap was skipped: still hand it over, WireGuard accepts reordering
                 self.late.fetch_add(1, Relaxed);
-                let rbm = &mut *rb;
-                self.drain_out(&mut out, &mut rbm.pool);
-                self.deliver(p);
+                self.drain_out(out, &mut rb.pool);
+                self.deliver(&p);
                 return;
             } else if (d as usize) < HOLD_SLOTS {
                 let i = (seq as usize) & (HOLD_SLOTS - 1);
@@ -483,18 +479,15 @@ impl Session {
                 if rb.held == 1 {
                     rb.oldest = Instant::now();
                 }
-                let v = rb.take(p);
-                rb.slots[i] = Some(v);
+                rb.slots[i] = Some(p);
                 self.reordered.fetch_add(1, Relaxed);
-                let rbm = &mut *rb;
-                self.drain_out(&mut out, &mut rbm.pool);
                 return;
             } else if rb.held == 0 {
                 // far in the future with nothing waiting: resynchronise
                 self.skipped.fetch_add(d as u64, Relaxed);
                 rb.next = seq;
             } else {
-                self.skip(&mut rb, &mut out);
+                self.skip(rb, out);
             }
         }
     }
@@ -623,32 +616,40 @@ async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) 
             s.last_rx.store(now_ns(), Relaxed);
             s.deliver(&buf[..n]); // no sequence number: bypasses the reorder buffer
         } else {
-            s.push(seq, &buf[..n]);
+            let p = buf[..n].to_vec();
+            if s.rtx.send((seq, p)).await.is_err() {
+                return;
+            }
         }
     }
 }
 
 async fn writer(mut w: BufWriter<OwnedWriteHalf>, l: Arc<Lane>) {
+    let mut g = l.rxs.lock().await; // one writer per lane at a time
+    let (nrx, frx) = &mut *g;
     loop {
-        let fr = l.q.lock().unwrap().pop_front();
-        match fr {
-            Some(fr) => {
-                if w.write_all(&fr).await.is_err() {
-                    return;
-                }
-                l.qlen.fetch_sub(1, Relaxed);
-                l.tx_pk.fetch_add(1, Relaxed);
-                let mut pool = l.fpool.lock().unwrap();
-                if pool.len() < 8192 {
-                    pool.push(fr);
-                }
+        let fr = if let Ok(f) = frx.try_recv() {
+            f
+        } else if let Ok(f) = nrx.try_recv() {
+            f
+        } else {
+            if w.flush().await.is_err() {
+                return;
             }
-            None => {
-                if w.flush().await.is_err() {
-                    return;
-                }
-                l.notify.notified().await;
+            tokio::select! {
+                biased;
+                f = frx.recv() => match f { Some(f) => f, None => return },
+                n = nrx.recv() => match n { Some(n) => n, None => return },
             }
+        };
+        if w.write_all(&fr).await.is_err() {
+            return;
+        }
+        l.qlen.fetch_sub(1, Relaxed);
+        l.tx_pk.fetch_add(1, Relaxed);
+        let mut pool = l.fpool.lock().unwrap();
+        if pool.len() < 8192 {
+            pool.push(fr);
         }
     }
 }
@@ -656,7 +657,11 @@ async fn writer(mut w: BufWriter<OwnedWriteHalf>, l: Arc<Lane>) {
 async fn run_lane(s: Arc<Session>, l: Arc<Lane>, stream: TcpStream) {
     l.kick.notify_waiters(); // end a previous connection of this lane
     let my = l.gen.fetch_add(1, Relaxed) + 1;
-    l.q.lock().unwrap().clear();
+    {
+        let mut g = l.rxs.lock().await; // waits for the previous writer to stop
+        while g.0.try_recv().is_ok() {}
+        while g.1.try_recv().is_ok() {}
+    }
     l.qlen.store(0, Relaxed);
     l.alive.store(true, Relaxed);
     l.fd.store(stream.as_raw_fd(), Relaxed);
@@ -854,7 +859,7 @@ async fn run_server(cfg: Cfg) {
 }
 
 fn print_stats(name: &str, s: &Session) {
-    let held = s.rb.lock().unwrap().held;
+    let held = s.held.load(Relaxed);
     let mut line = format!("[{}] delivered={} reordered={} late={} skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
         s.late.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000);
     for l in &s.lanes {

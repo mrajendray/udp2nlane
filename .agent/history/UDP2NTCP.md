@@ -57,3 +57,11 @@ Bug found while testing: session creation must be under one lock, otherwise lane
 | Lane count 4, lowat 128 KB, queue 8-10 | `-lowat 131072 -queue 10` | configuration only |
 Not taken as written: "queue of 10 ms = 10-15 frames". At 120 Mbps per lane, 10 ms is about 150 KB, roughly 100 frames; the 16-frame queue is only about 1.5 ms. The standing delay is more likely the kernel's unsent bytes (lowat 64 KB is about 4 ms at 120 Mbps), the reorder wait, and BBR's own in-flight queue.
 Lab matrix `u2nx` runs the features one at a time (baseline, +fast, +hedge, +adaptive wait, +health, +batching) on 4 lanes, then 8 and 16 lanes.
+
+## Versions
+- **v0.0.1** (git tag): the first Rust port.
+- **v0.0.2** (tag): sequence numbers are not used up by dropped datagrams; per-lane time-budget queue (`-qdelay`); lane health, adaptive reorder wait, small-packet fast path, hedging, `recvmmsg`/`sendmmsg` batching; lock-free send path; recycled packet buffers; `--version`.
+  Real link, 4 lanes, queue 16, wait 15 ms, mean Mbps up/down: v0.0.1 8 streams 125/255, v0.0.2 same flags 238/370, v0.0.2 all features 392/460 (1 stream 264/395, ping p50 22/42 ms).
+  Loopback CPU per packet (both ends): v0.0.1 14.9 us, v0.0.2 14.7 us, v0.0.2 with batching 13.8 us: buffer reuse is worth about 1%, batching about 7%.
+- **v0.0.3**: one tokio channel pair per lane instead of a mutex-protected queue (fast frames have their own channel, served first); the reorder buffer is owned by one task fed by a channel (no mutex).
+  Loopback CPU per packet: 15.2 us plain, 13.4 us with batching: no change expected, and none seen.
