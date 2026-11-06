@@ -22,6 +22,8 @@ use tokio::time::{sleep, timeout};
 
 const HDR: usize = 6;
 const MAGIC: &[u8; 4] = b"U2N1";
+static LIVE_SESSIONS: AtomicI64 = AtomicI64::new(0);
+const MAX_DATAGRAM: usize = 16383; // the frame length field has 14 bits
 const HOLD_SLOTS: usize = 8192; // reorder window (power of two)
 
 type HmacSha256 = Hmac<Sha256>;
@@ -53,7 +55,8 @@ struct Cfg {
     poll: Duration,     // how often TCP_INFO is read
     kill0: u64,         // test only: lane 0 closes its connection after writing this many frames (0 = off)
     soft: bool,         // -soft-qlen: lane score = queued frames + kernel backlog (notsent bytes) + congestion-state penalty; never a hard skip
-    parity: usize,      // -parity N: one XOR parity frame per N data frames (N = 2, 4, 8 or 16; 0 = off)
+    user_timeout: u32,  // -user-timeout MS: TCP_USER_TIMEOUT on every lane, a lane with unacknowledged data for this long is closed (0 = off)
+    session_idle: Duration, // server: a session with no live lane and no traffic for this long is removed
     pacing: u64,        // -pacing-total MBIT: SO_MAX_PACING_RATE on every lane = total / lanes (0 = off)
     testdrop: u64,      // test only: the writer silently skips every Nth data frame (simulates a frame lost on the wire)
     replay: bool,       // -replay-on-recovery: when a lane enters TCP recovery, copies of its last frames go out on a healthy lane
@@ -72,7 +75,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 8, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, soft: false, parity: 0, replay: false, testdrop: 0, pacing: 0 };
+        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, soft: false, replay: false, testdrop: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
     let mut poll_set = false;
     while i < args.len() {
@@ -112,9 +115,10 @@ fn parse(args: &[String]) -> Cfg {
                 c.poll = dur(&v);
                 poll_set = true;
             }
-            "parity" => c.parity = v.parse().unwrap_or(0),
             "test-drop-every" => c.testdrop = v.parse().unwrap_or(0),
             "pacing-total" => c.pacing = v.parse().unwrap_or(0),
+            "user-timeout" => c.user_timeout = v.parse().unwrap_or(5000),
+            "session-idle" => c.session_idle = Duration::from_secs(v.parse().unwrap_or(86_400)),
             "kill-lane0-after" => c.kill0 = v.parse().unwrap_or(0),
             "batch" => c.batch = v.parse::<usize>().unwrap_or(1).clamp(1, 64),
             _ => {
@@ -161,8 +165,9 @@ fn tune_fd(cfg: &Cfg, fd: i32) {
     if !cfg.cc.is_empty() {
         let r = unsafe { libc::setsockopt(fd, libc::IPPROTO_TCP, 13, cfg.cc.as_ptr() as *const libc::c_void, cfg.cc.len() as u32) }; // TCP_CONGESTION
         if r != 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| eprintln!("warning: cannot set congestion control {:?}: {}", cfg.cc, std::io::Error::last_os_error()));
+            // a tunnel that silently runs on the wrong congestion control is worse than one that does not start
+            eprintln!("error: cannot set congestion control {:?}: {} (use -cc \"\" to run with the system default)", cfg.cc, std::io::Error::last_os_error());
+            std::process::exit(2);
         }
     }
     if cfg.sndbuf > 0 {
@@ -172,6 +177,14 @@ fn tune_fd(cfg: &Cfg, fd: i32) {
         setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, cfg.rcvbuf as i32);
     }
     setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
+    // dead-peer detection: a lane that keeps unacknowledged data for user_timeout ms is closed; an idle lane is probed by keepalive
+    if cfg.user_timeout > 0 {
+        setsockopt_int(fd, libc::IPPROTO_TCP, 18, cfg.user_timeout as i32); // TCP_USER_TIMEOUT
+        setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+        setsockopt_int(fd, libc::IPPROTO_TCP, 4, 3); // TCP_KEEPIDLE (s)
+        setsockopt_int(fd, libc::IPPROTO_TCP, 5, 1); // TCP_KEEPINTVL (s)
+        setsockopt_int(fd, libc::IPPROTO_TCP, 6, 3); // TCP_KEEPCNT
+    }
 }
 
 // ------------------------------------------------------------------ lane
@@ -193,6 +206,11 @@ struct Lane {
     kq: AtomicUsize,       // frames estimated to wait in the kernel socket (notsent bytes / 1400)
     capen: AtomicUsize,    // congestion-state penalty (soft scoring)
     rtofull: AtomicBool,   // a retransmission timeout is running on this lane
+    cw4_since: AtomicI64,      // start of the current episode with snd_cwnd <= 4 and data outstanding (0 = none): BBR ProbeRTT looks like this
+    cw4_episodes: AtomicU64,
+    cw4_longest_ns: AtomicU64,
+    loss_entries: AtomicU64,   // entries into TCP Loss state (RTO)
+    recov_entries: AtomicU64,  // entries into TCP Recovery state (fast recovery)
     ca_prev: AtomicU8,
     lost_prev: AtomicU32,
     last_replay_ns: AtomicI64,
@@ -212,31 +230,13 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), kq: AtomicUsize::new(0), capen: AtomicUsize::new(0), rtofull: AtomicBool::new(false), ca_prev: AtomicU8::new(0), lost_prev: AtomicU32::new(0), last_replay_ns: AtomicI64::new(0), ring: Mutex::new(VecDeque::new()), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), kq: AtomicUsize::new(0), capen: AtomicUsize::new(0), rtofull: AtomicBool::new(false), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), lost_prev: AtomicU32::new(0), last_replay_ns: AtomicI64::new(0), ring: Mutex::new(VecDeque::new()), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
 
 // ------------------------------------------------------------------ session
 enum Msg {
     Data(u32, Vec<u8>),
-    Parity(u32, Vec<u8>), // base sequence of the block, XOR payload
-}
-
-/// receive-side bookkeeping for one parity block: which data frames arrived and the XOR of them
-struct RecvBlock {
-    base: u32,
-    valid: bool,
-    mask: u32,
-    acc: Vec<u8>,
-    parity: Option<Vec<u8>>,
-}
-
-struct ParityAcc {
-    count: usize,
-    base: u32,
-    max_len: usize,
-    bad: bool,
-    buf: Vec<u8>,
 }
 
 struct Reorder {
@@ -246,7 +246,6 @@ struct Reorder {
     held: usize,
     oldest: Instant,
     at: Vec<Instant>, // arrival time per slot
-    blocks: Vec<RecvBlock>, // parity blocks (empty without -parity)
     pool: Vec<Vec<u8>>, // recycled payload buffers (no allocation per received packet in steady state)
 }
 
@@ -260,6 +259,8 @@ struct Session {
     hold_hist: Vec<AtomicU64>, // delivered packets that waited in the reorder buffer, by wait: <1,<2,<5,<10,<20,<50,<100,<200,<500 ms, >=500 ms
     hold_max_ns: AtomicU64,
     overflow_skips: AtomicU64,
+    oversize: AtomicU64,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>, // background tasks of the session, aborted when the server removes it
     late_dropped: AtomicU64,
     dup_dropped: AtomicU64,
     udp: Arc<UdpSocket>,
@@ -271,9 +272,6 @@ struct Session {
     fast_tx: AtomicU64,
     fast_rx: AtomicU64,
     skipped_rto: AtomicU64,
-    pacc: Mutex<ParityAcc>,
-    parity_tx: AtomicU64,
-    parity_recovered: AtomicU64,
     replayed: AtomicU64,
     rtx: mpsc::Sender<Msg>, // lane readers -> the reorder task (it owns the reorder buffer: no lock)
     held: AtomicUsize,
@@ -285,23 +283,31 @@ struct Session {
     last_rx: AtomicI64,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        LIVE_SESSIONS.fetch_sub(1, Relaxed);
+    }
+}
+
 impl Session {
     fn new(cfg: &Cfg, n: usize, udp: Arc<UdpSocket>, connected: bool) -> Arc<Session> {
+        LIVE_SESSIONS.fetch_add(1, Relaxed);
         let fpool: FramePool = Arc::new(Mutex::new(Vec::new()));
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(0), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0), skipped_rto: AtomicU64::new(0),
-            rtx, held: AtomicUsize::new(0), pacc: Mutex::new(ParityAcc { count: 0, base: 0, max_len: 0, bad: false, buf: vec![0u8; 2050] }),
-            parity_tx: AtomicU64::new(0), parity_recovered: AtomicU64::new(0), replayed: AtomicU64::new(0),
+            rtx, held: AtomicUsize::new(0), replayed: AtomicU64::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
             last_rx: AtomicI64::new(now_ns()),
         });
-        tokio::spawn(s.clone().reorder_task(rrx));
-        if cfg.health || cfg.adaptive || !cfg.qdelay.is_zero() || cfg.soft || cfg.replay {
+        let h = tokio::spawn(s.clone().reorder_task(rrx));
+        s.tasks.lock().unwrap().push(h.abort_handle());
+        {   // the poll task always runs now: it also keeps the lane-state counters
             let t = s.clone();
-            tokio::spawn(async move { t.poll_lanes().await });
+            let h = tokio::spawn(async move { t.poll_lanes().await });
+            s.tasks.lock().unwrap().push(h.abort_handle());
         }
         s
     }
@@ -326,6 +332,29 @@ impl Session {
                 let (ca, retransmits, rtt, total) = (buf[1], buf[2], u32at(68), u32at(100)); // tcpi_ca_state: 0 open, 1 disorder, 2 cwr, 3 recovery, 4 loss
                 let (unacked, lost, notsent) = (u32at(24), u32at(32), if len >= 148 { u32at(144) } else { 0 }); // offsets from linux/tcp.h on this kernel
                 l.rtofull.store(retransmits > 0, Relaxed);
+                {
+                    // lane-state counters: episodes with a congestion window of 4 packets or less while data is outstanding, and entries into Recovery / Loss
+                    let (cwnd, now) = (u32at(80), now_ns());
+                    let low = cwnd <= 4 && unacked > 0;
+                    let since = l.cw4_since.load(Relaxed);
+                    if low && since == 0 {
+                        l.cw4_since.store(now, Relaxed);
+                    } else if !low && since != 0 {
+                        l.cw4_episodes.fetch_add(1, Relaxed);
+                        l.cw4_longest_ns.fetch_max((now - since) as u64, Relaxed);
+                        l.cw4_since.store(0, Relaxed);
+                    }
+                    let pc = l.ca_prev.load(Relaxed);
+                    if ca == 4 && pc != 4 {
+                        l.loss_entries.fetch_add(1, Relaxed);
+                    }
+                    if ca == 3 && pc < 3 {
+                        l.recov_entries.fetch_add(1, Relaxed);
+                    }
+                    if !self.cfg.replay {
+                        l.ca_prev.store(ca, Relaxed);
+                    }
+                }
                 if self.cfg.soft {
                     l.kq.store(notsent as usize / 1400, Relaxed);
                     l.capen.store(if ca >= 3 { 16 } else if ca == 1 { 4 } else { 0 }, Relaxed);
@@ -413,6 +442,7 @@ impl Session {
     /// frames that never reached the kernel of a lane that ended go to the other live lanes (their sequence numbers are taken,
     /// so the receiver would otherwise wait for them until the reorder timeout)
     async fn requeue(&self, l: &Lane) {
+        l.alive.store(false, Relaxed); // first: nothing new is queued here from now on (run_lane sets it again for a new connection)
         let mut frames: Vec<Vec<u8>> = std::mem::take(&mut *l.pending.lock().unwrap());
         {
             let mut g = l.rxs.lock().await;
@@ -423,13 +453,13 @@ impl Session {
                 frames.push(f);
             }
         }
-        l.qlen.store(0, Relaxed);
+        // subtract what was taken out; a frame another thread queued meanwhile stays counted
+        let n = frames.len();
+        let _ = l.qlen.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
         for fr in frames {
             match self.pick(Some(l.idx), true) {
                 Some(o) => Self::enqueue(o, fr, false),
-                None => {
-                    self.drops.fetch_add(1, Relaxed);
-                }
+                None => Self::enqueue(l, fr, false), // no other lane is up: the lane keeps its backlog for when it comes back (not a drop)
             }
         }
     }
@@ -447,7 +477,8 @@ impl Session {
 
     /// frame one datagram and queue it on the least loaded live lane; drop it when every lane is full
     fn send(&self, p: &[u8]) {
-        if p.len() > 32767 {
+        if p.len() > MAX_DATAGRAM {
+            self.oversize.fetch_add(1, Relaxed);
             return;
         }
         if self.cfg.fast > 0 && p.len() <= self.cfg.fast {
@@ -493,62 +524,25 @@ impl Session {
         }
     }
 
-    /// sender side of -parity: fold the frame into the block accumulator; after the last frame of a block send the XOR frame
-    fn parity_add(&self, g: &mut ParityAcc, seq: u32, p: &[u8]) {
-        let n = self.cfg.parity as u32;
-        if seq % n == 0 {
-            g.base = seq;
-            g.count = 0;
-            g.max_len = 0;
-            g.bad = false;
-            g.buf.iter_mut().for_each(|b| *b = 0);
-        }
-        if p.len() + 2 > g.buf.len() {
-            g.bad = true;
-        } else {
-            let lb = (p.len() as u16).to_le_bytes();
-            g.buf[0] ^= lb[0];
-            g.buf[1] ^= lb[1];
-            for (a, b) in g.buf[2..2 + p.len()].iter_mut().zip(p) {
-                *a ^= *b;
-            }
-            g.max_len = g.max_len.max(p.len() + 2);
-        }
-        g.count += 1;
-        if seq % n == n - 1 && !g.bad && g.count == n as usize {
-            if let Some(l) = self.pick(None, true) {
-                let mut fr = self.frame();
-                fr.extend_from_slice(&((g.max_len as u16) | 0x4000).to_be_bytes());
-                fr.extend_from_slice(&g.base.to_be_bytes());
-                fr.extend_from_slice(&g.buf[..g.max_len]);
-                self.parity_tx.fetch_add(1, Relaxed);
-                Self::enqueue(l, fr, false);
-            }
-        }
-    }
-
     /// queue a normal datagram on the least loaded lane; false when every lane is full (nothing is consumed: no sequence number)
     fn try_send_normal(&self, p: &[u8]) -> bool {
         let Some(l) = self.pick(None, false) else {
             return false;
         };
-        let mut guard = if self.cfg.parity > 0 { Some(self.pacc.lock().unwrap()) } else { None }; // sequence and parity block stay in step
         let seq = self.seq.fetch_add(1, Relaxed);
         let mut fr = self.frame();
         fr.extend_from_slice(&(p.len() as u16).to_be_bytes());
         fr.extend_from_slice(&seq.to_be_bytes());
         fr.extend_from_slice(p);
         Self::enqueue(l, fr, false);
-        if let Some(g) = guard.as_mut() {
-            self.parity_add(g, seq, p);
-        }
         true
     }
 
     /// like send(), but when every lane is full it WAITS for room instead of dropping: the pressure goes back into the kernel's
     /// UDP receive buffer, which is the only place packets are lost (and which is small, so the inner TCP sees it early)
     async fn send_wait(&self, p: &[u8]) {
-        if p.len() > 32767 {
+        if p.len() > MAX_DATAGRAM {
+            self.oversize.fetch_add(1, Relaxed);
             return;
         }
         if self.cfg.fast > 0 && p.len() <= self.cfg.fast {
@@ -645,10 +639,7 @@ impl Session {
 
     /// the task that owns the reorder buffer: lane readers send (seq, payload) here; it restores the order and delivers
     async fn reorder_task(self: Arc<Self>, mut rx: mpsc::Receiver<Msg>) {
-        let now0 = Instant::now();
-        let nblocks = if self.cfg.parity > 0 { HOLD_SLOTS / self.cfg.parity } else { 0 };
-        let mut rb = Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; HOLD_SLOTS],
-            blocks: (0..nblocks).map(|_| RecvBlock { base: 0, valid: false, mask: 0, acc: Vec::new(), parity: None }).collect(), pool: Vec::new() };
+        let mut rb = new_reorder();
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -666,127 +657,34 @@ impl Session {
                     self.drain_out(&mut out, &mut rb.pool);
                 }
                 _ = tick.tick() => {
-                    if rb.held > 0 && rb.oldest.elapsed() > Duration::from_nanos(self.wait_ns.load(Relaxed)) {
-                        self.skip(&mut rb, &mut out);
-                        self.drain_out(&mut out, &mut rb.pool);
-                    }
+                    self.expire(&mut rb, &mut out);
+                    self.drain_out(&mut out, &mut rb.pool);
                 }
             }
             self.held.store(rb.held, Relaxed);
         }
     }
 
+    /// skip every gap whose wait has run out, in one pass (not one gap per tick)
+    fn expire(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>) {
+        let wait = Duration::from_nanos(self.wait_ns.load(Relaxed));
+        while rb.held > 0 && rb.oldest.elapsed() > wait {
+            let before = rb.next;
+            self.skip(rb, out);
+            if rb.next == before {
+                break; // no progress: nothing more to skip
+            }
+        }
+    }
+
     fn handle(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, m: Msg) {
         match m {
             Msg::Data(seq, p) => self.push_owned(rb, out, seq, p),
-            Msg::Parity(base, p) => {
-                if self.cfg.parity > 0 {
-                    self.block_parity(rb, out, base, p);
-                }
-            }
         }
-    }
-
-    fn block_data(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, seq: u32, p: &[u8]) {
-        let n = self.cfg.parity as u32;
-        let nb = rb.blocks.len();
-        let base = seq - seq % n;
-        let bi = ((seq / n) as usize) & (nb - 1);
-        {
-            let b = &mut rb.blocks[bi];
-            if !b.valid || b.base != base {
-                b.valid = true;
-                b.base = base;
-                b.mask = 0;
-                b.acc.clear();
-                b.parity = None;
-            }
-            let j = (seq - base) as usize;
-            if b.mask & (1 << j) != 0 {
-                return; // duplicate: already folded in
-            }
-            b.mask |= 1 << j;
-            if b.acc.len() < p.len() + 2 {
-                b.acc.resize(p.len() + 2, 0);
-            }
-            let lb = (p.len() as u16).to_le_bytes();
-            b.acc[0] ^= lb[0];
-            b.acc[1] ^= lb[1];
-            for (a, x) in b.acc[2..2 + p.len()].iter_mut().zip(p) {
-                *a ^= *x;
-            }
-        }
-        self.block_try(rb, out, bi);
-    }
-
-    fn block_parity(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, base: u32, payload: Vec<u8>) {
-        let n = self.cfg.parity as u32;
-        let nb = rb.blocks.len();
-        if base % n != 0 {
-            return;
-        }
-        let bi = ((base / n) as usize) & (nb - 1);
-        {
-            let b = &mut rb.blocks[bi];
-            if !b.valid || b.base != base {
-                b.valid = true;
-                b.base = base;
-                b.mask = 0;
-                b.acc.clear();
-            }
-            b.parity = Some(payload);
-        }
-        self.block_try(rb, out, bi);
-    }
-
-    /// a block with exactly one missing data frame and its parity frame present: rebuild the missing frame now
-    fn block_try(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, bi: usize) {
-        let n = self.cfg.parity as u32;
-        let full: u32 = (1u32 << n) - 1;
-        let (base, mask, has_par) = {
-            let b = &rb.blocks[bi];
-            (b.base, b.mask, b.parity.is_some())
-        };
-        if !has_par {
-            return;
-        }
-        if mask == full {
-            rb.blocks[bi].parity = None;
-            return;
-        }
-        if mask.count_ones() != n - 1 {
-            return;
-        }
-        let j = (!mask & full).trailing_zeros();
-        let seq = base + j;
-        if seq.wrapping_sub(rb.next) >= 0x8000_0000 {
-            rb.blocks[bi].parity = None; // that sequence is behind us already
-            return;
-        }
-        let payload = {
-            let b = &mut rb.blocks[bi];
-            let par = b.parity.take().unwrap();
-            let len = par.len().max(b.acc.len());
-            let mut rec = vec![0u8; len];
-            rec[..par.len()].copy_from_slice(&par);
-            for (r, a) in rec.iter_mut().zip(b.acc.iter()) {
-                *r ^= *a;
-            }
-            let l = u16::from_le_bytes([rec[0], rec[1]]) as usize;
-            if 2 + l > rec.len() {
-                return;
-            }
-            rec[2..2 + l].to_vec()
-        };
-        self.parity_recovered.fetch_add(1, Relaxed);
-        self.push_owned(rb, out, seq, payload);
     }
 
     fn push_owned(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, seq: u32, p: Vec<u8>) {
         self.last_rx.store(now_ns(), Relaxed);
-        if self.cfg.parity > 0 {
-            self.block_data(rb, out, seq, &p);
-        }
         rb.started = true; // a fresh session expects sequence 0; a session that resumes far ahead is resynchronised below
         loop {
             let d = seq.wrapping_sub(rb.next);
@@ -881,6 +779,11 @@ impl Session {
     }
 }
 
+fn new_reorder() -> Reorder {
+    let now0 = Instant::now();
+    Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; HOLD_SLOTS], pool: Vec::new() }
+}
+
 // ------------------------------------------------------------------ recvmmsg batch
 struct RecvBatch {
     bufs: Vec<Vec<u8>>,
@@ -971,9 +874,7 @@ async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) 
             s.last_rx.store(now_ns(), Relaxed);
             s.deliver(&buf[..n]); // no sequence number: bypasses the reorder buffer
         } else if par {
-            if s.rtx.send(Msg::Parity(seq, buf[..n].to_vec())).await.is_err() {
-                return;
-            }
+            // bit 14 was the parity flag of v0.0.6; the frame is read and ignored
         } else {
             let p = buf[..n].to_vec();
             if s.rtx.send(Msg::Data(seq, p)).await.is_err() {
@@ -1199,6 +1100,32 @@ async fn run_server(cfg: Cfg) {
             }
         });
     }
+    {
+        // sessions without a live lane and without traffic for session_idle are removed and their tasks stopped
+        let (ss, cfg2) = (sessions.clone(), cfg.clone());
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(5)).await;
+                let mut map = ss.lock().await;
+                if !cfg2.stats.is_zero() {
+                    eprintln!("[server] sessions_in_map={} sessions_live={}", map.len(), LIVE_SESSIONS.load(Relaxed));
+                }
+                let idle = cfg2.session_idle.as_nanos() as i64;
+                let dead: Vec<[u8; 8]> = map
+                    .iter()
+                    .filter(|(_, s)| !s.lanes.iter().any(|l| l.alive.load(Relaxed)) && now_ns() - s.last_rx.load(Relaxed) > idle)
+                    .map(|(k, _)| *k)
+                    .collect();
+                for k in dead {
+                    if let Some(s) = map.remove(&k) {
+                        for h in s.tasks.lock().unwrap().drain(..) {
+                            h.abort();
+                        }
+                    }
+                }
+            }
+        });
+    }
     loop {
         let (c, _) = match ln.accept().await {
             Ok(x) => x,
@@ -1242,7 +1169,7 @@ async fn run_server(cfg: Cfg) {
                         let s = Session::new(&cfg, n, Arc::new(udp), true);
                         map.insert(sid, s.clone());
                         let s2 = s.clone();
-                        tokio::spawn(async move {
+                        let h = tokio::spawn(async move {
                             if s2.cfg.batch > 1 {
                                 let mut rb = RecvBatch::new(s2.cfg.batch);
                                 while let Ok(n) = read_batch(&s2.udp, &mut rb).await {
@@ -1257,6 +1184,7 @@ async fn run_server(cfg: Cfg) {
                                 }
                             }
                         });
+                        s.tasks.lock().unwrap().push(h.abort_handle());
                         s
                     }
                 }
@@ -1296,8 +1224,10 @@ fn print_stats(name: &str, s: &Session) {
         rbytes += b;
     }
     let hist: Vec<String> = s.hold_hist.iter().map(|h| h.load(Relaxed).to_string()).collect();
-    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms parity_tx={} parity_recovered={} replayed={} hold_hist={} hold_max_ms={:.1} overflow={} retx_segs={} retx_bytes={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
-        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.parity_tx.load(Relaxed), s.parity_recovered.load(Relaxed), s.replayed.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), rsegs, rbytes);
+    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms oversize={} replayed={} hold_hist={} hold_max_ms={:.1} overflow={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
+        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), s.replayed.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), rsegs, rbytes,
+        s.lanes.iter().map(|l| l.cw4_episodes.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.cw4_longest_ns.load(Relaxed)).max().unwrap_or(0) as f64 / 1e6,
+        s.lanes.iter().map(|l| l.loss_entries.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.recov_entries.load(Relaxed)).sum::<u64>());
     for l in &s.lanes {
         line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
             l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed));
@@ -1305,8 +1235,18 @@ fn print_stats(name: &str, s: &Session) {
     eprintln!("{line}");
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // glibc malloc fragments badly across many threads when sessions come and go (measured: server RSS grew 7-12 MB per 100 client restarts
+    // with the defaults and stayed flat with these two limits): few arenas, and big blocks (the 8192-slot tables) always returned to the OS.
+    // This must happen BEFORE the runtime starts its worker threads, so main builds the runtime by hand.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 65536);
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime").block_on(real_main());
+}
+
+async fn real_main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && (args[1] == "version" || args[1] == "--version") {
         println!("udp2ntcp-rs {}", env!("CARGO_PKG_VERSION"));
@@ -1317,12 +1257,12 @@ async fn main() {
         std::process::exit(2);
     }
     let cfg = parse(&args[2..]);
-    if ![0, 2, 4, 8, 16].contains(&cfg.parity) {
-        eprintln!("-parity must be 0, 2, 4, 8 or 16");
-        std::process::exit(2);
-    }
     if cfg.psk.is_empty() || cfg.listen.is_empty() {
         eprintln!("-psk and -listen are required");
+        std::process::exit(2);
+    }
+    if args[1] == "client" && (cfg.lanes == 0 || cfg.lanes > 64) {
+        eprintln!("-lanes must be between 1 and 64");
         std::process::exit(2);
     }
     if args[1] == "client" {
@@ -1337,5 +1277,105 @@ async fn main() {
             std::process::exit(2);
         }
         run_server(cfg).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Cfg {
+        let mut c = parse(&[]);
+        c.psk = "k".into();
+        c.wait = Duration::from_millis(50);
+        c.batch = 1;
+        c
+    }
+
+    /// a session whose UDP output is a connected socket we can read from
+    async fn session(n: usize) -> (Arc<Session>, UdpSocket) {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.connect(rx.local_addr().unwrap()).await.unwrap();
+        tx.writable().await.unwrap(); // let the runtime register the socket as writable before the session sends
+        (Session::new(&cfg(), n, Arc::new(tx), true), rx)
+    }
+
+    #[tokio::test]
+    async fn every_expired_gap_is_skipped_in_one_pass() {
+        let (s, rx) = session(2).await;
+        let mut rb = new_reorder();
+        let mut out = Vec::new();
+        for seq in [1u32, 3, 5] {
+            s.push_owned(&mut rb, &mut out, seq, vec![seq as u8; 10]); // gaps at 0, 2, 4
+        }
+        assert_eq!(rb.held, 3);
+        let old = Instant::now() - Duration::from_secs(1);
+        for seq in [1usize, 3, 5] {
+            rb.at[seq] = old; // they have all been waiting for a second
+        }
+        rb.oldest = old;
+        s.expire(&mut rb, &mut out); // ONE call
+        s.drain_out(&mut out, &mut rb.pool);
+        assert_eq!(rb.held, 0, "all three gaps must go in one pass");
+        assert_eq!(s.skipped.load(Relaxed), 3);
+        let mut buf = [0u8; 64];
+        for want in [1u8, 3, 5] {
+            let n = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut buf)).await.unwrap().unwrap();
+            assert_eq!((n, buf[0]), (10, want));
+        }
+    }
+
+    #[tokio::test]
+    async fn requeue_moves_the_backlog_and_keeps_the_count_right() {
+        let (s, _rx) = session(2).await;
+        for l in &s.lanes {
+            l.alive.store(true, Relaxed);
+        }
+        for i in 0..10u8 {
+            Session::enqueue(&s.lanes[0], vec![i; 8], false);
+        }
+        assert_eq!(s.lanes[0].qlen.load(Relaxed), 10);
+        s.requeue(&s.lanes[0]).await;
+        assert_eq!(s.lanes[0].qlen.load(Relaxed), 0, "the dead lane's count is subtracted, not stored as 0 over a racing enqueue");
+        assert_eq!(s.lanes[1].qlen.load(Relaxed), 10);
+        assert_eq!(s.drops.load(Relaxed), 0);
+        assert!(!s.lanes[0].alive.load(Relaxed));
+    }
+
+    #[tokio::test]
+    async fn a_lane_keeps_its_backlog_when_no_other_lane_is_up() {
+        let (s, _rx) = session(2).await;
+        for i in 0..5u8 {
+            Session::enqueue(&s.lanes[0], vec![i; 8], false);
+        }
+        // lane 1 was never up
+        s.requeue(&s.lanes[0]).await;
+        assert_eq!(s.drops.load(Relaxed), 0, "no drops: the frames stay on the lane");
+        assert_eq!(s.lanes[0].qlen.load(Relaxed), 5);
+        let mut g = s.lanes[0].rxs.lock().await;
+        let mut got = 0;
+        while g.0.try_recv().is_ok() {
+            got += 1;
+        }
+        assert_eq!(got, 5);
+    }
+
+    #[tokio::test]
+    async fn oversize_datagrams_are_refused() {
+        let (s, _rx) = session(1).await;
+        s.lanes[0].alive.store(true, Relaxed);
+        s.send_wait(&vec![0u8; MAX_DATAGRAM + 1]).await;
+        assert_eq!(s.oversize.load(Relaxed), 1);
+        assert_eq!(s.lanes[0].qlen.load(Relaxed), 0);
+        s.send_wait(&vec![0u8; MAX_DATAGRAM]).await;
+        assert_eq!(s.lanes[0].qlen.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn lanes_flag_and_defaults() {
+        let c = parse(&["-lanes".into(), "4".into(), "-user-timeout".into(), "3000".into()]);
+        assert_eq!((c.lanes, c.user_timeout), (4, 3000));
+        assert_eq!(parse(&[]).user_timeout, 5000);
     }
 }
