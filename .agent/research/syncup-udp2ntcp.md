@@ -58,3 +58,63 @@ Loopback CPU per delivered packet (both ends, 4 lanes, 100k pps x 1380 B): v0.0.
 
 ## 8. Files
 `.agent/history/prototype-go/` (Go prototype), `udp2ntcp-rs` (Rust, v0.0.1-v0.0.4, git tags v0.0.1-v0.0.4), `.agent/history/UDP2NTCP.md` (design and version notes), `lab/lab.py` + `bufexp2.py` (lab and test matrices), dashboard tab Exploration.
+
+---
+
+# Update 2 (12:50): what the last tests showed
+
+Method for all of this: site-a <-> relay, 4 lanes, 15 s runs with 3 s omitted, 3 repeats per cell, `-P 1` and `-P 8`, setups ALTERNATED (ABAB) wherever possible, medians with quartile range [Q1-Q3], the tool's own counters recorded per run (late, skipped, drops on both ends). All runs off-peak (08:50-12:50 local, +07). Mbps up/down. Binary: v0.0.4 unless noted.
+
+## A. Loose against tuned (alternating, 24 runs per row)
+Tuned = queue 16, wait 15 ms, lane health on. Loose = queue 256, wait 50 ms, no health.
+| | 1 str up | 1 str down | 8 str up | 8 str down | ping8 p50 |
+|---|---|---|---|---|---|
+| tuned | 215 [38-282] | 125 [102-451] | 309 [295-364] | 471 | 27 ms |
+| loose | 176 [50-344] | 456 [285-460] | 388 [323-432] | 466 | 29 ms |
+Loose has 4-10x fewer late/skipped packets and the same latency: the kernel's own TCP_NOTSENT_LOWAT limit, not the tool's tight queue, keeps the backlog small.
+
+## B. One factor at a time from the loose base (two alternating rounds, 24 runs per row)
+| setup | 1 str up | 1 str down | 8 str up | 8 str down | late packets | tail drops |
+|---|---|---|---|---|---|---|
+| loose base | 308 [243-406] | 207 [161-457] | 369 [307-430] | 461 | 27,000 | 7,500 |
+| + lane health | 160 [32-426] | 157 [126-240] | 283 [195-411] | 468 | 48,000 | 6,500 |
+| + wait 15 ms | 144 [110-304] | 300 [140-459] | 350 [266-414] | 468 | 132,000 | 18,000 |
+| + queue 16 | 354 [285-420] | 221 [160-462] | 402 [390-412] | 471 | 25,000 | 14,000 |
+Lane health is the worst feature (single-stream upload down to 25-46 Mbps in one round). A short wait multiplies late packets by 5. Latency (ping8 p50 20-22 up) is unaffected by any of them.
+
+## C. Why single-stream download flips between two speeds (23 runs)
+Fast runs (451-467 Mbps): loaded ping 28-56 ms, relay lane retransmits median 87,383 (the pipe was full and the lanes absorbed the loss). Slow runs (96-290): ping idle 18 ms, lane retransmits median 145, no tail drops, no kernel UDP buffer errors on either host, but the inner iperf retransmitted 6x more (95 vs 15 segments). The pipe was empty: the inner CUBIC flow sat at a low window. Hypothesis: one loss/reordering event at full rate costs CUBIC ~9 s to recover at 450 Mbps x 21 ms, which is most of a 15 s run, so a run is either event-free (~460) or event-hit (~130-250). 8 streams hide this.
+
+## D. Never skip a gap (wait 500 ms), alternating against wait 50 ms (queue 16, 24 runs per row)
+| | 1 str up | 1 str down | 8 str up | 8 str down | late packets | ping8 p50 (worst) |
+|---|---|---|---|---|---|---|
+| wait 50 ms | 191 [113-360] | 253 [185-410] | 238 [179-378] | 463 | 28,233 | 18/48 (-) |
+| wait 500 ms (never skip) | **407 [383-442]** | **468 [462-474]** | **393 [357-407]** | 468 | **446** | 19/53 |
+Single-stream download became stable: all six runs 460-475. Confirms: a skipped gap becomes a late packet, the inner CUBIC reacts, and the run is lost.
+
+## E. Never skip: queue 16 against queue 128 (alternating, 12:15-12:36), and a same-day per-flow control (12:36-12:47)
+| | 1 str up | 1 str down | 8 str up | 8 str down | ping8 p50 (worst) | relay CPU |
+|---|---|---|---|---|---|---|
+| udp2ntcp never skip, queue 16 | 235 [171-273] | 464 [462-469] | 203 [193-214] | 465 | 18/50 (54/220) | 30% |
+| udp2ntcp never skip, queue 128 | 302 [215-358] | 456 [451-469] | 261 [176-350] | 401 [338-461] | 18/43 (70/156) | 32% |
+| 4 per-flow lanes, tcp 64M / udp 1M / lowat 64K | 343 [294-416] | 359 [295-462] | **461 [429-466]** | **484** | 52/57 (194/256) | 50% |
+Per round (1 str up): queue 16 171, 298, 270 then 273, 199, 142; queue 128 430, 358, 355 then 249, 215, 134. The second round is lower for both, so the link degraded between rounds and the queue effect is not separable. The same build gave 1-stream upload 407 [383-442] in test D one hour earlier. Tail drops stay at ~0.2% of packets (12-15k per 24 runs) even with queue 128 and the 8 ms time budget.
+
+## F. Running now (ends ~13:22)
+`vs`: 4 per-flow lanes and udp2ntcp (never skip, queue 128) ALTERNATING inside one sweep, 3 setups each, so link drift hits both. Result to be added.
+
+## G. What we now believe
+1. Download is solved in udp2ntcp: never skipping gives a steady 456-468 Mbps for one stream and ~465 for eight, better and steadier than per-flow (359 [295-462] for one stream).
+2. Reordering (skipped gaps -> late packets) is what ruins single-stream CUBIC; counters of late packets, not drops, track the slow runs.
+3. Lane health (TCP_INFO penalty/skip) hurts; the 15 ms wait hurts; the queue size is unresolved.
+4. Upload is the unsolved problem: 203-407 for udp2ntcp depending on the hour, against 461 for eight per-flow streams in the same afternoon. Likely cause: on the lossy uplink one lane stalls in TCP recovery and, with a shared sequence and no skipping, every lane waits for it (per-flow lanes only stall the flows on that lane).
+5. Latency under load favours udp2ntcp on upload (18 ms vs 52 ms), similar on download.
+6. Link drift is large within an hour; single comparisons are unreliable.
+
+## H. Open questions
+1. How should the upload stall be avoided without skipping? Options: reorder per group of lanes, parity/XOR or replay so a stalled lane's packets are covered by another lane, hedging data packets (not only small ones) when a lane enters recovery, or a wait that adapts to the lane's loss state.
+2. Where do the ~0.2% tail drops come from even with queue 128 + 8 ms budget (bursts from TSO/GSO?), and should drop be replaced by backpressure on the UDP socket?
+3. Planned v0.0.5: reorder wait 500 ms by default (with a bound for a dead lane), remove lane health, queue to be chosen. Anything else to include before the evening-peak test?
+4. Is it reasonable to stop here and use udp2ntcp for download and latency, per-flow lanes for upload, or must one tool do both?
+5. Test design for the evening peak (19:00-22:00): which comparisons and how many alternating rounds?
+6. Lane-death re-queue is still unverified (a deterministic fault-injection flag, e.g. kill lane 0 after N packets, is the planned way).
