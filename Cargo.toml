@@ -1,6 +1,6 @@
 [package]
 name = "udp2ntcp-rs"
-version = "0.0.16"
+version = "0.0.17"
 edition = "2021"
 description = "UDP over N TCP lanes with in-order delivery (Rust port of prototype-go)"
 
