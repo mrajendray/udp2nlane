@@ -1,0 +1,40 @@
+# udp2ntcp: one UDP flow over N TCP lanes (custom tool, prototype)
+
+Code: `.agent/history/prototype-go/` (Go, standard library only, static binary `bin/udp2ntcp`).
+
+## Why
+Per-flow lanes pin one stream to one lane, so a single stream is limited by one lane's buffer (small buffers = low latency but
+slow single streams, big buffers = fast but 200 ms ping under load). Per-packet striping with plain WireGuard failed because packets
+arrive out of order over independent TCP connections. MPTCP did not reach the speed. udp2ntcp stripes **and** puts the packets back in
+order, with the lane buffers kept small.
+
+## What it does
+```
+WireGuard ->UDP-> client ==N outbound TCP lanes==> server ->UDP-> WireGuard
+```
+- Every datagram gets a frame header (length u16, sequence u32) and goes to the **least loaded live lane** (queue length), so one flow uses all lanes.
+- The receiver holds out-of-order datagrams and delivers them **in order** to the UDP socket. A gap is skipped after `-wait` (default 30 ms) or when `-hold` datagrams are waiting; a datagram arriving after its gap was skipped is still delivered (WireGuard accepts reordering).
+- A full queue (`-queue` frames per lane, all lanes full) **drops** the datagram: bounded delay, and the loss signal makes the inner CUBIC back off.
+- All lanes are opened by the client (outbound only, no inbound port at site-a). The first bytes on a lane are a handshake with the session id, lane index and an HMAC of the shared key; the server groups lanes into one session and gives each session its own UDP socket towards the WireGuard server.
+- A dead lane is re-dialled with backoff; frames queued for it are lost (TCP lost them anyway); the other lanes carry on.
+- Socket options are **per socket**, not system-wide: `TCP_CONGESTION` (default bbr), `TCP_NODELAY`, `TCP_NOTSENT_LOWAT` (`-lowat`, default 64 KB), `SO_SNDBUF`/`SO_RCVBUF` (`-sndbuf`, `-rcvbuf`, default autotune). This removes the system-wide `tcp_notsent_lowat` risk.
+- `-stats 10s` prints per lane: sent, received, queue length, full count, reconnects; and per session: delivered, reordered, late, skipped, drops.
+
+## Usage
+```
+udp2ntcp client -listen 127.0.0.1:3400 -connect relay:8300 -lanes 8 -psk KEY
+udp2ntcp server -listen 0.0.0.0:8300 -forward 127.0.0.1:51820 -psk KEY
+```
+WireGuard on the client uses `Endpoint = 127.0.0.1:3400`. MTU: the frame adds 6 bytes per datagram (about 0.4%).
+
+## Known limits of the prototype
+- No flow awareness: the packets are already encrypted, so it cannot do per-flow fairness. Put CAKE or fq_codel on the WireGuard interface (before encryption) if that is needed.
+- The reorder wait adds up to `-wait` of delay when a lane stalls (loss on that lane). Too small = reordering reaches the inner TCP, too large = spikes. To be tuned.
+- Lane choice is by queue length only; no use of `TCP_INFO` (rtt, delivery rate) yet.
+- The queue limit is in frames, not bytes or time (no CoDel-style drop by sojourn time yet).
+- One goroutine per lane direction and a mutex around the reorder buffer: fine for 500 Mbps on this hardware as far as tested on loopback, not yet profiled.
+- No fixed lane count adaptation, no admin socket, no metrics endpoint.
+
+## Status
+- Loopback test: 4 lanes, 20,000 datagrams, none lost, all in order. 1 lane with a 50-packet burst drops 4.5% (queue of 16 frames).
+- Next: lab runs over the real link (site-a to vps-a) with WireGuard on top, 1 and 8 streams, against per-flow lanes (matrix `u2n`).
