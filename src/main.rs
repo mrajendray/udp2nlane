@@ -56,6 +56,8 @@ struct Cfg {
     session_idle: Duration, // server: a session with no live lane and no traffic for this long is removed
     testrest: Option<(usize, i64, i64)>, // test only: -test-rest K:FROM_MS:TO_MS: lane K gets no frames (fast path included) between those times after the first datagram
     intake: Duration,   // -intake-delay MS: user-space intake queue with CoDel (target = this value, interval 100 ms); zero = off
+    lossless: bool,     // -lossless 1: keep written frames per lane until the kernel reports them acknowledged; a dying lane re-sends them on the others
+    kill_rst: bool,     // test only: -kill-lane0-after closes with a reset (linger 0) instead of a clean shutdown
     epoch: bool,        // -epoch 1 (both ends): magic U2N2, server nonce, server epoch in the answer; the client resets once when the epoch changes
     seq_start: u32,     // test only: first sequence number (both ends), to cross the 2^32 wrap
     rate_auto: Option<(u64, u64)>, // -rate-auto MIN:MAX Mbit: the bucket rate follows the lanes' retransmitted share (needs no -rate-total; starts at MAX)
@@ -78,7 +80,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, epoch: false, seq_start: 0, rate_auto: None, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
+        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, lossless: false, kill_rst: false, epoch: false, seq_start: 0, rate_auto: None, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
     let mut udp_set = false;
     while i < args.len() {
@@ -126,6 +128,8 @@ fn parse(args: &[String]) -> Cfg {
                 }
             }
             "loss-target" => c.loss_target = v.parse().unwrap_or(0.5),
+            "lossless" => c.lossless = v == "1",
+            "test-kill-rst" => c.kill_rst = v == "1",
             "epoch" => c.epoch = v == "1",
             "test-seq-start" => c.seq_start = v.parse().unwrap_or(0),
             "rate-total" => c.rate = v.parse().unwrap_or(0),
@@ -235,6 +239,8 @@ struct Lane {
     tx_pk: AtomicU64,
     wr: AtomicU64,         // diagnostics: write calls and bytes written to this lane's socket
     wb: AtomicU64,
+    ring: Mutex<VecDeque<(u64, Vec<u8>)>>, // lossless: (cumulative end offset on this connection, frame) for written data frames not yet acknowledged
+    woff: AtomicU64,
     d_bsent: AtomicU64, d_bretx: AtomicU64, // tcp_info bytes_sent / bytes_retrans (cumulative per socket)
     d_busy: AtomicU64, d_rwnd: AtomicU64, d_sndl: AtomicU64, d_dr: AtomicU64, d_pr: AtomicU64, d_cw: AtomicU64, // tcp_info snapshots: busy / rwnd-limited / sndbuf-limited ms, delivery and pacing rate (B/s), cwnd
     rx_pk: AtomicU64,
@@ -247,7 +253,7 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
 
@@ -590,6 +596,17 @@ impl Session {
                     l.d_pr.store(u64at(104), Relaxed);
                     l.d_cw.store(u32at(80) as u64, Relaxed);
                 }
+                if self.cfg.lossless && len >= 128 {
+                    let acked = u64::from_ne_bytes([buf[120], buf[121], buf[122], buf[123], buf[124], buf[125], buf[126], buf[127]]);
+                    let mut ring = l.ring.lock().unwrap();
+                    let mut pool = l.fpool.lock().unwrap();
+                    while ring.front().map(|f| f.0 <= acked).unwrap_or(false) {
+                        let (_, fr) = ring.pop_front().unwrap();
+                        if pool.len() < 8192 {
+                            pool.push(fr);
+                        }
+                    }
+                }
                 if len >= 216 {
                     let u64at = |o: usize| u64::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]]);
                     l.d_bsent.store(u64at(200), Relaxed);
@@ -648,6 +665,14 @@ impl Session {
             }
             while let Ok(f) = g.0.try_recv() {
                 frames.push(f);
+            }
+        }
+        // lossless: frames written to the dead connection that were never acknowledged go first (the kernel may have lost them)
+        let unacked: Vec<Vec<u8>> = l.ring.lock().unwrap().drain(..).map(|(_, f)| f).collect();
+        for fr in unacked {
+            match self.pick(Some(l.idx), true) {
+                Some(o) => Self::enqueue(o, fr, true),
+                None => Self::enqueue(l, fr, true),
             }
         }
         // subtract what was taken out; a frame another thread queued meanwhile stays counted
@@ -1109,6 +1134,7 @@ async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) 
 }
 
 async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, s: Arc<Session>, kill0: u64, testdrop: u64) {
+    let (lossless, kill_rst) = (s.cfg.lossless, s.cfg.kill_rst);
     let mut my_gen = s.reset_gen.load(Relaxed);
     let mut dcount: u64 = 0;
     let mut g = l.rxs.lock().await; // one writer per lane at a time
@@ -1181,7 +1207,26 @@ async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, s: Arc<Session>, kill0: u64
         l.wb.fetch_add(buf.len() as u64, Relaxed);
         l.room.notify_waiters();
         let mut done = std::mem::take(&mut *l.pending.lock().unwrap());
-        {
+        if lossless {
+            let mut off = l.woff.load(Relaxed);
+            let mut ring = l.ring.lock().unwrap();
+            let mut pool = l.fpool.lock().unwrap();
+            for fr in done.drain(..) {
+                off += fr.len() as u64;
+                if fr.len() >= HDR && fr[0] & 0x80 == 0 {
+                    ring.push_back((off, fr));
+                    if ring.len() > 2048 {
+                        let (_, old) = ring.pop_front().unwrap();
+                        if pool.len() < 8192 {
+                            pool.push(old);
+                        }
+                    }
+                } else if pool.len() < 8192 {
+                    pool.push(fr);
+                }
+            }
+            l.woff.store(off, Relaxed);
+        } else {
             let mut pool = l.fpool.lock().unwrap();
             for fr in done.drain(..) {
                 if pool.len() < 8192 {
@@ -1193,7 +1238,14 @@ async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, s: Arc<Session>, kill0: u64
         if kill0 > 0 && l.idx == 0 && !l.killed.load(Relaxed) && l.tx_pk.load(Relaxed) >= kill0 {
             // fault injection (test only): close this lane's connection; run_lane re-queues what is left on the other lanes
             l.killed.store(true, Relaxed);
-            let _ = w.shutdown().await;
+            if kill_rst {
+                let lg = libc::linger { l_onoff: 1, l_linger: 0 };
+                unsafe {
+                    libc::setsockopt(l.fd.load(Relaxed), libc::SOL_SOCKET, libc::SO_LINGER, &lg as *const libc::linger as *const libc::c_void, std::mem::size_of::<libc::linger>() as u32);
+                }
+            } else {
+                let _ = w.shutdown().await;
+            }
             return;
         }
     }
@@ -1203,6 +1255,7 @@ async fn run_lane(s: Arc<Session>, l: Arc<Lane>, stream: TcpStream) {
     l.kick.notify_waiters(); // end a previous connection of this lane
     let my = l.gen.fetch_add(1, Relaxed) + 1;
     s.requeue(&l).await; // frames left by a previous connection of this lane go to the other lanes
+    l.woff.store(0, Relaxed);
     l.alive.store(true, Relaxed);
     l.room.notify_waiters();
     l.fd.store(stream.as_raw_fd(), Relaxed);
