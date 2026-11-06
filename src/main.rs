@@ -60,7 +60,7 @@ struct Cfg {
     queue_ms: Duration, // -queue-ms MS (v0.0.17): per-lane queue limit = lane rate x MS / 1400 frames, floor 16, ceiling 1024 (0 = off)
     lowat_ms: Duration, // -lowat-ms MS: TCP_NOTSENT_LOWAT = lane rate x MS, 16 KB..256 KB, re-applied when the rate moves > 25% (0 = off)
     udpbuf_ms: Duration, // -udpbuf-ms MS: kernel UDP buffer = sum of lane rates x MS, 256 KB..16 MB; only with the intake queue off (0 = off)
-    rtt_auto: bool,     // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 200..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
+    rtt_auto: bool,     // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 500..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
     wait_set: bool,
     hold: usize,        // -hold SLOTS: reorder window in packets (0 = grows with the measured packet rate, 0.5 s worth, 8192..65536)
     lane_rest: bool,    // -lane-rest 1: track each lane's BBR min-RTT timer (TCP_CC_INFO) and rest the lane across its expiry, one lane at a time
@@ -285,18 +285,14 @@ impl Lane {
 }
 
 /// the -rate-auto law (kbit/s in, kbit/s out): share = retransmitted bytes in % of sent bytes over the last second
-/// the -rate-auto law v3 (kbit/s in, kbit/s out): share = retransmitted bytes in % of sent bytes over the last 500 ms.
-/// `clean_run` = consecutive clean steps; `last_bad` = the rate at which the share last crossed the target (0 = never).
-/// Down: share > 4 x target: x0.85; share > target: x0.95 but not below 0.85 x last_bad in one step.
-/// Up (clean, binding): below 0.9 x last_bad (or no last_bad): +2% of MAX per step, +5% after 10 clean steps; above it: +0.5% of MAX.
-fn auto_next(cur: u64, share: f64, target: f64, binding: f64, min: u64, max: u64, clean_run: u32, last_bad: u64) -> u64 {
-    let next = if share > 4.0 * target {
+/// `clean_run` = consecutive clean steps so far: up to 9 the climb is 2% of MAX per step, from 10 it is 5%
+fn auto_next(cur: u64, share: f64, target: f64, binding: f64, min: u64, max: u64, clean_run: u32) -> u64 {
+    let next = if share > 2.0 * target {
         (cur as f64 * 0.85) as u64
     } else if share > target {
-        ((cur as f64 * 0.95) as u64).max((last_bad as f64 * 0.85) as u64).min(cur)
+        (cur as f64 * 0.97) as u64
     } else if share < target / 2.0 && binding > 0.2 {
-        let step = if last_bad > 0 && cur as f64 >= 0.9 * last_bad as f64 { 5 } else if clean_run >= 10 { 50 } else { 20 };
-        cur + max * step
+        cur + max * if clean_run >= 10 { 50 } else { 20 }
     } else {
         cur
     };
@@ -560,8 +556,6 @@ impl Session {
         let mut prev = vec![(0u64, 0u64); n];
         let mut prev_blocked = 0u64;
         let mut clean_run = 0u32;
-        let mut clean_total = 0u32;
-        let mut last_bad = 0u64;
         let t0 = Instant::now();
         loop {
             sleep(Duration::from_millis(500)).await;
@@ -583,19 +577,9 @@ impl Session {
             prev_blocked = blocked;
             let cur = self.rate_kbit.load(Relaxed);
             let share = if ds > 50_000 { dr as f64 / ds as f64 * 100.0 } else { f64::NAN };
-            let next = if up > 0 && share.is_finite() { auto_next(cur, share, self.cfg.loss_target, binding * 2.0, min, max, clean_run, last_bad) } else { cur };
+            let next = if up > 0 && share.is_finite() { auto_next(cur, share, self.cfg.loss_target, binding * 2.0, min, max, clean_run) } else { cur };
             if share.is_finite() {
-                if share > self.cfg.loss_target {
-                    clean_run = 0;
-                    last_bad = cur;
-                    clean_total = 0;
-                } else {
-                    clean_run += 1;
-                    clean_total += 1;
-                    if clean_total % 20 == 0 && last_bad > 0 {
-                        last_bad += last_bad / 100; // forget the ceiling slowly: +1% per 10 clean seconds
-                    }
-                }
+                clean_run = if share <= self.cfg.loss_target { clean_run + 1 } else { 0 };
             }
             if next != cur {
                 self.rate_kbit.store(next, Relaxed);
@@ -839,7 +823,7 @@ impl Session {
                 if self.cfg.rtt_auto && mx > 0 {
                     self.max_rtt_us.store(mx, Relaxed);
                     if !self.cfg.wait_set {
-                        self.wait_ns.store((8 * mx * 1000).clamp(200_000_000, 1_000_000_000), Relaxed);
+                        self.wait_ns.store((8 * mx * 1000).clamp(500_000_000, 1_000_000_000), Relaxed); // floor above the 200-290 ms ProbeRTT stalls
                     }
                 }
                 if !self.cfg.udpbuf_ms.is_zero() && self.cfg.intake.is_zero() && sum > 0 {
@@ -2047,17 +2031,14 @@ mod tests {
     fn the_adaptive_rate_law() {
         // MIN 250, MAX 520 Mbit; target 0.5%
         let (min, max) = (250, 520);
-        assert_eq!(auto_next(520_000, 2.5, 0.5, 0.9, min, max, 0, 0), 442_000); // above 4 x target: x 0.85
-        assert_eq!(auto_next(500_000, 0.7, 0.5, 0.9, min, max, 0, 0), 475_000); // above target: x 0.95
-        assert_eq!(auto_next(500_000, 0.7, 0.5, 0.9, min, max, 0, 480_000), 500_000 * 95 / 100); // 475k is above 0.85 x 480k = 408k: unchanged
-        assert_eq!(auto_next(420_000, 0.7, 0.5, 0.9, min, max, 0, 480_000), 408_000); // floor 0.85 x last_bad
-        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.5, min, max, 0, 0), 410_400); // clean and binding: + 2% of MAX
-        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.5, min, max, 10, 0), 426_000); // after 10 clean steps: + 5% of MAX
-        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.5, min, max, 10, 440_000), 402_600); // above 0.9 x last_bad: + 0.5% of MAX
-        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.1, min, max, 0, 0), 400_000); // clean but not binding: hold
-        assert_eq!(auto_next(400_000, 0.4, 0.5, 0.9, min, max, 0, 0), 400_000); // between half target and target: hold
-        assert_eq!(auto_next(519_000, 0.0, 0.5, 1.0, min, max, 0, 0), 520_000); // clamp to MAX
-        assert_eq!(auto_next(255_000, 3.0, 0.5, 1.0, min, max, 0, 0), 250_000); // clamp to MIN
+        assert_eq!(auto_next(520_000, 1.5, 0.5, 0.9, min, max, 0), 442_000); // above 2 x target: x 0.85
+        assert_eq!(auto_next(500_000, 0.7, 0.5, 0.9, min, max, 0), 485_000); // above target: x 0.97
+        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.5, min, max, 0), 410_400); // clean and binding: + 2% of MAX
+        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.5, min, max, 10), 426_000); // after 10 clean steps: + 5% of MAX
+        assert_eq!(auto_next(400_000, 0.1, 0.5, 0.1, min, max, 0), 400_000); // clean but not binding: hold
+        assert_eq!(auto_next(400_000, 0.4, 0.5, 0.9, min, max, 0), 400_000); // between half target and target: hold
+        assert_eq!(auto_next(519_000, 0.0, 0.5, 1.0, min, max, 0), 520_000); // clamp to MAX
+        assert_eq!(auto_next(255_000, 3.0, 0.5, 1.0, min, max, 0), 250_000); // clamp to MIN
     }
 
     #[test]
