@@ -138,6 +138,7 @@ fn tune_fd(cfg: &Cfg, fd: i32) {
 // ------------------------------------------------------------------ lane
 struct Lane {
     idx: usize,
+    fpool: FramePool,
     alive: AtomicBool,
     q: Mutex<VecDeque<Vec<u8>>>,
     qlen: AtomicUsize, // frames queued or being written
@@ -157,8 +158,8 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(idx: usize) -> Lane {
-        Lane { idx, alive: AtomicBool::new(false), q: Mutex::new(VecDeque::new()), qlen: AtomicUsize::new(0), notify: Notify::new(), kick: Notify::new(),
+    fn new(idx: usize, fpool: FramePool) -> Lane {
+        Lane { idx, fpool, alive: AtomicBool::new(false), q: Mutex::new(VecDeque::new()), qlen: AtomicUsize::new(0), notify: Notify::new(), kick: Notify::new(),
             gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
@@ -170,11 +171,24 @@ struct Reorder {
     slots: Vec<Option<Vec<u8>>>,
     held: usize,
     oldest: Instant,
+    pool: Vec<Vec<u8>>, // recycled payload buffers (no allocation per received packet in steady state)
 }
+
+impl Reorder {
+    fn take(&mut self, p: &[u8]) -> Vec<u8> {
+        let mut v = self.pool.pop().unwrap_or_default();
+        v.clear();
+        v.extend_from_slice(p);
+        v
+    }
+}
+
+type FramePool = Arc<Mutex<Vec<Vec<u8>>>>; // recycled send frames, shared by the sender and the lane writers
 
 struct Session {
     cfg: Cfg,
     lanes: Vec<Arc<Lane>>,
+    fpool: FramePool,
     udp: Arc<UdpSocket>,
     connected: bool,
     peer: Mutex<Option<SocketAddr>>,
@@ -195,10 +209,11 @@ struct Session {
 
 impl Session {
     fn new(cfg: &Cfg, n: usize, udp: Arc<UdpSocket>, connected: bool) -> Arc<Session> {
+        let fpool: FramePool = Arc::new(Mutex::new(Vec::new()));
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(0), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0), skipped_rto: AtomicU64::new(0),
-            rb: Mutex::new(Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: Instant::now() }),
+            rb: Mutex::new(Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: Instant::now(), pool: Vec::new() }),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
             last_rx: AtomicI64::new(now_ns()),
         });
@@ -210,7 +225,8 @@ impl Session {
                 if rb.held > 0 && rb.oldest.elapsed() > Duration::from_nanos(t.wait_ns.load(Relaxed)) {
                     let mut out = Vec::new();
                     t.skip(&mut rb, &mut out);
-                    t.drain_out(&mut out);
+                    let rbm = &mut *rb;
+                    t.drain_out(&mut out, &mut rbm.pool);
                 }
             }
         });
@@ -297,6 +313,12 @@ impl Session {
         best
     }
 
+    fn frame(&self) -> Vec<u8> {
+        let mut v = self.fpool.lock().unwrap().pop().unwrap_or_else(|| Vec::with_capacity(2048));
+        v.clear();
+        v
+    }
+
     fn enqueue(l: &Lane, fr: Vec<u8>, front: bool) {
         l.qlen.fetch_add(1, Relaxed);
         {
@@ -317,7 +339,7 @@ impl Session {
         }
         if self.cfg.fast > 0 && p.len() <= self.cfg.fast {
             // small datagram (ping, ACK, keepalive): no sequence number, front of the least loaded lane, optionally on a second lane too
-            let mut fr = Vec::with_capacity(HDR + p.len());
+            let mut fr = self.frame();
             fr.extend_from_slice(&((p.len() as u16) | 0x8000).to_be_bytes());
             fr.extend_from_slice(&[0, 0, 0, 0]);
             fr.extend_from_slice(p);
@@ -340,7 +362,7 @@ impl Session {
             return;
         };
         let seq = self.seq.fetch_add(1, Relaxed);
-        let mut fr = Vec::with_capacity(HDR + p.len());
+        let mut fr = self.frame();
         fr.extend_from_slice(&(p.len() as u16).to_be_bytes());
         fr.extend_from_slice(&seq.to_be_bytes());
         fr.extend_from_slice(p);
@@ -357,15 +379,18 @@ impl Session {
     }
 
     /// with batching, in-order datagrams are collected and written to the UDP socket with one sendmmsg while the reorder lock is held
-    fn emit(&self, out: &mut Vec<Vec<u8>>, p: Vec<u8>) {
+    fn emit(&self, pool: &mut Vec<Vec<u8>>, out: &mut Vec<Vec<u8>>, p: Vec<u8>) {
         if self.cfg.batch > 1 {
             out.push(p);
         } else {
             self.deliver(&p);
+            if pool.len() < 8192 {
+                pool.push(p);
+            }
         }
     }
 
-    fn drain_out(&self, out: &mut Vec<Vec<u8>>) {
+    fn drain_out(&self, out: &mut Vec<Vec<u8>>, pool: &mut Vec<Vec<u8>>) {
         if out.is_empty() {
             return;
         }
@@ -374,7 +399,11 @@ impl Session {
         } else {
             self.send_many(out);
         }
-        out.clear();
+        for v in out.drain(..) {
+            if pool.len() < 8192 {
+                pool.push(v);
+            }
+        }
     }
 
     fn send_many(&self, out: &[Vec<u8>]) {
@@ -417,7 +446,7 @@ impl Session {
         }
     }
 
-    fn push(&self, seq: u32, p: Vec<u8>) {
+    fn push(&self, seq: u32, p: &[u8]) {
         self.last_rx.store(now_ns(), Relaxed);
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut rb = self.rb.lock().unwrap();
@@ -428,16 +457,23 @@ impl Session {
         loop {
             let d = seq.wrapping_sub(rb.next);
             if d == 0 {
-                self.emit(&mut out, p);
+                if self.cfg.batch > 1 {
+                    let v = rb.take(p);
+                    out.push(v);
+                } else {
+                    self.deliver(p); // in order: straight from the read buffer, no copy
+                }
                 rb.next = rb.next.wrapping_add(1);
                 self.flush(&mut rb, &mut out);
-                self.drain_out(&mut out);
+                let rbm = &mut *rb;
+                self.drain_out(&mut out, &mut rbm.pool);
                 return;
             } else if d >= 0x8000_0000 {
                 // arrived after its gap was skipped: still hand it over, WireGuard accepts reordering
                 self.late.fetch_add(1, Relaxed);
-                self.drain_out(&mut out);
-                self.deliver(&p);
+                let rbm = &mut *rb;
+                self.drain_out(&mut out, &mut rbm.pool);
+                self.deliver(p);
                 return;
             } else if (d as usize) < HOLD_SLOTS {
                 let i = (seq as usize) & (HOLD_SLOTS - 1);
@@ -447,9 +483,11 @@ impl Session {
                 if rb.held == 1 {
                     rb.oldest = Instant::now();
                 }
-                rb.slots[i] = Some(p);
+                let v = rb.take(p);
+                rb.slots[i] = Some(v);
                 self.reordered.fetch_add(1, Relaxed);
-                self.drain_out(&mut out);
+                let rbm = &mut *rb;
+                self.drain_out(&mut out, &mut rbm.pool);
                 return;
             } else if rb.held == 0 {
                 // far in the future with nothing waiting: resynchronise
@@ -467,7 +505,7 @@ impl Session {
             match rb.slots[i].take() {
                 Some(p) => {
                     rb.held -= 1;
-                    self.emit(out, p);
+                    self.emit(&mut rb.pool, out, p);
                     rb.next = rb.next.wrapping_add(1);
                 }
                 None => break,
@@ -568,6 +606,7 @@ fn now_ns() -> i64 {
 // ------------------------------------------------------------------ lane I/O
 async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) {
     let mut h = [0u8; HDR];
+    let mut buf: Vec<u8> = vec![0u8; 32768];
     loop {
         if r.read_exact(&mut h).await.is_err() {
             return;
@@ -575,17 +614,16 @@ async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) 
         let raw = u16::from_be_bytes([h[0], h[1]]);
         let (fast, n) = (raw & 0x8000 != 0, (raw & 0x7fff) as usize);
         let seq = u32::from_be_bytes([h[2], h[3], h[4], h[5]]);
-        let mut p = vec![0u8; n];
-        if r.read_exact(&mut p).await.is_err() {
+        if r.read_exact(&mut buf[..n]).await.is_err() {
             return;
         }
         l.rx_pk.fetch_add(1, Relaxed);
         if fast {
             s.fast_rx.fetch_add(1, Relaxed);
             s.last_rx.store(now_ns(), Relaxed);
-            s.deliver(&p); // no sequence number: bypasses the reorder buffer
+            s.deliver(&buf[..n]); // no sequence number: bypasses the reorder buffer
         } else {
-            s.push(seq, p);
+            s.push(seq, &buf[..n]);
         }
     }
 }
@@ -600,6 +638,10 @@ async fn writer(mut w: BufWriter<OwnedWriteHalf>, l: Arc<Lane>) {
                 }
                 l.qlen.fetch_sub(1, Relaxed);
                 l.tx_pk.fetch_add(1, Relaxed);
+                let mut pool = l.fpool.lock().unwrap();
+                if pool.len() < 8192 {
+                    pool.push(fr);
+                }
             }
             None => {
                 if w.flush().await.is_err() {
@@ -825,6 +867,10 @@ fn print_stats(name: &str, s: &Session) {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && (args[1] == "version" || args[1] == "--version") {
+        println!("udp2ntcp-rs {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.len() < 2 || (args[1] != "client" && args[1] != "server") {
         eprintln!("usage: udp2ntcp-rs client|server [-listen A] [-connect A] [-forward A] [-lanes N] -psk KEY [-cc bbr] [-lowat B] [-sndbuf B] [-rcvbuf B] [-udpbuf B] [-queue N] [-wait 30ms] [-stats 10s]");
         std::process::exit(2);
