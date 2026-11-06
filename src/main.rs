@@ -51,6 +51,7 @@ struct Cfg {
     qdelay: Duration,   // per-lane queue limit as a time budget at the lane's pacing rate (0 = fixed -queue frames); -queue is then the floor
     qmax: usize,        // ceiling for the time-budget queue limit, in frames
     poll: Duration,     // how often TCP_INFO is read
+    kill0: u64,         // test only: lane 0 closes its connection after writing this many frames (0 = off)
 }
 
 fn dur(s: &str) -> Duration {
@@ -65,8 +66,8 @@ fn dur(s: &str) -> Duration {
 
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 8, psk: String::new(), cc: "bbr".into(), lowat: 65536,
-        sndbuf: 0, rcvbuf: 0, udpbuf: 4 << 20, queue: 16, wait: Duration::from_millis(30), stats: Duration::from_secs(10),
-        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25) };
+        sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
+        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0 };
     let mut i = 0;
     while i < args.len() {
         let k = args[i].trim_start_matches('-').to_string();
@@ -81,8 +82,8 @@ fn parse(args: &[String]) -> Cfg {
             "lowat" => c.lowat = v.parse().unwrap_or(65536),
             "sndbuf" => c.sndbuf = v.parse().unwrap_or(0),
             "rcvbuf" => c.rcvbuf = v.parse().unwrap_or(0),
-            "udpbuf" => c.udpbuf = v.parse().unwrap_or(4 << 20),
-            "queue" => c.queue = v.parse().unwrap_or(16),
+            "udpbuf" => c.udpbuf = v.parse().unwrap_or(1 << 20),
+            "queue" => c.queue = v.parse().unwrap_or(256),
             "wait" => c.wait = dur(&v),
             "hold" => {} // fixed window in this build
             "stats" => c.stats = dur(&v),
@@ -94,6 +95,7 @@ fn parse(args: &[String]) -> Cfg {
             "qdelay" => c.qdelay = dur(&v),
             "qmax" => c.qmax = v.parse().unwrap_or(1024),
             "poll" => c.poll = dur(&v),
+            "kill-lane0-after" => c.kill0 = v.parse().unwrap_or(0),
             "batch" => c.batch = v.parse::<usize>().unwrap_or(1).clamp(1, 64),
             _ => {
                 eprintln!("unknown flag -{k}");
@@ -143,6 +145,8 @@ fn tune_fd(cfg: &Cfg, fd: i32) {
 struct Lane {
     idx: usize,
     fpool: FramePool,
+    room: Arc<Notify>,    // notified when queue space was freed or a lane came up
+    killed: AtomicBool,
     alive: AtomicBool,
     ntx: mpsc::UnboundedSender<Vec<u8>>,  // normal frames
     ftx: mpsc::UnboundedSender<Vec<u8>>,  // fast-path frames (served first)
@@ -164,10 +168,10 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(idx: usize, fpool: FramePool) -> Lane {
+    fn new(idx: usize, fpool: FramePool, room: Arc<Notify>) -> Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
-        Lane { idx, fpool, alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
+        Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
             gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
@@ -189,6 +193,9 @@ struct Session {
     cfg: Cfg,
     lanes: Vec<Arc<Lane>>,
     fpool: FramePool,
+    room: Arc<Notify>,
+    late_dropped: AtomicU64,
+    dup_dropped: AtomicU64,
     udp: Arc<UdpSocket>,
     connected: bool,
     peer: Mutex<Option<SocketAddr>>,
@@ -211,9 +218,10 @@ struct Session {
 impl Session {
     fn new(cfg: &Cfg, n: usize, udp: Arc<UdpSocket>, connected: bool) -> Arc<Session> {
         let fpool: FramePool = Arc::new(Mutex::new(Vec::new()));
+        let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<(u32, Vec<u8>)>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(0), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0), skipped_rto: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -374,10 +382,15 @@ impl Session {
             Self::enqueue(a, fr, true);
             return;
         }
-        // pick the lane first: a datagram that is dropped must not use up a sequence number (the receiver would wait for it)
-        let Some(l) = self.pick(None, false) else {
+        if !self.try_send_normal(p) {
             self.drops.fetch_add(1, Relaxed);
-            return;
+        }
+    }
+
+    /// queue a normal datagram on the least loaded lane; false when every lane is full (nothing is consumed: no sequence number)
+    fn try_send_normal(&self, p: &[u8]) -> bool {
+        let Some(l) = self.pick(None, false) else {
+            return false;
         };
         let seq = self.seq.fetch_add(1, Relaxed);
         let mut fr = self.frame();
@@ -385,6 +398,28 @@ impl Session {
         fr.extend_from_slice(&seq.to_be_bytes());
         fr.extend_from_slice(p);
         Self::enqueue(l, fr, false);
+        true
+    }
+
+    /// like send(), but when every lane is full it WAITS for room instead of dropping: the pressure goes back into the kernel's
+    /// UDP receive buffer, which is the only place packets are lost (and which is small, so the inner TCP sees it early)
+    async fn send_wait(&self, p: &[u8]) {
+        if p.len() > 32767 {
+            return;
+        }
+        if self.cfg.fast > 0 && p.len() <= self.cfg.fast {
+            self.send(p);
+            return;
+        }
+        loop {
+            let notified = self.room.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable(); // register before checking, so a wake-up between the check and the wait is not lost
+            if self.try_send_normal(p) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn deliver(&self, p: &[u8]) {
@@ -497,10 +532,7 @@ impl Session {
 
     fn push_owned(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, seq: u32, p: Vec<u8>) {
         self.last_rx.store(now_ns(), Relaxed);
-        if !rb.started {
-            rb.started = true;
-            rb.next = seq;
-        }
+        rb.started = true; // a fresh session expects sequence 0; a session that resumes far ahead is resynchronised below
         loop {
             let d = seq.wrapping_sub(rb.next);
             if d == 0 {
@@ -510,15 +542,21 @@ impl Session {
                 return;
             } else if d >= 0x8000_0000 {
                 // arrived after its gap was skipped: still hand it over, WireGuard accepts reordering
+                // arrived after its gap was skipped (or a duplicate of a replayed frame): not delivered, so the inner TCP never sees
+                // an out-of-order or repeated packet; it counts as one loss, which is what it was
                 self.late.fetch_add(1, Relaxed);
-                self.drain_out(out, &mut rb.pool);
-                self.deliver(&p);
+                self.late_dropped.fetch_add(1, Relaxed);
+                if rb.pool.len() < 8192 {
+                    rb.pool.push(p);
+                }
                 return;
             } else if (d as usize) < HOLD_SLOTS {
                 let i = (seq as usize) & (HOLD_SLOTS - 1);
-                if rb.slots[i].is_none() {
-                    rb.held += 1;
+                if rb.slots[i].is_some() {
+                    self.dup_dropped.fetch_add(1, Relaxed); // already waiting: a duplicate
+                    return;
                 }
+                rb.held += 1;
                 rb.at[i] = Instant::now();
                 if rb.held == 1 {
                     rb.oldest = rb.at[i];
@@ -675,7 +713,7 @@ async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) 
     }
 }
 
-async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>) {
+async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, kill0: u64) {
     let mut g = l.rxs.lock().await; // one writer per lane at a time
     let (nrx, frx) = &mut *g;
     let mut buf: Vec<u8> = Vec::with_capacity(32768);
@@ -716,6 +754,7 @@ async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>) {
         // only now are they in the kernel socket
         l.qlen.fetch_sub(count, Relaxed);
         l.tx_pk.fetch_add(count as u64, Relaxed);
+        l.room.notify_waiters();
         let mut done = std::mem::take(&mut *l.pending.lock().unwrap());
         {
             let mut pool = l.fpool.lock().unwrap();
@@ -726,6 +765,12 @@ async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>) {
             }
         }
         *l.pending.lock().unwrap() = done;
+        if kill0 > 0 && l.idx == 0 && !l.killed.load(Relaxed) && l.tx_pk.load(Relaxed) >= kill0 {
+            // fault injection (test only): close this lane's connection; run_lane re-queues what is left on the other lanes
+            l.killed.store(true, Relaxed);
+            let _ = w.shutdown().await;
+            return;
+        }
     }
 }
 
@@ -734,12 +779,13 @@ async fn run_lane(s: Arc<Session>, l: Arc<Lane>, stream: TcpStream) {
     let my = l.gen.fetch_add(1, Relaxed) + 1;
     s.requeue(&l).await; // frames left by a previous connection of this lane go to the other lanes
     l.alive.store(true, Relaxed);
+    l.room.notify_waiters();
     l.fd.store(stream.as_raw_fd(), Relaxed);
     l.pen.store(0, Relaxed);
     l.rto.store(false, Relaxed);
     let (r, w) = stream.into_split();
     let rd = reader(BufReader::with_capacity(64 << 10, r), s.clone(), l.clone());
-    let wr = writer(w, l.clone());
+    let wr = writer(w, l.clone(), s.cfg.kill0);
     tokio::select! { _ = rd => {}, _ = wr => {}, _ = l.kick.notified() => {} }
     if l.gen.load(Relaxed) == my {
         l.alive.store(false, Relaxed);
@@ -814,7 +860,7 @@ async fn run_client(cfg: Cfg) {
                 }
             }
             for i in 0..n {
-                s.send(rb.packet(i));
+                s.send_wait(rb.packet(i)).await;
             }
         }
     }
@@ -830,7 +876,7 @@ async fn run_client(cfg: Cfg) {
                 *p = Some(a);
             }
         }
-        s.send(&buf[..n]);
+        s.send_wait(&buf[..n]).await;
     }
 }
 
@@ -905,13 +951,13 @@ async fn run_server(cfg: Cfg) {
                                 let mut rb = RecvBatch::new(s2.cfg.batch);
                                 while let Ok(n) = read_batch(&s2.udp, &mut rb).await {
                                     for i in 0..n {
-                                        s2.send(rb.packet(i));
+                                        s2.send_wait(rb.packet(i)).await;
                                     }
                                 }
                             } else {
                                 let mut buf = vec![0u8; 65536];
                                 while let Ok(k) = s2.udp.recv(&mut buf).await {
-                                    s2.send(&buf[..k]);
+                                    s2.send_wait(&buf[..k]).await;
                                 }
                             }
                         });
@@ -931,8 +977,8 @@ async fn run_server(cfg: Cfg) {
 
 fn print_stats(name: &str, s: &Session) {
     let held = s.held.load(Relaxed);
-    let mut line = format!("[{}] delivered={} reordered={} late={} skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
-        s.late.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000);
+    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
+        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000);
     for l in &s.lanes {
         line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
             l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed));
