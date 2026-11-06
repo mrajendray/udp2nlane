@@ -5,7 +5,7 @@
 //!
 //! Frame: len u16 | seq u32 | payload. Each datagram goes to the least loaded live lane; the receiver restores the order
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
@@ -53,7 +53,9 @@ struct Cfg {
     kill0: u64,         // test only: lane 0 closes its connection after writing this many frames (0 = off)
     user_timeout: u32,  // -user-timeout MS: TCP_USER_TIMEOUT on every lane, a lane with unacknowledged data for this long is closed (0 = off)
     session_idle: Duration, // server: a session with no live lane and no traffic for this long is removed
-    rate: u64,          // -rate-total MBIT: one token bucket at the intake for all lanes (frame bytes); lanes stay uncapped; exclusive with -pacing-total (0 = off)
+    testrest: Option<(usize, i64, i64)>, // test only: -test-rest K:FROM_MS:TO_MS: lane K gets no frames (fast path included) between those times after the first datagram
+    intake: Duration,   // -intake-delay MS: user-space intake queue with CoDel (target = this value, interval 100 ms); zero = off
+    rate: u64,          // -rate-total MBIT: one token bucket at the intake for all lanes (frame bytes); lanes stay uncapped unless -pacing-total is also given (a loose per-socket cap that only smooths bursts) (0 = off)
     pacing: u64,        // -pacing-total MBIT: SO_MAX_PACING_RATE on every lane = total / lanes (0 = off)
     testdrop: u64,      // test only: the writer silently skips every Nth data frame (simulates a frame lost on the wire)
 }
@@ -71,8 +73,9 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
+        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
+    let mut udp_set = false;
     while i < args.len() {
         let k = args[i].trim_start_matches('-').to_string();
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -86,7 +89,10 @@ fn parse(args: &[String]) -> Cfg {
             "lowat" => c.lowat = v.parse().unwrap_or(65536),
             "sndbuf" => c.sndbuf = v.parse().unwrap_or(0),
             "rcvbuf" => c.rcvbuf = v.parse().unwrap_or(0),
-            "udpbuf" => c.udpbuf = v.parse().unwrap_or(1 << 20),
+            "udpbuf" => {
+                c.udpbuf = v.parse().unwrap_or(1 << 20);
+                udp_set = true;
+            }
             "queue" => c.queue = v.parse().unwrap_or(256),
             "wait" => c.wait = dur(&v),
             "stats" => c.stats = dur(&v),
@@ -97,6 +103,13 @@ fn parse(args: &[String]) -> Cfg {
             "poll" => c.poll = dur(&v),
             "test-drop-every" => c.testdrop = v.parse().unwrap_or(0),
             "pacing-total" => c.pacing = v.parse().unwrap_or(0),
+            "test-rest" => {
+                let p: Vec<i64> = v.split(':').filter_map(|x| x.parse().ok()).collect();
+                if p.len() == 3 {
+                    c.testrest = Some((p[0] as usize, p[1] * 1_000_000, p[2] * 1_000_000));
+                }
+            }
+            "intake-delay" => c.intake = dur(&v),
             "rate-total" => c.rate = v.parse().unwrap_or(0),
             "user-timeout" => c.user_timeout = v.parse().unwrap_or(5000),
             "session-idle" => c.session_idle = Duration::from_secs(v.parse().unwrap_or(86_400)),
@@ -109,9 +122,8 @@ fn parse(args: &[String]) -> Cfg {
         }
         i += 2;
     }
-    if c.rate > 0 && c.pacing > 0 {
-        eprintln!("-rate-total and -pacing-total are exclusive");
-        std::process::exit(2);
+    if !c.intake.is_zero() && !udp_set {
+        c.udpbuf = 4 << 20; // the kernel buffer no longer holds a standing queue
     }
     c
 }
@@ -194,6 +206,9 @@ struct Lane {
     last_retrans: AtomicU32,
     rtt_us: AtomicU32,
     tx_pk: AtomicU64,
+    wr: AtomicU64,         // diagnostics: write calls and bytes written to this lane's socket
+    wb: AtomicU64,
+    d_busy: AtomicU64, d_rwnd: AtomicU64, d_sndl: AtomicU64, d_dr: AtomicU64, d_pr: AtomicU64, d_cw: AtomicU64, // tcp_info snapshots: busy / rwnd-limited / sndbuf-limited ms, delivery and pacing rate (B/s), cwnd
     rx_pk: AtomicU64,
     full: AtomicU64,
     reconnects: AtomicU64,
@@ -204,7 +219,60 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
+    }
+}
+
+// ------------------------------------------------------------------ CoDel (RFC 8289), one decision per dequeued packet
+struct Codel {
+    target: i64,
+    interval: i64,
+    first_above: i64, // 0 = sojourn below target
+    drop_next: i64,
+    count: u32,
+    lastcount: u32,
+    dropping: bool,
+}
+
+impl Codel {
+    fn new(target_ns: i64) -> Codel {
+        Codel { target: target_ns, interval: 100_000_000, first_above: 0, drop_next: 0, count: 0, lastcount: 0, dropping: false }
+    }
+    fn law(&self, t: i64, count: u32) -> i64 {
+        t + (self.interval as f64 / (count.max(1) as f64).sqrt()) as i64
+    }
+    /// true = drop the packet just dequeued
+    fn drop_head(&mut self, now: i64, sojourn: i64, queue_empty: bool) -> bool {
+        let ok = if sojourn < self.target || queue_empty {
+            self.first_above = 0;
+            false
+        } else if self.first_above == 0 {
+            self.first_above = now + self.interval;
+            false
+        } else {
+            now >= self.first_above
+        };
+        if self.dropping {
+            if !ok {
+                self.dropping = false;
+                false
+            } else if now >= self.drop_next {
+                self.count += 1;
+                self.drop_next = self.law(self.drop_next, self.count);
+                true
+            } else {
+                false
+            }
+        } else if ok && (now - self.drop_next < self.interval || now - self.first_above >= self.interval) {
+            self.dropping = true;
+            let delta = self.count.saturating_sub(self.lastcount);
+            self.count = if delta > 1 && now - self.drop_next < 16 * self.interval { delta } else { 1 };
+            self.lastcount = self.count;
+            self.drop_next = self.law(now, self.count);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -235,6 +303,14 @@ struct Session {
     overflow_skips: AtomicU64,
     bucket: Mutex<(f64, Instant)>, // token bucket: bytes available (negative = reserved by waiting senders), last refill
     bucket_blocked_ns: AtomicU64,
+    first_tx: AtomicI64, // time of the first datagram (test-rest clock)
+    iq: Mutex<VecDeque<(i64, Vec<u8>)>>, // intake queue: (arrival ns, datagram)
+    iq_bytes: AtomicUsize,
+    iq_wake: Notify,
+    iq_codel: AtomicU64,
+    iq_cap: AtomicU64,
+    iq_peak: AtomicUsize,
+    iq_hist: Vec<AtomicU64>,
     oversize: AtomicU64,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>, // background tasks of the session, aborted when the server removes it
     late_dropped: AtomicU64,
@@ -270,7 +346,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(0), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -283,7 +359,56 @@ impl Session {
             let h = tokio::spawn(async move { t.poll_lanes().await });
             s.tasks.lock().unwrap().push(h.abort_handle());
         }
+        if !s.cfg.intake.is_zero() {
+            let t = s.clone();
+            let h = tokio::spawn(async move { t.dispatcher().await });
+            s.tasks.lock().unwrap().push(h.abort_handle());
+        }
         s
+    }
+
+    /// reader side of the intake: fast-path datagrams go straight out; the rest wait in the queue (never blocks the reader)
+    async fn intake(&self, p: &[u8]) {
+        if self.cfg.intake.is_zero() || p.len() > MAX_DATAGRAM || (self.cfg.fast > 0 && p.len() <= self.cfg.fast) {
+            self.send_wait(p).await;
+            return;
+        }
+        let cap = (16usize << 20).min(if self.cfg.rate > 0 { self.cfg.rate as usize * 125_000 / 4 } else { 16 << 20 }); // 250 ms of the rate, or 16 MB
+        if self.iq_bytes.load(Relaxed) + p.len() > cap {
+            self.iq_cap.fetch_add(1, Relaxed);
+            return;
+        }
+        let mut v = self.frame();
+        v.extend_from_slice(p);
+        let n = self.iq_bytes.fetch_add(p.len(), Relaxed) + p.len();
+        self.iq_peak.fetch_max(n, Relaxed);
+        self.iq.lock().unwrap().push_back((now_ns(), v));
+        self.iq_wake.notify_one();
+    }
+
+    /// dispatcher: takes the head of the intake queue, CoDel decides whether to drop it (RFC 8289: target = -intake-delay, interval 100 ms), then bucket + send_wait
+    async fn dispatcher(self: Arc<Self>) {
+        let target = self.cfg.intake.as_nanos() as i64;
+        let mut cd = Codel::new(target);
+        loop {
+            let head = self.iq.lock().unwrap().pop_front();
+            let Some((arr, v)) = head else {
+                self.iq_wake.notified().await;
+                continue;
+            };
+            self.iq_bytes.fetch_sub(v.len(), Relaxed);
+            let now = now_ns();
+            let sojourn = now - arr;
+            let empty = self.iq.lock().unwrap().is_empty();
+            const B: [i64; 9] = [1_000_000, 2_000_000, 5_000_000, 10_000_000, 20_000_000, 50_000_000, 100_000_000, 200_000_000, 500_000_000];
+            self.iq_hist[B.iter().position(|&b| sojourn < b).unwrap_or(9)].fetch_add(1, Relaxed);
+            if cd.drop_head(now, sojourn, empty) {
+                self.iq_codel.fetch_add(1, Relaxed);
+            } else {
+                self.send_wait(&v).await;
+            }
+            self.fpool.lock().unwrap().push(v);
+        }
     }
 
     /// every 25 ms: read TCP_INFO of each live lane (lane-state counters, RTT, queue limit from the pacing rate)
@@ -314,6 +439,8 @@ impl Session {
                     } else if !low && since != 0 {
                         l.cw4_episodes.fetch_add(1, Relaxed);
                         l.cw4_longest_ns.fetch_max((now - since) as u64, Relaxed);
+                        let t0 = self.first_tx.load(Relaxed);
+                        eprintln!("cwnd4 lane={} start={:.2}s dur={}ms", l.idx, (since - t0) as f64 / 1e9, (now - since) / 1_000_000);
                         l.cw4_since.store(0, Relaxed);
                     }
                     let pc = l.ca_prev.load(Relaxed);
@@ -327,6 +454,15 @@ impl Session {
                 }
                 l.last_retrans.store(total, Relaxed);
                 l.rtt_us.store(rtt, Relaxed);
+                if len >= 192 {
+                    let u64at = |o: usize| u64::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]]);
+                    l.d_busy.store(u64at(168) / 1000, Relaxed);
+                    l.d_rwnd.store(u64at(176) / 1000, Relaxed);
+                    l.d_sndl.store(u64at(184) / 1000, Relaxed);
+                    l.d_dr.store(u64at(160), Relaxed);
+                    l.d_pr.store(u64at(104), Relaxed);
+                    l.d_cw.store(u32at(80) as u64, Relaxed);
+                }
                 if !self.cfg.qdelay.is_zero() && len >= 112 {
                     let pacing = u64::from_ne_bytes([buf[104], buf[105], buf[106], buf[107], buf[108], buf[109], buf[110], buf[111]]); // bytes per second
                     let frames = (pacing as f64 * self.cfg.qdelay.as_secs_f64() / 1400.0) as usize;
@@ -346,6 +482,12 @@ impl Session {
             let l = &self.lanes[(start + k) % n];
             if !l.alive.load(Relaxed) || Some(l.idx) == not {
                 continue;
+            }
+            if let Some((k, from, to)) = self.cfg.testrest {
+                let t0 = self.first_tx.load(Relaxed);
+                if l.idx == k && t0 != 0 && (from..to).contains(&(now_ns() - t0)) {
+                    continue;
+                }
             }
             let q = l.qlen.load(Relaxed);
             if !fast && q >= l.cap.load(Relaxed) {
@@ -433,6 +575,9 @@ impl Session {
         let Some(l) = self.pick(None, false) else {
             return false;
         };
+        if self.cfg.testrest.is_some() && self.first_tx.load(Relaxed) == 0 {
+            let _ = self.first_tx.compare_exchange(0, now_ns(), Relaxed, Relaxed);
+        }
         let seq = self.seq.fetch_add(1, Relaxed);
         let mut fr = self.frame();
         fr.extend_from_slice(&(p.len() as u16).to_be_bytes());
@@ -873,6 +1018,8 @@ async fn writer(mut w: OwnedWriteHalf, l: Arc<Lane>, kill0: u64, testdrop: u64) 
         // only now are they in the kernel socket
         l.qlen.fetch_sub(count, Relaxed);
         l.tx_pk.fetch_add(count as u64, Relaxed);
+        l.wr.fetch_add(1, Relaxed);
+        l.wb.fetch_add(buf.len() as u64, Relaxed);
         l.room.notify_waiters();
         let mut done = std::mem::take(&mut *l.pending.lock().unwrap());
         {
@@ -978,7 +1125,7 @@ async fn run_client(cfg: Cfg) {
                 }
             }
             for i in 0..n {
-                s.send_wait(rb.packet(i)).await;
+                s.intake(rb.packet(i)).await;
             }
         }
     }
@@ -994,7 +1141,7 @@ async fn run_client(cfg: Cfg) {
                 *p = Some(a);
             }
         }
-        s.send_wait(&buf[..n]).await;
+        s.intake(&buf[..n]).await;
     }
 }
 
@@ -1095,13 +1242,13 @@ async fn run_server(cfg: Cfg) {
                                 let mut rb = RecvBatch::new(s2.cfg.batch);
                                 while let Ok(n) = read_batch(&s2.udp, &mut rb).await {
                                     for i in 0..n {
-                                        s2.send_wait(rb.packet(i)).await;
+                                        s2.intake(rb.packet(i)).await;
                                     }
                                 }
                             } else {
                                 let mut buf = vec![0u8; 65536];
                                 while let Ok(k) = s2.udp.recv(&mut buf).await {
-                                    s2.send_wait(&buf[..k]).await;
+                                    s2.intake(&buf[..k]).await;
                                 }
                             }
                         });
@@ -1145,13 +1292,13 @@ fn print_stats(name: &str, s: &Session) {
         rbytes += b;
     }
     let hist: Vec<String> = s.hold_hist.iter().map(|h| h.load(Relaxed).to_string()).collect();
-    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} wait={}ms oversize={} hold_hist={} hold_max_ms={:.1} overflow={} rate_blocked_ms={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
-        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, rsegs, rbytes,
+    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} wait={}ms oversize={} hold_hist={} hold_max_ms={:.1} overflow={} rate_blocked_ms={} iq_codel={} iq_cap={} iq_peak={} iq_hist={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
+        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, s.iq_codel.load(Relaxed), s.iq_cap.load(Relaxed), s.iq_peak.load(Relaxed), s.iq_hist.iter().map(|h| h.load(Relaxed).to_string()).collect::<Vec<_>>().join(","), rsegs, rbytes,
         s.lanes.iter().map(|l| l.cw4_episodes.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.cw4_longest_ns.load(Relaxed)).max().unwrap_or(0) as f64 / 1e6,
         s.lanes.iter().map(|l| l.loss_entries.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.recov_entries.load(Relaxed)).sum::<u64>());
     for l in &s.lanes {
-        line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
-            l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed));
+        line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={} wr={} wb={} busy={} rwnd={} sndl={} dr={} pr={} cw={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
+            l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed), l.wr.load(Relaxed), l.wb.load(Relaxed), l.d_busy.load(Relaxed), l.d_rwnd.load(Relaxed), l.d_sndl.load(Relaxed), l.d_dr.load(Relaxed), l.d_pr.load(Relaxed), l.d_cw.load(Relaxed));
     }
     eprintln!("{line}");
 }
@@ -1315,11 +1462,66 @@ mod tests {
     }
 
     #[test]
+    fn codel_leaves_a_short_queue_alone_and_drops_gradually_when_it_stays_long() {
+        let ms = 1_000_000i64;
+        let mut c = Codel::new(20 * ms);
+        // sojourn 5 ms for a second: never drops
+        for i in 0..1000 {
+            assert!(!c.drop_head(i * ms, 5 * ms, false));
+        }
+        // a 200 ms stall (sojourn 200 ms for 100 ms or less) does not drop: the interval has not passed
+        let mut drops = 0;
+        for i in 0..90 {
+            if c.drop_head(2000 * ms + i * ms, 200 * ms, false) {
+                drops += 1;
+            }
+        }
+        assert_eq!(drops, 0, "a stall shorter than the interval must not drop");
+        // a standing queue of 60 ms for a second: drops start after the interval and speed up
+        let mut c = Codel::new(20 * ms);
+        let mut times = Vec::new();
+        for i in 0..1000 {
+            if c.drop_head(i * ms, 60 * ms, false) {
+                times.push(i);
+            }
+        }
+        assert!(times.len() >= 5, "{times:?}");
+        assert!(times[0] >= 200 && times[0] <= 210, "first drop after the arming interval plus one more (RFC 8289): {times:?}");
+        assert!(times[2] - times[1] < times[1] - times[0], "drops speed up: {times:?}");
+        // the queue drains: dropping stops
+        assert!(!c.drop_head(1100 * ms, 1 * ms, true));
+        assert!(!c.dropping);
+    }
+
+    #[tokio::test]
+    async fn intake_queue_bypasses_fast_packets_and_counts_cap_drops() {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.connect(rx.local_addr().unwrap()).await.unwrap();
+        let mut c = cfg();
+        c.intake = Duration::from_millis(10);
+        c.rate = 8; // 8 Mbit: the cap is 250 ms = 250,000 bytes
+        let s = Session::new(&c, 1, Arc::new(tx), true);
+        // no lane is alive: a small packet takes the fast path and is counted as a drop there, not queued
+        s.intake(&[0u8; 100]).await;
+        assert_eq!(s.iq_bytes.load(Relaxed), 0);
+        // big packets queue up to the cap, then are tail-dropped (the dispatcher cannot send: no lane)
+        for _ in 0..300 {
+            s.intake(&[0u8; 1400]).await;
+        }
+        assert!(s.iq_cap.load(Relaxed) > 0);
+        assert!(s.iq_bytes.load(Relaxed) <= 250_000);
+    }
+
+    #[test]
     fn lanes_flag_and_defaults() {
         let c = parse(&["-lanes".into(), "4".into(), "-user-timeout".into(), "3000".into()]);
         assert_eq!((c.lanes, c.user_timeout), (4, 3000));
         assert_eq!(parse(&[]).user_timeout, 5000);
         assert_eq!(parse(&["-rate-total".into(), "470".into()]).rate, 470);
+        let i = parse(&["-intake-delay".into(), "20".into()]);
+        assert_eq!((i.intake, i.udpbuf), (Duration::from_millis(20), 4 << 20));
+        assert_eq!(parse(&["-intake-delay".into(), "20".into(), "-udpbuf".into(), "1048576".into()]).udpbuf, 1 << 20);
         let d = parse(&[]);
         assert_eq!((d.lanes, d.fast, d.hedge, d.batch, d.lowat, d.pacing), (4, 150, true, 32, 65536, 0));
     }
