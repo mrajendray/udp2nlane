@@ -48,6 +48,7 @@ struct Cfg {
     waitmin: Duration,
     health: bool,       // lane health from TCP_INFO: penalty after retransmits, skip lanes in RTO recovery
     batch: usize,       // recvmmsg/sendmmsg batch size (1 = off)
+    qdelay: Duration,   // per-lane queue limit as a time budget at the lane's pacing rate (0 = fixed -queue frames); -queue is then the floor
 }
 
 fn dur(s: &str) -> Duration {
@@ -63,7 +64,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 8, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 4 << 20, queue: 16, wait: Duration::from_millis(30), stats: Duration::from_secs(10),
-        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1 };
+        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO };
     let mut i = 0;
     while i < args.len() {
         let k = args[i].trim_start_matches('-').to_string();
@@ -88,6 +89,7 @@ fn parse(args: &[String]) -> Cfg {
             "adaptive" => c.adaptive = v == "1",
             "waitmin" => c.waitmin = dur(&v),
             "health" => c.health = v == "1",
+            "qdelay" => c.qdelay = dur(&v),
             "batch" => c.batch = v.parse::<usize>().unwrap_or(1).clamp(1, 64),
             _ => {
                 eprintln!("unknown flag -{k}");
@@ -144,6 +146,7 @@ struct Lane {
     gen: AtomicU64,
     fd: AtomicI32,
     pen: AtomicUsize,      // scheduler penalty from lane health
+    cap: AtomicUsize,      // queue limit in frames (dynamic with -qdelay)
     rto: AtomicBool,       // lane is in RTO recovery
     last_retrans: AtomicU32,
     rtt_us: AtomicU32,
@@ -156,7 +159,7 @@ struct Lane {
 impl Lane {
     fn new(idx: usize) -> Lane {
         Lane { idx, alive: AtomicBool::new(false), q: Mutex::new(VecDeque::new()), qlen: AtomicUsize::new(0), notify: Notify::new(), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), pen: AtomicUsize::new(0), cap: AtomicUsize::new(16), rto: AtomicBool::new(false), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0) }
     }
 }
 
@@ -193,7 +196,7 @@ struct Session {
 impl Session {
     fn new(cfg: &Cfg, n: usize, udp: Arc<UdpSocket>, connected: bool) -> Arc<Session> {
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| Arc::new(Lane::new(i))).collect(), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(0), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0), skipped_rto: AtomicU64::new(0),
             rb: Mutex::new(Reorder { next: 0, started: false, slots: (0..HOLD_SLOTS).map(|_| None).collect(), held: 0, oldest: Instant::now() }),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -211,7 +214,7 @@ impl Session {
                 }
             }
         });
-        if cfg.health || cfg.adaptive {
+        if cfg.health || cfg.adaptive || !cfg.qdelay.is_zero() {
             let t = s.clone();
             tokio::spawn(async move { t.poll_lanes().await });
         }
@@ -244,6 +247,11 @@ impl Session {
                 l.pen.store(pen, Relaxed);
                 l.rto.store(retransmits > 0, Relaxed);
                 l.rtt_us.store(rtt, Relaxed);
+                if !self.cfg.qdelay.is_zero() && len >= 112 {
+                    let pacing = u64::from_ne_bytes([buf[104], buf[105], buf[106], buf[107], buf[108], buf[109], buf[110], buf[111]]); // bytes per second
+                    let frames = (pacing as f64 * self.cfg.qdelay.as_secs_f64() / 1400.0) as usize;
+                    l.cap.store(frames.clamp(self.cfg.queue, 1024), Relaxed);
+                }
                 if rtt > 0 {
                     lo = lo.min(rtt);
                     hi = hi.max(rtt);
@@ -262,7 +270,6 @@ impl Session {
     fn pick(&self, not: Option<usize>, fast: bool) -> Option<&Arc<Lane>> {
         let n = self.lanes.len();
         let start = self.rr.fetch_add(1, Relaxed) % n;
-        let cap = self.cfg.queue;
         let mut best: Option<&Arc<Lane>> = None;
         let mut bs = usize::MAX;
         for k in 0..n {
@@ -275,7 +282,7 @@ impl Session {
                 continue;
             }
             let q = l.qlen.load(Relaxed);
-            if !fast && q >= cap {
+            if !fast && q >= l.cap.load(Relaxed) {
                 continue;
             }
             let score = q + if self.cfg.health { l.pen.load(Relaxed) } else { 0 };
@@ -327,11 +334,12 @@ impl Session {
             Self::enqueue(a, fr, true);
             return;
         }
-        let seq = self.seq.fetch_add(1, Relaxed);
+        // pick the lane first: a datagram that is dropped must not use up a sequence number (the receiver would wait for it)
         let Some(l) = self.pick(None, false) else {
             self.drops.fetch_add(1, Relaxed);
             return;
         };
+        let seq = self.seq.fetch_add(1, Relaxed);
         let mut fr = Vec::with_capacity(HDR + p.len());
         fr.extend_from_slice(&(p.len() as u16).to_be_bytes());
         fr.extend_from_slice(&seq.to_be_bytes());
@@ -808,8 +816,8 @@ fn print_stats(name: &str, s: &Session) {
     let mut line = format!("[{}] delivered={} reordered={} late={} skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
         s.late.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000);
     for l in &s.lanes {
-        line += &format!(" {}{{up={} tx={} rx={} q={} full={} re={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
-            l.qlen.load(Relaxed), l.full.load(Relaxed), l.reconnects.load(Relaxed));
+        line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
+            l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed));
     }
     eprintln!("{line}");
 }
