@@ -54,6 +54,7 @@ struct Cfg {
     kill0: u64,         // test only: lane 0 closes its connection after writing this many frames (0 = off)
     soft: bool,         // -soft-qlen: lane score = queued frames + kernel backlog (notsent bytes) + congestion-state penalty; never a hard skip
     parity: usize,      // -parity N: one XOR parity frame per N data frames (N = 2, 4, 8 or 16; 0 = off)
+    pacing: u64,        // -pacing-total MBIT: SO_MAX_PACING_RATE on every lane = total / lanes (0 = off)
     testdrop: u64,      // test only: the writer silently skips every Nth data frame (simulates a frame lost on the wire)
     replay: bool,       // -replay-on-recovery: when a lane enters TCP recovery, copies of its last frames go out on a healthy lane
 }
@@ -71,7 +72,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 8, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, soft: false, parity: 0, replay: false, testdrop: 0 };
+        fast: 0, hedge: false, adaptive: false, waitmin: Duration::from_millis(5), health: false, batch: 1, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, soft: false, parity: 0, replay: false, testdrop: 0, pacing: 0 };
     let mut i = 0;
     let mut poll_set = false;
     while i < args.len() {
@@ -113,6 +114,7 @@ fn parse(args: &[String]) -> Cfg {
             }
             "parity" => c.parity = v.parse().unwrap_or(0),
             "test-drop-every" => c.testdrop = v.parse().unwrap_or(0),
+            "pacing-total" => c.pacing = v.parse().unwrap_or(0),
             "kill-lane0-after" => c.kill0 = v.parse().unwrap_or(0),
             "batch" => c.batch = v.parse::<usize>().unwrap_or(1).clamp(1, 64),
             _ => {
@@ -139,6 +141,16 @@ fn tag(psk: &str, sid: &[u8; 8], idx: u8, n: u8) -> Vec<u8> {
 fn setsockopt_int(fd: i32, level: i32, name: i32, val: i32) {
     unsafe {
         libc::setsockopt(fd, level, name, &val as *const i32 as *const libc::c_void, 4);
+    }
+}
+
+/// cap the pacing rate of one lane socket: total Mbit/s divided by the number of lanes (BBR honours SO_MAX_PACING_RATE)
+fn set_pacing(cfg: &Cfg, fd: i32, lanes: usize) {
+    if cfg.pacing > 0 && lanes > 0 {
+        let per = (cfg.pacing * 125_000 / lanes as u64).min(u32::MAX as u64) as u32; // bytes per second
+        unsafe {
+            libc::setsockopt(fd, libc::SOL_SOCKET, 47, &per as *const u32 as *const libc::c_void, 4); // SO_MAX_PACING_RATE
+        }
     }
 }
 
@@ -245,6 +257,9 @@ struct Session {
     lanes: Vec<Arc<Lane>>,
     fpool: FramePool,
     room: Arc<Notify>,
+    hold_hist: Vec<AtomicU64>, // delivered packets that waited in the reorder buffer, by wait: <1,<2,<5,<10,<20,<50,<100,<200,<500 ms, >=500 ms
+    hold_max_ns: AtomicU64,
+    overflow_skips: AtomicU64,
     late_dropped: AtomicU64,
     dup_dropped: AtomicU64,
     udp: Arc<UdpSocket>,
@@ -276,7 +291,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(0), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(cfg.wait.as_nanos() as u64), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0), skipped_rto: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0), pacc: Mutex::new(ParityAcc { count: 0, base: 0, max_len: 0, bad: false, buf: vec![0u8; 2050] }),
             parity_tx: AtomicU64::new(0), parity_recovered: AtomicU64::new(0), replayed: AtomicU64::new(0),
@@ -809,17 +824,28 @@ impl Session {
                 self.skipped.fetch_add(d as u64, Relaxed);
                 rb.next = seq;
             } else {
+                self.overflow_skips.fetch_add(1, Relaxed); // the 8192-slot window is full: a gap is skipped early
                 self.skip(rb, out);
             }
         }
     }
 
+    fn note_hold(&self, d: Duration) {
+        let us = d.as_micros() as u64;
+        const B: [u64; 9] = [1000, 2000, 5000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000];
+        let i = B.iter().position(|&b| us < b).unwrap_or(9);
+        self.hold_hist[i].fetch_add(1, Relaxed);
+        self.hold_max_ns.fetch_max(d.as_nanos() as u64, Relaxed);
+    }
+
     fn flush(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>) {
+        let now = Instant::now();
         loop {
             let i = (rb.next as usize) & (HOLD_SLOTS - 1);
             match rb.slots[i].take() {
                 Some(p) => {
                     rb.held -= 1;
+                    self.note_hold(now.saturating_duration_since(rb.at[i]));
                     self.emit(&mut rb.pool, out, p);
                     rb.next = rb.next.wrapping_add(1);
                 }
@@ -1068,6 +1094,7 @@ async fn connect_lane(cfg: &Cfg, s: &Session, sid: &[u8; 8], idx: usize) -> std:
     let addr = lookup_host(&cfg.connect).await?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))?;
     let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
     tune_fd(cfg, sock.as_raw_fd());
+    set_pacing(cfg, sock.as_raw_fd(), cfg.lanes);
     let mut c = timeout(Duration::from_secs(10), sock.connect(addr)).await??;
     let mut hs = Vec::with_capacity(46);
     hs.extend_from_slice(MAGIC);
@@ -1234,6 +1261,7 @@ async fn run_server(cfg: Cfg) {
                     }
                 }
             };
+            set_pacing(&cfg, c.as_raw_fd(), n);
             if idx >= s.lanes.len() || c.write_all(&[1]).await.is_err() {
                 return;
             }
@@ -1244,10 +1272,32 @@ async fn run_server(cfg: Cfg) {
     }
 }
 
+fn lane_retx(fd: i32) -> (u64, u64) {
+    if fd < 0 {
+        return (0, 0);
+    }
+    let mut buf = [0u8; 256];
+    let mut len = buf.len() as u32;
+    let r = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, 11, buf.as_mut_ptr() as *mut libc::c_void, &mut len) };
+    if r != 0 || len < 104 {
+        return (0, 0);
+    }
+    let segs = u32::from_ne_bytes([buf[100], buf[101], buf[102], buf[103]]) as u64;
+    let bytes = if len >= 216 { u64::from_ne_bytes([buf[208], buf[209], buf[210], buf[211], buf[212], buf[213], buf[214], buf[215]]) } else { segs * 1448 };
+    (segs, bytes)
+}
+
 fn print_stats(name: &str, s: &Session) {
     let held = s.held.load(Relaxed);
-    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms parity_tx={} parity_recovered={} replayed={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
-        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.parity_tx.load(Relaxed), s.parity_recovered.load(Relaxed), s.replayed.load(Relaxed));
+    let (mut rsegs, mut rbytes) = (0u64, 0u64);
+    for l in &s.lanes {
+        let (a, b) = lane_retx(l.fd.load(Relaxed));
+        rsegs += a;
+        rbytes += b;
+    }
+    let hist: Vec<String> = s.hold_hist.iter().map(|h| h.load(Relaxed).to_string()).collect();
+    let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} rto_skips={} wait={}ms parity_tx={} parity_recovered={} replayed={} hold_hist={} hold_max_ms={:.1} overflow={} retx_segs={} retx_bytes={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
+        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.skipped_rto.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.parity_tx.load(Relaxed), s.parity_recovered.load(Relaxed), s.replayed.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), rsegs, rbytes);
     for l in &s.lanes {
         line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
             l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed));
