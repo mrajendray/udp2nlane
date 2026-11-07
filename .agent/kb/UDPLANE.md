@@ -156,3 +156,19 @@ Reading: (1) GRO works on the router (1.9-2.0 datagrams per message, recvmmsg ca
 In the same minutes the UDP lanes delivered 153-159 Mbit down where plain WireGuard delivered 50-53 (both control arms of the GRO round; 137 and 200 Mbit earlier in the evening, when the line allowed a single flow more). On this 5G link the per-flow cap and the bad hash slots hit a single WireGuard flow as hard as they hit the per-flow TCP lanes, so even with the user-space CPU ceiling near 185 Mbit on the MT7981B (busy 0.53-0.55 %/Mbit against 0.22 for plain WireGuard) the lane can beat plain WireGuard for a good part of the day, and the TCP lanes (0.7 %/Mbit, about 140 Mbit) for all of it. The CPU gate (<= 1.3x) is failed at about 2.4x; the maintainer decides between accepting the ceiling, a stronger router, and an in-kernel data path after v0.1. 2 lanes cost the same per Mbit as 4 on the router (0.53) and are the router default in the plan for 0.0.40; the 5G path caps one flow near 230 Mbit, so 2 lanes is the count site-b would ship with.
 
 Plan 0.0.40 (one build, one router run on a new day): (a) no per-frame Vec in consume_frames/on_data; (b) an arm with `-udp-gso 1` (GSO super-packets into the loopback WireGuard socket: negative on x86 where user time dominates, but on the A53 the loopback traversal is the block); (c) 2 lanes. Arms: A | B gro 1 | B gro 1 udp-gso 1 | B gro 1 udp-gso 1 lanes 2 | A. Expectation: about 2.0x together, the user-space floor on this SoC. Then step 3 (repair) on x86 netns as designed.
+
+## 18d. Router CPU gate, 0.0.40 on site-b (2026-11-08 04:10): lane 1.2-1.6x plain WG, GSO is the lever
+
+Fixed 200 Mbit down + 30 up, 15 s per arm, same minutes, aarch64 musl 0.0.40, server on vps-a. 
+
+| arm | down delivered Mbit | down busy %/Mbit | up busy %/Mbit | tool share of a core (down) | rx dg/message | tx dg/call | tool CPU per datagram | UDP lost |
+|---|---|---|---|---|---|---|---|---|
+| A plain WG | 93 | 0.31 | 0.44 | - | - | - | - | - |
+| B gro 1, 4 lanes | 167 | 0.50 | 0.89 | 55.5 % | (counter line invalid) | | | |
+| G gro 1 + `-udp-gso 1`, 4 lanes | 216 | 0.36 | 0.99 | 45.1 % | 2.48 | 1.31 | 22.1 us | 210 |
+| L gro 1 + `-udp-gso 1`, 2 lanes | 207 | 0.36 | 0.83 | 42.5 % | 2.96 | 2.29 | 20.1 us | 412 |
+| A plain WG | 71 | 0.23 | 0.40 | - | - | - | - | - |
+
+Reading (reviewer, accepted): the loopback hop into WireGuard was the block; GSO into the WG socket (`-udp-gso 1`) removes most of it on the A53 (0.50 -> 0.36 %/Mbit). Down direction: **1.6x against the robust control** from the first run (0.22 at 137-200 Mbit, 0.18 at 137), **1.2-1.55x against the same-minute plain WG** (0.23-0.31 at only 71-93 Mbit, a weak line, so that control is noisy); the bar was 1.3, so the gate is not passed on the robust control. Ceiling about 250-275 Mbit on this router. Up direction about 2x (0.83-0.99 vs 0.40-0.44), a small absolute cost at 30 Mbit. Tool CPU per datagram 40 -> 28 -> 21 us across the three rounds. In the same minutes the lane delivered 207-216 Mbit while plain WG delivered 71-93.
+
+Decisions: tuning stops here. 0.0.41 turns `-udp-gso` on by default (it falls back to sendmmsg if the kernel refuses) and keeps `-lane-gro 1`; no other code. Router profile: 2 lanes, `-threads 1`, `-hedge 0` (documented in router.md). The maintainer decides acceptance; work does not wait for it. Script fix: the counter line of the first lane arm printed negative deltas (snapshot invalid); router_gate3.sh now prints "snapshot invalid" instead and settles 6 s after the switch.
