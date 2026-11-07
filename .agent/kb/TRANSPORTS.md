@@ -1,4 +1,4 @@
-# udp2nlane lane transports: tcp, ws, wss (DRAFT for review, nothing coded)
+# udp2nlane lane transports: tcp, ws, wss (APPROVED 2026-11-07 with the decisions in section 7; code starts after the site-c work)
 
 Maintainer's decisions (2026-11-07): the lane transport becomes an abstraction: **tcp** now, **ws** and **wss** next, a **UDP lane with its own loss repair** later (backlog, after v0.1).
 WSS defaults to **our own port (8443) with TLS terminated in the tool**, so the lanes keep their own socket and every per-lane behaviour (BBR, pacing, lowat, tcp_info, rest, re-dial);
@@ -51,3 +51,16 @@ Expected cost: no BBR ProbeRTT avoidance across the proxy, so the 200 ms stalls 
 3. Certificate default for 8443: a self-signed certificate generated at first start with its pin printed (so a lab/site-a pair needs no CA), versus requiring files. I propose generating one when no files are given, and printing `-tls-pin`.
 4. In `auto`, who decides that a block is lifted: the periodic probe of the better transport (proposed, every 5 min, one lane) is cheap but slow to return; a faster probe (every 60 s) risks flapping on a flaky line.
 5. HTTP camouflage: the WebSocket path and a plausible `Host`/`User-Agent`; the minimum is fine for the maintainer's own proxy; real DPI evasion is out of scope.
+
+## 7. Review decisions (2026-11-07) - these replace the proposals above where they differ
+1. **WebSocket: hand-written but RFC-correct enough for real proxies**: `Sec-WebSocket-Key`/`Accept`, client masking, fragmentation handled on receive, ping/pong, close. It is tested through a **real proxy (nginx or Traefik in a netns) already in step 2**, not only in step 5: proxies are what complain about a framing bug.
+2. **TLS: rustls with the `ring` provider set explicitly** (rustls 0.23 defaults to aws-lc-rs, a cmake/C build, bad on aarch64-musl). The extra ~1 MB is accepted.
+3. **Certificate**: self-signed by default; the server prints the pin (SHA-256) at start and the client echoes it when it pins; PEM files for a real certificate; no ACME.
+4. **Probe back with backoff**, not a fixed 5 min: first probe 60 s after the fallback, then 2, 4, 8 min, capped at 10; ONE lane probes; if it holds for 60 s the other lanes follow.
+5. **Camouflage**: the minimum (path, Host, a plain User-Agent); DPI evasion is out of scope.
+6. **Fallback trigger**: two failed connects in 10 s, and ALSO "connected but the lane died within 5 s" counted twice as a failure (a network that RSTs after the first bytes, or throttles without blocking, would otherwise never fall back).
+7. **Idle lanes behind a proxy**: on ws/wss send a WebSocket ping every 30 s on a lane that carried nothing (proxies close idle WebSockets, often at 60 s; TCP keepalive does not help through a proxy).
+8. **Masking cost** (client side: the router's upload): one random key per message, XOR in 8-byte words, not per byte.
+9. **Handshake rate limit per source address on the public ws/wss listeners** (and the same sane limit on the plain listener if it has none): a 404 server on 8443 will be scanned.
+10. **`-behind-proxy`**: skip `TCP_CONGESTION`, `SO_MAX_PACING_RATE` and the lowat `setsockopt`s entirely (not only the rules), and say so in the metrics: `udp2nlane_lane_transport{lane,transport,proxied="1"}`.
+11. **Order of value**: wss on 8443 is what the router needs on hotel networks; ws on 8080 matters less. If time is short: steps 1, 2 (minimal), 3, then 4 and 5.
