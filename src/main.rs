@@ -300,6 +300,9 @@ struct Cfg {
     listen: String,
     connect: String,
     listen_ws: String,   // -listen-ws ADDR (server): lanes over WebSocket, same session table as -listen
+    transport: String,   // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
+    probe_s: u64,        // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
+    behind_proxy: bool,  // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
     listen_wss: String,  // -listen-wss ADDR (server): lanes over WebSocket inside TLS (rustls); -tls-cert/-tls-key or a self-signed certificate next to the key file, pin printed
     connect_wss: String, // -connect-wss HOST:PORT (client): lanes over wss; needs -tls-pin HEX or -tls-ca FILE
     tls_cert: Option<String>,
@@ -370,7 +373,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -382,6 +385,9 @@ fn parse(args: &[String]) -> Cfg {
             "listen" => c.listen = v,
             "connect" => c.connect = v,
             "listen-ws" => c.listen_ws = v,
+            "transport" => c.transport = v,
+            "probe-s" => c.probe_s = v.parse().unwrap_or(60).max(1),
+            "behind-proxy" => c.behind_proxy = v != "0",
             "listen-wss" => c.listen_wss = v,
             "connect-wss" => c.connect_wss = v,
             "tls-cert" => c.tls_cert = Some(v),
@@ -480,6 +486,22 @@ fn parse(args: &[String]) -> Cfg {
     if !c.intake.is_zero() && !udp_set {
         c.udpbuf = 4 << 20; // the kernel buffer no longer holds a standing queue
     }
+    if std::env::var_os("U2N_TEST_WS").is_some() && c.connect_ws.is_empty() && !c.connect.is_empty() {
+        c.connect_ws = std::mem::take(&mut c.connect); // test hook, see run_server
+    }
+    if c.behind_proxy {
+        // the lane socket ends at a reverse proxy: everything that reads or steers the path through it is off; the bucket (-rate-total) and the intake queue act before the proxy.
+        // Re-dial on the loss of a lane, epoch, lossless replay and the reorder buffer stay.
+        c.redial = false;
+        c.lane_rest = false;
+        c.weight = 0;
+        c.rtt_auto = false;
+        c.lowat_ms = Duration::ZERO;
+        c.queue_ms = Duration::ZERO;
+        c.rate_auto = None;
+        c.rcvlowat = 0;
+        c.pacing = 0;
+    }
     c
 }
 
@@ -535,7 +557,7 @@ fn setsockopt_int(fd: i32, level: i32, name: i32, val: i32) {
 
 /// cap the pacing rate of one lane socket: total Mbit/s divided by the number of lanes (BBR honours SO_MAX_PACING_RATE)
 fn set_pacing(cfg: &Cfg, fd: i32, lanes: usize) {
-    if cfg.pacing > 0 && lanes > 0 {
+    if cfg.pacing > 0 && lanes > 0 && !cfg.behind_proxy {
         let per = (cfg.pacing * 125_000 / lanes as u64).min(u32::MAX as u64) as u32; // bytes per second
         unsafe {
             libc::setsockopt(fd, libc::SOL_SOCKET, 47, &per as *const u32 as *const libc::c_void, 4); // SO_MAX_PACING_RATE
@@ -544,10 +566,10 @@ fn set_pacing(cfg: &Cfg, fd: i32, lanes: usize) {
 }
 
 fn tune_fd(cfg: &Cfg, fd: i32) {
-    if cfg.lowat > 0 {
+    if cfg.lowat > 0 && !cfg.behind_proxy {
         setsockopt_int(fd, libc::IPPROTO_TCP, 25, cfg.lowat); // TCP_NOTSENT_LOWAT
     }
-    if !cfg.cc.is_empty() {
+    if !cfg.cc.is_empty() && !cfg.behind_proxy {
         let r = unsafe { libc::setsockopt(fd, libc::IPPROTO_TCP, 13, cfg.cc.as_ptr() as *const libc::c_void, cfg.cc.len() as u32) }; // TCP_CONGESTION
         if r != 0 {
             // a tunnel that silently runs on the wrong congestion control is worse than one that does not start
@@ -616,6 +638,8 @@ struct Lane {
     rx_pk: AtomicU64,
     full: AtomicU64,
     reconnects: AtomicU64,
+    wsx: AtomicU64,      // bytes the ws/wss framing added to what the writer wrote (message headers, masks, pings, pongs), this connection
+    transport: AtomicU8, // 0 tcp, 1 ws, 2 wss: the transport of the lane's current connection
     dr_ewma: AtomicU64,   // smoothed tcpi_delivery_rate (bytes/s): the lane's real share, which -queue-ms / -lowat-ms size against
     fdrop: AtomicU64,     // fast-path frames dropped because the lane's queue was far over its limit
     penalty: AtomicUsize, // -lane-weight: extra queue-depth score for a degrading lane
@@ -627,7 +651,7 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), transport: AtomicU8::new(0), wsx: AtomicU64::new(0), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
     }
 }
 
@@ -2181,6 +2205,7 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
     let (lossless, kill_rst) = (s.cfg.lossless, s.cfg.kill_rst);
     let mut my_gen = s.reset_gen.load(Relaxed);
     let mut dcount: u64 = 0;
+    let mut wire_prev: u64 = wsh.as_ref().map(|h| h.wire.load(Relaxed)).unwrap_or(0);
     let mut g = l.rxs.lock().await; // one writer per lane at a time
     let (nrx, frx) = &mut *g;
     let mut buf: Vec<u8> = Vec::with_capacity(32768);
@@ -2254,6 +2279,11 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
         *l.pending.lock().unwrap() = batch; // kept here while the write is in progress, so a dying lane can hand them over
         if w.write_all(&buf).await.is_err() || (wsh.is_some() && w.flush().await.is_err()) {
             return;
+        }
+        if let Some(h) = &wsh {
+            let now = h.wire.load(Relaxed);
+            l.wsx.fetch_add(now.saturating_sub(wire_prev + buf.len() as u64), Relaxed);
+            wire_prev = now;
         }
         // only now are they in the kernel socket
         l.qlen.fetch_sub(count, Relaxed);
@@ -2384,12 +2414,40 @@ async fn run_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(s: Arc<Session>, 
 }
 
 // ------------------------------------------------------------------ client
+/// per-step timeout of a client connection: short in auto mode, so that two failed connects fit the 10 s fallback window
+fn step(cfg: &Cfg) -> Duration {
+    Duration::from_secs(if cfg.transport == "auto" { 4 } else { 10 })
+}
+
+/// transports that have an address, lowest first: 0 tcp, 1 ws, 2 wss
+fn levels(cfg: &Cfg) -> Vec<u8> {
+    let mut v = Vec::new();
+    for (lvl, has) in [(0u8, !cfg.connect.is_empty()), (1, !cfg.connect_ws.is_empty()), (2, !cfg.connect_wss.is_empty())] {
+        if has {
+            v.push(lvl);
+        }
+    }
+    v
+}
+
+/// where a client starts: auto = the lowest; -transport X = X; unset = the highest given (the order of v0.0.33: an address for ws or wss wins over -connect)
+fn start_level(cfg: &Cfg) -> u8 {
+    let lv = levels(cfg);
+    match cfg.transport.as_str() {
+        "tcp" => 0,
+        "ws" => 1,
+        "wss" => 2,
+        "auto" => lv.first().copied().unwrap_or(0),
+        _ => lv.last().copied().unwrap_or(0),
+    }
+}
+
 async fn dial(cfg: &Cfg, target: &str) -> std::io::Result<TcpStream> {
     let addr = lookup_host(target).await?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))?;
     let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
     tune_fd(cfg, sock.as_raw_fd());
     set_pacing(cfg, sock.as_raw_fd(), cfg.lanes);
-    Ok(timeout(Duration::from_secs(10), sock.connect(addr)).await??)
+    Ok(timeout(step(cfg), sock.connect(addr)).await??)
 }
 
 /// the client side of U2N4 on any byte stream; returns the server's epoch
@@ -2399,7 +2457,7 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg
     };
     // server -> client: magic + a fresh challenge
     let mut ch = [0u8; CH_LEN];
-    timeout(Duration::from_secs(10), r.read_exact(&mut ch)).await??;
+    timeout(step(cfg), r.read_exact(&mut ch)).await??;
     if &ch[..4] != MAGIC4 {
         return Err(std::io::Error::other("not a U2N4 server"));
     }
@@ -2417,9 +2475,9 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg
     hs.push(n8);
     hs.extend_from_slice(&cnonce);
     hs.extend_from_slice(&sig.to_bytes());
-    timeout(Duration::from_secs(10), w.write_all(&hs)).await??;
+    timeout(step(cfg), w.write_all(&hs)).await??;
     let mut ack = [0u8; SRV_ACK];
-    timeout(Duration::from_secs(10), r.read_exact(&mut ack)).await??;
+    timeout(step(cfg), r.read_exact(&mut ack)).await??;
     if ack[0] != 1 {
         return Err(std::io::Error::other("rejected"));
     }
@@ -2434,8 +2492,8 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg
 }
 
 /// one connection of a client lane: connect (tcp or ws), handshake, run until it ends. Err = it never got to run.
-async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8; 8]) -> std::io::Result<()> {
-    if !cfg.connect_wss.is_empty() {
+async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8; 8], level: u8) -> std::io::Result<()> {
+    if level == 2 {
         let c = dial(cfg, &cfg.connect_wss).await?;
         let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
         let Some(tc) = cfg.tls_client.clone() else {
@@ -2444,8 +2502,8 @@ async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8;
         let host = cfg.connect_wss.rsplit_once(':').map(|x| x.0).unwrap_or(&cfg.connect_wss).trim_matches(|c| c == '[' || c == ']').to_string();
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| std::io::Error::other("bad host name for TLS"))?;
         let n = Arc::new(AtomicU64::new(0));
-        let mut t = timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(tc).connect(name, CountIo { s: c, n: n.clone() })).await??;
-        timeout(Duration::from_secs(10), ws::client_upgrade(&mut t, &host, ws::PATH)).await??;
+        let mut t = timeout(step(cfg), tokio_rustls::TlsConnector::from(tc).connect(name, CountIo { s: c, n: n.clone() })).await??;
+        timeout(step(cfg), ws::client_upgrade(&mut t, &host, ws::PATH)).await??;
         let (r, w) = tokio::io::split(t);
         let ctl = ws::new_ctl();
         let (mut r, mut w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, true, ctl.clone()));
@@ -2454,8 +2512,9 @@ async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8;
             s.on_epoch(epoch).await;
         }
         l.reconnects.fetch_add(1, Relaxed);
+        l.transport.store(level, Relaxed);
         run_lane(s.clone(), l.clone(), r, w, fd, lport, 0, Some(WsHooks { wire: n, ctl })).await;
-    } else if cfg.connect_ws.is_empty() {
+    } else if level == 0 {
         let c = dial(cfg, &cfg.connect).await?;
         let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
         let (mut r, mut w) = c.into_split();
@@ -2464,11 +2523,12 @@ async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8;
             s.on_epoch(epoch).await;
         }
         l.reconnects.fetch_add(1, Relaxed);
+        l.transport.store(level, Relaxed);
         run_lane(s.clone(), l.clone(), r, w, fd, lport, CLI_HS as u64, None).await; // the client wrote its handshake
     } else {
         let mut c = dial(cfg, &cfg.connect_ws).await?;
         let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
-        let up = timeout(Duration::from_secs(10), ws::client_upgrade(&mut c, &cfg.connect_ws, ws::PATH)).await??;
+        let up = timeout(step(cfg), ws::client_upgrade(&mut c, &cfg.connect_ws, ws::PATH)).await??;
         let (r, w) = c.into_split();
         let ctl = ws::new_ctl();
         let (mut r, mut w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, true, ctl.clone()));
@@ -2478,9 +2538,115 @@ async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8;
             s.on_epoch(epoch).await;
         }
         l.reconnects.fetch_add(1, Relaxed);
+        l.transport.store(level, Relaxed);
         run_lane(s.clone(), l.clone(), r, w, fd, lport, up, Some(hooks)).await; // the upgrade request is outside the counter; the handshake is inside it
     }
     Ok(())
+}
+
+/// the session-wide transport level of an auto client and the probe-back timing (decisions 4 and 6 of the transports page)
+struct Fb {
+    level: AtomicU8,
+    next_probe: AtomicI64, // now_ns() at which the next probe of a better transport is due (0 = none: already on the best)
+    gap_s: AtomicU64,      // current probe interval: 60, 120, 240, 480, 600 (x probe_s/60)
+    base: u64,             // -probe-s
+    up_at: AtomicI64,      // now_ns() of the last switch to a better transport
+}
+
+impl Fb {
+    fn new(level: u8, base: u64) -> Fb {
+        Fb { level: AtomicU8::new(level), next_probe: AtomicI64::new(0), gap_s: AtomicU64::new(base), base, up_at: AtomicI64::new(0) }
+    }
+
+    /// two failures within 10 s on `lvl`: the whole session moves to the next transport that has an address
+    fn fall_back(&self, cfg: &Cfg, lvl: u8, lane: usize) {
+        let Some(next) = levels(cfg).into_iter().find(|&x| x > lvl) else {
+            return;
+        };
+        if self.level.fetch_max(next, Relaxed) >= next {
+            return; // a sibling lane got there first
+        }
+        let now = now_ns();
+        // a switch back up that held for less than 2 minutes does not reset the interval: a transport that connects but then fails must not flap every minute
+        let gap = if now - self.up_at.load(Relaxed) < 2 * self.base as i64 * 1_000_000_000 && self.up_at.load(Relaxed) != 0 { (self.gap_s.load(Relaxed) * 2).min(self.base * 10) } else { self.base };
+        self.gap_s.store(gap, Relaxed);
+        self.next_probe.store(now + gap as i64 * 1_000_000_000, Relaxed);
+        eprintln!("[transport] lane {lane}: two failures on {}, the session falls back to {}; next probe of the better transport in {gap} s", tname(lvl), tname(next));
+    }
+}
+
+fn tname(level: u8) -> &'static str {
+    ["tcp", "ws", "wss"].get(level as usize).copied().unwrap_or("?")
+}
+
+/// one probe of transport `level`: connect, (TLS), upgrade, and read the server's challenge; nothing is sent after that, so no lane is taken over
+async fn probe_once(cfg: &Cfg, level: u8) -> std::io::Result<()> {
+    let mut ch = [0u8; CH_LEN];
+    match level {
+        0 => {
+            let mut c = dial(cfg, &cfg.connect).await?;
+            timeout(step(cfg), c.read_exact(&mut ch)).await??;
+        }
+        1 => {
+            let mut c = dial(cfg, &cfg.connect_ws).await?;
+            timeout(step(cfg), ws::client_upgrade(&mut c, &cfg.connect_ws, ws::PATH)).await??;
+            let (r, _w) = c.into_split();
+            let mut r = ws::WsRead::new(r, ws::new_ctl());
+            timeout(step(cfg), r.read_exact(&mut ch)).await??;
+        }
+        _ => {
+            let c = dial(cfg, &cfg.connect_wss).await?;
+            let tc = cfg.tls_client.clone().ok_or_else(|| std::io::Error::other("no tls config"))?;
+            let host = cfg.connect_wss.rsplit_once(':').map(|x| x.0).unwrap_or(&cfg.connect_wss).trim_matches(|c| c == '[' || c == ']').to_string();
+            let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| std::io::Error::other("bad host name for TLS"))?;
+            let mut t = timeout(step(cfg), tokio_rustls::TlsConnector::from(tc).connect(name, c)).await??;
+            timeout(step(cfg), ws::client_upgrade(&mut t, &host, ws::PATH)).await??;
+            let (r, _w) = tokio::io::split(t);
+            let mut r = ws::WsRead::new(r, ws::new_ctl());
+            timeout(step(cfg), r.read_exact(&mut ch)).await??;
+        }
+    }
+    if &ch[..4] != MAGIC4 {
+        return Err(std::io::Error::other("not a U2N4 server"));
+    }
+    Ok(())
+}
+
+/// while the session runs on a worse transport than it could: probe the next better one when due (60 s after the fallback, then 2, 4, 8, 10 min); on success the lanes
+/// are moved one by one (their connection ends, and they come back on the better transport); a failed probe doubles the interval
+async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
+    let lv = levels(&cfg);
+    loop {
+        sleep(Duration::from_secs(1)).await;
+        let cur = fb.level.load(Relaxed);
+        let due = fb.next_probe.load(Relaxed);
+        if due == 0 || now_ns() < due {
+            continue;
+        }
+        let Some(&better) = lv.iter().rev().find(|&&x| x < cur) else {
+            fb.next_probe.store(0, Relaxed);
+            continue;
+        };
+        match probe_once(&cfg, better).await {
+            Ok(()) => {
+                eprintln!("[transport] probe of {} succeeded: lanes move back from {}", tname(better), tname(cur));
+                fb.level.store(better, Relaxed);
+                fb.up_at.store(now_ns(), Relaxed);
+                let more = lv.iter().any(|&x| x < better);
+                fb.next_probe.store(if more { now_ns() + fb.gap_s.load(Relaxed) as i64 * 1_000_000_000 } else { 0 }, Relaxed);
+                for l in s.lanes.iter() {
+                    l.kick.notify_waiters();
+                    sleep(Duration::from_millis(300)).await;
+                }
+            }
+            Err(e) => {
+                let gap = (fb.gap_s.load(Relaxed) * 2).min(fb.base * 10);
+                fb.gap_s.store(gap, Relaxed);
+                fb.next_probe.store(now_ns() + gap as i64 * 1_000_000_000, Relaxed);
+                eprintln!("[transport] probe of {} failed ({e}); next in {gap} s", tname(better));
+            }
+        }
+    }
 }
 
 /// a client is a set of sessions, each to a far end with its own key, channels and rate; the command line starts one (a second `-connect` group is the
@@ -2530,13 +2696,33 @@ async fn run_client_session(cfg: Cfg) {
         });
         s.tasks.lock().unwrap().push(h.abort_handle());
     }
+    let fb = Arc::new(Fb::new(start_level(&cfg), cfg.probe_s));
+    if cfg.transport == "auto" && levels(&cfg).len() > 1 {
+        tokio::spawn(probe_back(cfg.clone(), s.clone(), fb.clone(), sid));
+    }
     for l in s.lanes.iter().cloned() {
-        let (s, cfg) = (s.clone(), cfg.clone());
+        let (s, cfg, fb) = (s.clone(), cfg.clone(), fb.clone());
         tokio::spawn(async move {
             let mut back = Duration::from_millis(300);
+            let mut fails: VecDeque<Instant> = VecDeque::new();
             loop {
-                if client_lane_once(&cfg, &s, &l, &sid).await.is_ok() {
+                let lvl = fb.level.load(Relaxed);
+                let t0 = Instant::now();
+                let r = client_lane_once(&cfg, &s, &l, &sid, lvl).await;
+                if r.is_ok() {
                     back = Duration::from_millis(300);
+                }
+                // a failure: it never connected, or the lane died within 5 s of connecting (a network that resets after the first bytes)
+                if cfg.transport == "auto" && (r.is_err() || t0.elapsed() < Duration::from_secs(5)) {
+                    let now = Instant::now();
+                    fails.push_back(now);
+                    fails.retain(|t| now.duration_since(*t) < Duration::from_secs(10));
+                    if fails.len() >= 2 {
+                        fails.clear();
+                        fb.fall_back(&cfg, lvl, l.idx);
+                    }
+                } else if r.is_ok() {
+                    fails.clear();
                 }
                 sleep(back).await;
                 back = (back * 2).min(Duration::from_secs(5));
@@ -2731,33 +2917,12 @@ async fn run_server(cfg: Cfg) {
     if !cfg.listen_ws.is_empty() {
         // lanes over WebSocket: same session table, same handshake inside the stream; a plain 404 for anything that is not the upgrade on /u2n; per-address rate limit
         let wl = TcpListener::bind(&cfg.listen_ws).await.expect("listen-ws");
-        let (cfg, sessions, relay) = (cfg.clone(), sessions.clone(), relay.clone());
-        tokio::spawn(async move {
-            let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
-            loop {
-                let (c, from) = match wl.accept().await {
-                    Ok(x) => x,
-                    Err(_) => continue,
-                };
-                if !accept_allowed(&limit, from.ip()) {
-                    continue; // dropped without an answer
-                }
-                let (cfg, sessions, relay) = (cfg.clone(), sessions.clone(), relay.clone());
-                tokio::spawn(async move {
-                    let mut c = c;
-                    tune_fd(&cfg, c.as_raw_fd());
-                    let Ok(Ok(Some(up))) = timeout(Duration::from_secs(10), ws::server_upgrade(&mut c, ws::PATH)).await else {
-                        return;
-                    };
-                    let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
-                    let (r, w) = c.into_split();
-                    let ctl = ws::new_ctl();
-                    let (r, w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, false, ctl.clone()));
-                    let hooks = WsHooks { wire: w.wire.clone(), ctl };
-                    serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, from.to_string(), Some(hooks), up).await;
-                });
-            }
-        });
+        tokio::spawn(ws_accept_loop(wl, cfg.clone(), sessions.clone(), relay.clone(), fwd));
+    }
+    if std::env::var_os("U2N_TEST_WS").is_some() {
+        // test hook (tests/netns/faults.sh over ws): the plain -listen port speaks WebSocket instead of raw lanes
+        ws_accept_loop(ln, cfg.clone(), sessions.clone(), relay.clone(), fwd).await;
+        return;
     }
     if !cfg.listen_wss.is_empty() {
         let key_file = cfg.key_file.clone().unwrap_or_default();
@@ -2797,7 +2962,7 @@ async fn run_server(cfg: Cfg) {
                     let ctl = ws::new_ctl();
                     let (r, w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, false, ctl.clone()));
                     // offsets are socket bytes: the CountIo counter covers the TLS handshake, the upgrade and every record
-                    serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, from.to_string(), Some(WsHooks { wire: n, ctl }), 0).await;
+                    serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, from.to_string(), Some(WsHooks { wire: n, ctl }), 0, 2).await;
                 });
             }
         });
@@ -2813,14 +2978,41 @@ async fn run_server(cfg: Cfg) {
             let peer_src = c.peer_addr().map(|a| a.to_string()).unwrap_or_default();
             let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
             let (r, w) = c.into_split();
-            serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, peer_src, None, (CH_LEN + SRV_ACK) as u64).await;
+            serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, peer_src, None, (CH_LEN + SRV_ACK) as u64, 0).await;
+        });
+    }
+}
+
+async fn ws_accept_loop(wl: TcpListener, cfg: Cfg, sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: Option<Arc<Relay>>, fwd: SocketAddr) {
+    let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
+    loop {
+        let (c, from) = match wl.accept().await {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        if !accept_allowed(&limit, from.ip()) {
+            continue; // dropped without an answer
+        }
+        let (cfg, sessions, relay) = (cfg.clone(), sessions.clone(), relay.clone());
+        tokio::spawn(async move {
+            let mut c = c;
+            tune_fd(&cfg, c.as_raw_fd());
+            let Ok(Ok(Some(up))) = timeout(Duration::from_secs(10), ws::server_upgrade(&mut c, ws::PATH)).await else {
+                return;
+            };
+            let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
+            let (r, w) = c.into_split();
+            let ctl = ws::new_ctl();
+            let (r, w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, false, ctl.clone()));
+            let hooks = WsHooks { wire: w.wire.clone(), ctl };
+            serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, from.to_string(), Some(hooks), up, 1).await;
         });
     }
 }
 
 /// one accepted connection on any transport, after the transport is ready (tcp: right away; ws: upgraded): the U2N4 handshake, session lookup/creation, then the lane
 #[allow(clippy::too_many_arguments)]
-async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: Option<Arc<Relay>>, fwd: SocketAddr, mut r: R, mut w: W, fd: i32, lport: u64, peer_src: String, wsh: Option<WsHooks>, base: u64) {
+async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: Option<Arc<Relay>>, fwd: SocketAddr, mut r: R, mut w: W, fd: i32, lport: u64, peer_src: String, wsh: Option<WsHooks>, base: u64, transport: u8) {
     let Some(sk) = cfg.ident.clone() else {
         return;
     };
@@ -2956,6 +3148,7 @@ async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessi
     }
     let l = s.lanes[idx].clone();
     l.reconnects.fetch_add(1, Relaxed);
+    l.transport.store(transport, Relaxed);
     run_lane(s, l, r, w, fd, lport, base, wsh).await; // base: what this end wrote outside the counter (tcp: the challenge and the answer; ws: the upgrade answer)
 }
 
@@ -2988,8 +3181,8 @@ fn print_stats(name: &str, s: &Session) {
         s.lanes.iter().map(|l| l.cw4_episodes.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.cw4_longest_ns.load(Relaxed)).max().unwrap_or(0) as f64 / 1e6,
         s.lanes.iter().map(|l| l.loss_entries.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.recov_entries.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.fdrop.load(Relaxed)).sum::<u64>(), s.udp_out_drop.load(Relaxed), s.chan_drop.load(Relaxed), s.relay.get().map(|r| r.fwd.load(Relaxed)).unwrap_or(0), s.relay.get().map(|r| r.no_route.load(Relaxed)).unwrap_or(0), s.relay.get().map(|r| r.route_down.load(Relaxed)).unwrap_or(0), s.relay.get().map(|r| r.takeover.load(Relaxed)).unwrap_or(0));
     for l in &s.lanes {
-        line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={} wr={} wb={} busy={} rwnd={} sndl={} dr={} pr={} cw={} ua={} ca={} ns={} lp={} rb={} sb={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
-            l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed), l.wr.load(Relaxed), l.wb.load(Relaxed), l.d_busy.load(Relaxed), l.d_rwnd.load(Relaxed), l.d_sndl.load(Relaxed), l.d_dr.load(Relaxed), l.d_pr.load(Relaxed), l.d_cw.load(Relaxed), l.d_ua.load(Relaxed), l.d_ca.load(Relaxed), l.d_ns.load(Relaxed), l.lport.load(Relaxed), l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed));
+        line += &format!(" {}{{up={} tx={} rx={} q={}/{} re={} wr={} wb={} busy={} rwnd={} sndl={} dr={} pr={} cw={} ua={} ca={} ns={} lp={} rb={} sb={} tr={}}}", l.idx, l.alive.load(Relaxed) as u8, l.tx_pk.load(Relaxed), l.rx_pk.load(Relaxed),
+            l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed), l.wr.load(Relaxed), l.wb.load(Relaxed), l.d_busy.load(Relaxed), l.d_rwnd.load(Relaxed), l.d_sndl.load(Relaxed), l.d_dr.load(Relaxed), l.d_pr.load(Relaxed), l.d_cw.load(Relaxed), l.d_ua.load(Relaxed), l.d_ca.load(Relaxed), l.d_ns.load(Relaxed), l.lport.load(Relaxed), l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed), tname(l.transport.load(Relaxed)));
     }
     eprintln!("{line}");
 }

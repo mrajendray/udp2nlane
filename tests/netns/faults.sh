@@ -3,10 +3,15 @@
 # needs sudo (netns), gcc (the traffic generator tests/netns/blast.c) and the scripts of this directory (copied to /tmp/u2nbench).
 BIN=$(readlink -f "$1"); [ -x "$BIN" ] || { echo "usage: faults.sh BIN"; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd); W=/tmp/u2nbench; mkdir -p $W
+if [ "$FAULT_TRANSPORT" = ws ]; then
+  # all nine tests over WebSocket lanes: the plain -listen / -connect flags of the scripts speak ws when U2N_TEST_WS is set (sudo drops env, so a wrapper sets it)
+  printf '#!/bin/sh\nU2N_TEST_WS=1 exec %s "$@"\n' "$BIN" > $W/ws-wrap.sh; chmod +x $W/ws-wrap.sh; WRAP=$W/ws-wrap.sh
+fi
 cp -f $HERE/*.sh $HERE/*.py $W/ 2>/dev/null; chmod +x $W/*.sh
 $HERE/keys_setup.sh $BIN || { echo "FAIL key setup"; exit 2; }
 [ -x $W/blast ] || gcc -O2 -o $W/blast $HERE/blast.c || { echo "FAIL build blast"; exit 2; }
 [ -x $W/ns_up.sh ] || { echo "FAIL missing ns_up.sh (netns bring-up) in $W"; exit 2; }
+[ -n "$WRAP" ] && BIN=$WRAP && echo "(all tests over ws lanes)"
 fail=0
 chk() { # name ok detail
   if [ "$2" = 1 ]; then echo "PASS $1: $3"; else echo "FAIL $1: $3"; fail=1; fi; }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # the cost of the second hop: three namespaces (relay, a, b), 10 ms one-way delay on each veth, WireGuard + iperf3 + full-size ping.
 # control = site a talking to the relay's own WireGuard (channel 0, ONE hop); relay path = a -> relay -> b over a static route (TWO hops).
-# usage: relay_hop.sh BIN [RATE_MBIT=300] [SECS=15]
+# usage: [RELAY_FLAGS='-threads 2'] relay_hop.sh BIN [RATE_MBIT=300] [SECS=15]   (prints the relay process CPU seconds over the whole run)
 BIN=$(readlink -f "$1"); RATE=${2:-300}; SECS=${3:-15}; W=/tmp/u2nbench; mkdir -p $W; . $W/keys.env 2>/dev/null
 [ -s $W/srv.key ] || $(dirname $0)/keys_setup.sh $BIN; . $W/keys.env
 X() { local ns=$1; shift; sudo ip netns exec $ns "$@"; }
@@ -19,7 +19,7 @@ done
 # identities: relay = srv, site a = cli, site b = cli2
 printf 'site a %s rate %s intake 5\nsite b %s rate %s intake 5\nroute a:10 b:10\n' "$(cat $W/cli.pub)" $RATE "$(cat $W/cli2.pub)" $RATE > $W/hop_peers.txt
 SPUB=$(cat $W/srv.pub)
-X relay $BIN server -listen 0.0.0.0:8300 -forward 127.0.0.1:51900 -key-file $W/srv.key -peers $W/hop_peers.txt -rate-total $RATE -stats 5s 2>$W/hop_relay.err &
+X relay $BIN server -listen 0.0.0.0:8300 -forward 127.0.0.1:51900 -key-file $W/srv.key -peers $W/hop_peers.txt -rate-total $RATE -stats 5s $RELAY_FLAGS 2>$W/hop_relay.err &
 sleep 0.5
 X a $BIN client -listen 127.0.0.1:3400 -listen-chan 10:3410 -connect 198.18.1.1:8300 -lanes 4 -key-file $W/cli.key -server-key $SPUB -rate-total $RATE -stats 5s 2>$W/hop_a.err &
 X b $BIN client -listen 127.0.0.1:3400 -listen-chan 10:3410 -connect 198.18.2.1:8300 -lanes 4 -key-file $W/cli2.key -server-key $SPUB -rate-total $RATE -stats 5s 2>$W/hop_b.err &
@@ -50,5 +50,7 @@ print('%-10s P=%d %-4s %6.0f Mbit | full-size ping p50 %5.1f p95 %5.1f ms (n=%d)
   wait $pp
 }
 for P in 1 8; do for d in up down; do run "1 hop" 198.18.60.1 $P $d; run "2 hops" 198.18.61.2 $P $d; done; done
+rp=$(pgrep -f "server -listen 0.0.0.0:8300" | while read p; do case "$(basename $BIN)" in "$(cat /proc/$p/comm)"*) echo $p;; esac; done | tail -1)
+[ -n "$rp" ] && awk -v t=$(getconf CLK_TCK) '{printf "relay CPU: %.1f s user+sys, threads %d (flags: '"$RELAY_FLAGS"')\n", ($14+$15)/t, $20}' /proc/$rp/stat
 echo "relay: $(grep -a 'delivered=' $W/hop_relay.err | tail -1 | grep -o 'relay_fwd=[0-9]* relay_no_route=[0-9]* relay_down=[0-9]*' | head -1)"
 cleanup

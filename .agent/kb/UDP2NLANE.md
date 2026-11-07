@@ -81,7 +81,7 @@ buckets 1, 2, 5, 10, 20, 50, 100, 200, 500 ms; no `_sum`), per-lane gauges and c
 relay mode `udp2nlane_relay_*` counters and `udp2nlane_site_info{site,addr,rate_mbit}` (addr = the public address of the site's newest lane connection; value 1 = connected).
 The lab reads this endpoint (udp2nlane >= 0.0.28) instead of parsing the stats line. `tests/netns/metrics_test.py` checks the format.
 
-## 5b. Lane transports (v0.0.33 ws, v0.0.34 wss; auto fallback and `-behind-proxy` follow, see UDP2NLANE-TRANSPORTS.md)
+## 5b. Lane transports (v0.0.33 ws, v0.0.34 wss, v0.0.35 auto fallback and `-behind-proxy`; see UDP2NLANE-TRANSPORTS.md)
 `-listen-ws ADDR` (server, in addition to `-listen`) accepts lanes as WebSocket connections (RFC 6455, HTTP/1.1 Upgrade on `/u2n`, anything else gets a plain 404; at most 64 handshakes per source address per 10 s);
 `-connect-ws HOST:PORT` (client) makes every lane a WebSocket. The U2N4 handshake runs inside the stream, so identities, epoch, takeover, lossless replay and the reorder buffer are unchanged; a session may mix tcp and ws lanes on the server.
 Each write of the lane writer (up to ~14 KB of frames) is one binary message; the client masks with one random key per message (8-byte words); a ping is sent on a lane that carried nothing for 30 s; pings from the peer are answered.
@@ -90,6 +90,11 @@ Tested (`tests/netns/ws_test.sh`, 120,000 packets at 20 kpps, 4 lanes): direct, 
 `-listen-wss ADDR` / `-connect-wss HOST:PORT` (v0.0.34) carry the same WebSocket inside TLS (rustls, ring provider, no C build). The server uses `-tls-cert`/`-tls-key` (PEM), or generates a self-signed certificate next to the key file (`<key-file>.tls.crt/.key`, kept, so the pin survives restarts) and prints its SHA-256 at start (`[tls] ... -tls-pin HEX`).
 The client needs `-tls-pin HEX` (self-signed) or `-tls-ca FILE`; a wrong pin connects nothing. TLS only makes the lane pass as HTTPS: the Ed25519 handshake inside still decides who gets in. Lossless offsets on wss are socket bytes (a counter under TLS), so replay stays exact.
 Tested (`tests/netns/wss_test.sh`): direct 120,000/120,000, wrong pin = no connection, RST of lane 0 = 120,000/120,000 with 121 replayed duplicates dropped, skipped 0.
+`-transport auto` (v0.0.35, client; give any of `-connect`, `-connect-ws`, `-connect-wss`): the session starts on the lowest transport that has an address; two failed connects within 10 s (or a lane that dies within 5 s of connecting, twice) move the whole session to the next one (connect and handshake steps time out after 4 s in this mode).
+One probe task tries the next better transport 60 s after the fallback, then 2, 4, 8 and 10 min (a switch up that fails within 2 min does not reset the interval); a probe is a connect, TLS, upgrade and the server's challenge, nothing is sent, so no lane is taken over. On success the lanes are moved back one by one. Events are logged as `[transport] ...`; each lane's current transport is `tr=` in the stats line and `udp2nlane_lane_transport{lane,transport,proxied}` in the metrics.
+`-behind-proxy 1` skips TCP_CONGESTION, SO_MAX_PACING_RATE and TCP_NOTSENT_LOWAT and turns off the rules that read or steer the path through the socket (lane re-dial by share, rest, weight, lowat/queue sizing, rate-auto); loss of a lane, epoch, lossless replay and the reorder buffer stay. Not yet measured through a TLS-terminating proxy.
+`udp2nlane_lane_ws_overhead_bytes_total` counts what the framing added (message headers, masks, pings, pongs; for wss also the TLS records).
+Tested (`tests/netns/fallback_test.sh`, isolated netns, 20 kpps): tcp port dropped -> ws; ws dropped too -> wss; both released -> back to ws, then tcp; the server received 20,000 frames/s in every phase. `faults.sh` passes 9/9 on tcp and, with `FAULT_TRANSPORT=ws`, 9/9 over ws lanes.
 
 ## 6. Counters (the `-stats` line, once per interval; per-lane block after `lanes:`)
 `delivered reordered late (dropped, dup) skipped drops held fast_tx fast_rx wait oversize hold_hist (buckets <1,2,5,10,20,50,100,200,500,>=500 ms)

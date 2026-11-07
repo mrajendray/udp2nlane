@@ -134,6 +134,7 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_lane_tx_frames_total", "frames sent on the lane", |_, l| l.tx_pk.load(Relaxed) as f64),
         ("udp2nlane_lane_rx_frames_total", "frames received on the lane", |_, l| l.rx_pk.load(Relaxed) as f64),
         ("udp2nlane_lane_reconnects_total", "connections of this lane", |_, l| l.reconnects.load(Relaxed) as f64),
+        ("udp2nlane_lane_ws_overhead_bytes_total", "bytes the WebSocket framing added on this connection (headers, masks, pings, pongs)", |_, l| l.wsx.load(Relaxed) as f64),
         ("udp2nlane_lane_cwnd4_episodes_total", "episodes with a congestion window of 4 packets or less", |_, l| l.cw4_episodes.load(Relaxed) as f64),
         ("udp2nlane_lane_loss_entries_total", "entries into the TCP Loss state", |_, l| l.loss_entries.load(Relaxed) as f64),
         ("udp2nlane_lane_recovery_entries_total", "entries into the TCP Recovery state", |_, l| l.recov_entries.load(Relaxed) as f64),
@@ -144,6 +145,14 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_lane_retransmitted_segments_total", "tcp_info total_retrans, this connection", |_, l| lane_retx(l.fd.load(Relaxed)).0 as f64),
     ] {
         o.per_lane(name, "counter", help, ss, f);
+    }
+    // transport of each lane's current connection (one series per lane, value 1)
+    o.head("udp2nlane_lane_transport", "gauge", "transport of the lane's current connection (tcp, ws, wss); proxied=1 when -behind-proxy is on");
+    for (l, s) in ss {
+        for ln in &s.lanes {
+            let t = ["tcp", "ws", "wss"].get(ln.transport.load(Relaxed) as usize).copied().unwrap_or("?");
+            let _ = writeln!(o.s, "udp2nlane_lane_transport{{{l},lane=\"{}\",transport=\"{t}\",proxied=\"{}\"}} {}", ln.idx, s.cfg.behind_proxy as u8, ln.alive.load(Relaxed) as u8);
+        }
     }
     // relay
     if let Some(r) = relay {
