@@ -168,3 +168,14 @@ Open item (router round, not now): sender-side CPU at 1 stream, where do the ext
 Framing overhead of ws (client to server, masked, 20 kpps, 4 lanes, loopback): 1.41 bytes per data frame = 0.10% with 1380-byte payloads, 1.54 bytes = 0.75% with 200-byte payloads (many frames share one message; the server direction has no mask, 4 bytes less per message).
 Reference from FINDINGS: wstunnel 4 lanes 492 / 485 at about 220 ms loaded ping; today's download matches. wss against wstunnel's TLS mode follows (R-wss | WST-tls | R-wss | R-tcp).
 
+
+### 8d. wss against wstunnel TLS, and -behind-proxy through caddy (W2, 2026-11-07 16:17-16:38, site-a <-> vps-a, 0.0.35, same method as 8c)
+Order R-wss | WST-tls (wstunnel wss://, embedded self-signed certificate, 4 per-flow lanes, 4 MB buffers) | R-wss | R-tcp (control). R-wss = `-connect-wss vps-a:8443 -tls-pin` with the fixed lab certificate.
+| arm | 1 up | 1 down | 8 up | 8 down | ping 8 up p50/p95 | ping 8 down p50/p95 |
+|---|---|---|---|---|---|---|
+| R-wss (1st / 2nd) | 456 / 452 | 475 / 478 | 457 / 435 | 481 / 480 | 30/65, 29/75 | 32/56, 32/57 |
+| WST-tls | 4 | 437 | 103 | 477 | 1407/6087 | 245/610 |
+| R-tcp | 458 | 481 | 445 | 485 | 29/63 | 31/57 |
+wss holds the tcp numbers; TLS costs about 10-15% CPU per packet on the download side (site-a 11.7-12.7 vs 10.4-11.8, vps-a 11.1-11.6 vs 9.4-10.0) and nothing visible on the upload at site-a. wstunnel in TLS mode is worse than its plain mode on this line: 1-stream upload 4 Mbit, 8-stream loaded ping 1.4 s up / 245 ms down. Absolute us/pkt in this session are about twice those of 8c for the same R-tcp arm (the soaks were back up, idle for the lab), so compare only inside one session.
+`-behind-proxy 1` through a TLS-terminating proxy (`tests/netns/behind_proxy_test.sh`, loopback, caddy 2.8.4 with the lab certificate, 20 kpps x 1380 B, 6 s, 4 lanes): direct wss 120,000/120,000 p50 1.9 ms; caddy + `-behind-proxy 1` on both ends 120,000/120,000 p50 2.0 ms (max 17.6 ms in this run); caddy with the rules on 120,000/120,000 p50 2.0 ms. Tool CPU ticks client/server 122/142 direct, 118/134 behind caddy; caddy itself used 171 ticks, more than the tool's server side. Rules-off mode works; the proxy hop costs +0.1 ms median and about the CPU of the tool again. Not yet measured on the real link (caddy would have to run on vps-a).
+
