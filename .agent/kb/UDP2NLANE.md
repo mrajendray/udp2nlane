@@ -72,6 +72,10 @@ Not adaptive on purpose: lane count, fast threshold, hedge, batch, user timeout 
 - Full-size p95 at 8 streams download is the one open number (58-82 ms off-peak against the 60 ms bar). Peak-hour results of the final recipe are not in yet (evening 19:00-21:30 plan).
 - Linux only (TCP_INFO offsets are hard-coded for kernel 6.x/7.0: unacked 24, rtt 68, cwnd 80, total_retrans 100, pacing 104, bytes_acked 120, notsent 144, delivery 160, bytes_sent 200, bytes_retrans 208).
 
+## 5b. v0.1 improvement list (decided, not started)
+- **eBPF in-kernel data path** for the UDP lane (maintainer decision 2026-11-08): the third tier after the user-space hot-path rewrite and hardware; goes into the v0.1 improvement plan, not before. Rationale and numbers: UDPLANE section 18g (the kernel path, lane UDP rx, loopback and WireGuard, dominates the router's CPU).
+- Other items that wait for v0.1: AF_XDP on the lane socket, FEC (step 5), blocked-UDP fallback (step 6).
+
 ## 5a. Metrics endpoint (`-metrics 127.0.0.1:PORT`, v0.0.28)
 Prometheus text format over plain HTTP at `/metrics`, served by its own task from the sessions' atomics (nothing on the packet path waits for it); bind it to loopback unless a
 scraper on another host needs it. 69 families: the session counters of the stats line (`udp2nlane_delivered_total`, `_reordered_`, `_late_`, `_skipped_`, `_resets_`,
