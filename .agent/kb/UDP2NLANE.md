@@ -58,6 +58,7 @@ Defaults are the reference recipe; **`-rate-total MBIT` is the only line-specifi
 | `-epoch 1` | server restart detection (section 2) | restart under load: 100% delivered |
 | `-rate-auto MIN:MAX` (off) | the bucket follows the lanes' retransmitted share (500 ms steps, +2%/+5% of MAX, x0.85/x0.95) with `-loss-target` | a **limiter**, not a tuner: use MAX = the known-good rate; on a lossy line below the loss floor it keeps cutting (S12: upload 261-273). Redesign (v4, delay signal) is open |
 | `-pacing-total MBIT` (off) | SO_MAX_PACING_RATE per lane = total/lanes | the old way to cap; hurts with the bucket (S10: dropped) |
+| `-threads N` (**1**) | tokio worker threads. On the real link one worker cost 15-17 us per received packet (S17) against 20-33 with two and 25-45 with one per core, and it holds 470+ Mbit with ~30% headroom (470 Mbit = 41,000 pkt/s = ~0.7 of one core on the receiving end). Use 2 above about 500 Mbit or on a relay that serves several sites at once | -30..-60% CPU |
 | `-udpbuf-ms`, `-udpbuf`, `-hold`, `-wait`, `-queue`, `-lowat`, `-fast 150`, `-hedge`, `-batch 32`, `-lanes 4`, `-cc bbr`, `-user-timeout 5000`, `-session-idle`, `-poll`, `-stats` | plain settings; `-udpbuf-ms` only with the intake queue off | |
 
 Not adaptive on purpose: lane count, fast threshold, hedge, batch, user timeout (protocol/host properties); the intake target (policy).
