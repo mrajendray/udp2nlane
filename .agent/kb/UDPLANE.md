@@ -172,3 +172,16 @@ Fixed 200 Mbit down + 30 up, 15 s per arm, same minutes, aarch64 musl 0.0.40, se
 Reading (reviewer, accepted): the loopback hop into WireGuard was the block; GSO into the WG socket (`-udp-gso 1`) removes most of it on the A53 (0.50 -> 0.36 %/Mbit). Down direction: **1.6x against the robust control** from the first run (0.22 at 137-200 Mbit, 0.18 at 137), **1.2-1.55x against the same-minute plain WG** (0.23-0.31 at only 71-93 Mbit, a weak line, so that control is noisy); the bar was 1.3, so the gate is not passed on the robust control. Ceiling about 250-275 Mbit on this router. Up direction about 2x (0.83-0.99 vs 0.40-0.44), a small absolute cost at 30 Mbit. Tool CPU per datagram 40 -> 28 -> 21 us across the three rounds. In the same minutes the lane delivered 207-216 Mbit while plain WG delivered 71-93.
 
 Decisions: tuning stops here. 0.0.41 turns `-udp-gso` on by default (it falls back to sendmmsg if the kernel refuses) and keeps `-lane-gro 1`; no other code. Router profile: 2 lanes, `-threads 1`, `-hedge 0` (documented in router.md). The maintainer decides acceptance; work does not wait for it. Script fix: the counter line of the first lane arm printed negative deltas (snapshot invalid); router_gate3.sh now prints "snapshot invalid" instead and settles 6 s after the switch.
+
+### 18e. Upload batching levers on x86 (2026-11-08 05:10, netns, 30 Mbit, 2 lanes, 40 s, one arm each; indicative)
+
+| setting | datagrams per sendmmsg call | tool ticks (client+server) | loaded ping p50 |
+|---|---|---|---|
+| off | 1.41 | ~203 | 20.2 ms |
+| `-lane-gather-us 500` | 1.93 | 137 | 20.8 ms |
+| `-lane-gather-us 1000` | 3.19 | 120 | 21.8 ms |
+| `-lane-gather-us 2000` | 4.58 | 159 | 22.7 ms |
+| thin-lane rule (first lane while below 4000 frames/s) alone | 1.42 | ~122 | 20.2 ms |
+| thin-lane rule + gather 1000 | 3.04 | ~122 | 21.8 ms |
+
+The gather (0.0.42, `-lane-gather-us`, default off, only on flowing thin traffic) is the lever. The thin-lane weight rule adds nothing (alone: no batching because the writer drains each frame as it arrives; with the gather: 3.04 vs 3.19, under 5 %): lever closed, code not kept. To be confirmed on the router in the 06:00 slot (arms U30/U100/duplex with `-lane-gather-us 1000`). If it pays there it becomes adaptive before it becomes a default (gather = min(1000 us, 7 / measured pps of the lane)).
