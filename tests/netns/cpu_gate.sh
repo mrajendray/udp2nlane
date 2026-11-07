@@ -59,9 +59,9 @@ run_arm() { # name
   sleep 5
   sudo ip netns exec u2na ping -s 1200 -i 0.2 -c $(( (SECS - 12) * 5 )) $TGT > $W/gate_ping.out 2>&1 &
   sleep 3
-  local b0 b1; b0=$(busy); local t0=$(date +%s.%N)
+  local b0 b1; local f0; f0=$(awk '/^cpu /{print $2,$3,$4,$7,$8,$9}' /proc/stat); sirq0=$(grep -E "NET_RX|NET_TX" /proc/softirqs | awk '{s=0;for(i=2;i<=NF;i++)s+=$i;printf "%s ",s}'); b0=$(busy); local t0=$(date +%s.%N)
   sleep $((SECS - 16))
-  b1=$(busy); local t1=$(date +%s.%N)
+  local f1; f1=$(awk '/^cpu /{print $2,$3,$4,$7,$8,$9}' /proc/stat); sirq1=$(grep -E "NET_RX|NET_TX" /proc/softirqs | awk '{s=0;for(i=2;i<=NF;i++)s+=$i;printf "%s ",s}'); echo "  jiffies user nice sys irq softirq steal: $f0 -> $f1; NET_RX NET_TX count: $sirq0 -> $sirq1"; b1=$(busy); local t1=$(date +%s.%N)
   wait $IP
   local mc loss p50
   mc=$(awk -v a=$b0 -v b=$b1 -v t0=$t0 -v t1=$t1 -v h=$TCK 'BEGIN{printf "%.0f", 1000*((b-a)/h)/(t1-t0)}')
@@ -75,11 +75,14 @@ import re,statistics as st
 v=[float(x) for x in re.findall(r'time=([0-9.]+)',open('$W/gate_ping.out').read())[3:]]
 print('%.1f'%st.median(v) if v else 'NA')")
   echo "$arm $mc $mbit $loss $p50" | tee -a $OUT
+  echo "  top processes at arm end:"; ps -eo pid,ni,comm,pcpu,cputime --sort=-pcpu | head -8 | sed "s/^/    /"
+  echo "  tool own cpu seconds (utime+stime, server/client):"; [ -n "$SP" ] && for q in $SP $CP; do for c in $(pgrep -P $q) $q; do awk '{printf "    %s %.1f s\n",$2,($14+$15)/'$TCK'}' /proc/$c/stat 2>/dev/null; done; done
+  [ -n "$SP" ] && { echo "  process ticks (utime stime) server/client:"; for q in $(pgrep -P $SP; echo $SP) $(pgrep -P $CP; echo $CP); do awk '{print "   ",$2,$14,$15}' /proc/$q/stat 2>/dev/null; done; }
   [ -n "$SP" ] && sudo kill $SP $CP 2>/dev/null
 }
 echo "arm millicores delivered_Mbit loss% ping_p50_ms   (rate $RATE Mbit, $SECS s, $LANES lanes)"
 echo "idle host:"; i0=$(busy); sleep 10; i1=$(busy); awk -v a=$i0 -v b=$i1 -v h=$TCK 'BEGIN{printf "  %.0f millicores\n", 1000*((b-a)/h)/10}'
-for arm in Z A B C D Z A B C D; do run_arm $arm; done
+for arm in ${ARMS:-Z A B C D Z A B C D}; do run_arm $arm; done
 SECS_WIN=$((SECS - 16))
 python3 - <<P
 import statistics as st
