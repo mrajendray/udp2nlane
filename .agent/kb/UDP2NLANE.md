@@ -122,5 +122,19 @@ Full-size ping = 1200 bytes (no fast path); idle RTT 19.5-20 ms. Pass bar: p50 <
 | 2026-11-07 07:13 | M5 | reference recipe | 462/486/456/486 | 23/33, 23/27, 26/57, 26/63 |
 | 2026-11-07 07:19 | M5 | 4 per-flow lanes (no tool) | 337/343/471/486 | 19/22, 20/21, 28/67, 50/109 |
 | 2026-11-07 08:04 | S12 | reference + weight (line lossy 0.2-0.5% on all lanes) | 446/477/421/485 | 24/48, 25/44, 28/73, 27/54 |
+### 8b. The site-c line (site-a <-> site-c, a lossier line; 2026-11-07 13:36-13:55, session i1, lab, WireGuard + iperf3 cubic, 15 s x 3, medians, idle RTT 22 ms)
+Raw path (baseline, no tunnel): TCP BBR 510-530 Mbit both ways; TCP CUBIC 1 stream up 15 Mbit / down 97 (66-376), 8 streams up 94 / down 518; UDP down 0.02-0.05% loss to 518 Mbit, **UDP up (site-a -> site-c) is policed to ~60 Mbit** (56-89% loss at 133-532 Mbit offered); loaded latency 1200 B (8 cubic streams) up 22.9 ms, down 51.5.
+
+| Setup | up 1 | down 1 | up 8 | down 8 | full-size p50/p95 ms: up1, down1, up8, down8 |
+|---|---|---|---|---|---|
+| reference recipe, `-rate-total 499` / `484` (0.0.31) | 383 | 422 | 435 | 432 | 36/90, 28/70, 59/98, 37/74 |
+| same, second arm | 411 | 438 | 442 | 439 | 45/86, 29/57, 60/110, 35/78 |
+| 4 per-flow lanes (no tool) | 19 | 287 | 57 | 473 | 143/286, 23/36, 184/419, 33/66 |
+| 4 per-flow lanes, second arm | 18 | 301 | 53 | 471 | 20/23, 20/23, 240/429, 28/56 |
+
+On this line the tool turns an unusable single stream (19 Mbit up) into 383-411 Mbit (x20) and the 8-stream upload from 55 to 435-442, and keeps the loaded latency at 36-60 ms where the per-flow lanes reach 143-240 ms.
+**The maintainer's 25-30 ms goal is NOT met on this line's upload**: every lane retransmits 0.5-1.5% (a loss FLOOR on all lanes, not one weak connection), 41-42% of the 8-stream upload packets wait more than 20 ms in the reorder buffer, because every repair costs a full round trip (22 ms) for everything behind the lost segment. Download is at 28-37 ms (0.05-0.10% retransmission in that direction). The only levers on the upload are the TCP lanes' repair time (RACK/tail-loss probes already) and fewer stalls; a UDP lane with FEC would be the lever but **UDP toward this VM is policed to ~60 Mbit, so the site-c upload cannot use it**. Re-dial fired 7 times in 48 runs; the lane counters restart with the new connection, so this table does not prove a cure (the per-run lane_share lines are now recorded for that).
+site-c VM CPU (2 vCPUs, VM-wide average): recipe 32-56% on uploads, 51-66% on downloads, per-flow 7-28% / 30-67%: never saturated (max 1.3 cores).
+
 Reading: the reference recipe passes p50 everywhere (23-27 ms, the 25 ms goal at 1 stream; 26-27 at 8 streams) and >= 440 Mbit, and p95 in
 most cells off-peak; a single stream gets 460-486 Mbit where per-flow lanes give 275-457. Small ping 17-19 ms. Peak-hour numbers: pending.
