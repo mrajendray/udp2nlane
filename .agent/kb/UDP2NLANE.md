@@ -161,7 +161,10 @@ Order R-tcp | R-ws | wstunnel (4 per-flow lanes, 4 MB buffers) | R-ws | R-tcp. M
 | R-tcp (1st / 2nd) | 419 / 412 | 483 / 477 | 394 / 411 | 483 / 481 | 31/84, 34/91 | 27/65, 28/73 | 4.7 / 13.1, 4.5 / 12.6 |
 | R-ws (1st / 2nd) | 433 / 449 | 482 / 480 | 425 / 455 | 477 / 479 | 31/76, 54/91 | 28/81, 28/61 | 4.8 / 12.8, 3.9 / 11.6 |
 | wstunnel | 50 | 478 | 119 | 487 | 514/1275 | 198/336 | 9.0 / 9.0 |
-ws lanes are as fast and as cheap per packet as tcp lanes; wstunnel upload collapses on this link (loss) and its loaded ping is 7-30 times higher. Per-packet CPU of wstunnel is not lower (6-9 us at site-a, 7-23 on vps-a against 4-6 and 10-14).
+ws lanes are as fast, as low-latency and as cheap per packet as tcp lanes (the two R-ws arms bracket the wstunnel arm and agree with the R-tcp arms).
+CPU per packet is compared at equal rate, i.e. on the download (the 8-stream upload of wstunnel carried only 119 Mbit, where fixed per-run cost over few packets inflates it): 1 stream 478 vs 483 Mbit, site-a 6.3 vs 6.3 us/pkt (equal), vps-a 7.1 vs 10.0 (wstunnel about 30% cheaper as the sender); 8 streams 487 vs 483 Mbit, site-a 8.7 vs 6.3 (ours cheaper), vps-a 10.0 vs 10.8 (equal). So: equal on site-a; on vps-a wstunnel is 0-30% cheaper at the same download rate; our sender side costs about 3 us/pkt more at 1 stream (open item below).
+The upload numbers are those of a lossy afternoon line: our own upload sat at 410-450 against 471-486 in the morning, and FINDINGS has wstunnel at 492 off-peak. Read it as: on a lossy line wstunnel's per-flow upload collapses (50/119 Mbit) while the lanes hold about 95% of the clean number. The loaded ping numbers (514/1275 up, 198/336 down) stand: wstunnel has no bucket and no CoDel.
+Open item (router round, not now): sender-side CPU at 1 stream, where do the extra ~3 us/pkt go (tcp_info polling cadence, bucket wakeups, lane poll)? The router is mostly a sender.
 Framing overhead of ws (client to server, masked, 20 kpps, 4 lanes, loopback): 1.41 bytes per data frame = 0.10% with 1380-byte payloads, 1.54 bytes = 0.75% with 200-byte payloads (many frames share one message; the server direction has no mask, 4 bytes less per message).
-Reference from FINDINGS: wstunnel 4 lanes 492 / 485 at about 220 ms loaded ping; today's download matches, the upload does not. wss against wstunnel's TLS mode follows.
+Reference from FINDINGS: wstunnel 4 lanes 492 / 485 at about 220 ms loaded ping; today's download matches. wss against wstunnel's TLS mode follows (R-wss | WST-tls | R-wss | R-tcp).
 
