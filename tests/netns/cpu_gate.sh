@@ -80,6 +80,7 @@ print('%.1f'%st.median(v) if v else 'NA')")
 echo "arm millicores delivered_Mbit loss% ping_p50_ms   (rate $RATE Mbit, $SECS s, $LANES lanes)"
 echo "idle host:"; i0=$(busy); sleep 10; i1=$(busy); awk -v a=$i0 -v b=$i1 -v h=$TCK 'BEGIN{printf "  %.0f millicores\n", 1000*((b-a)/h)/10}'
 for arm in Z A B C D Z A B C D; do run_arm $arm; done
+SECS_WIN=$((SECS - 16))
 python3 - <<P
 import statistics as st
 rows=[l.split() for l in open("$OUT") if l.strip()]
@@ -88,12 +89,16 @@ for r in rows:
     m.setdefault(r[0],[]).append((float(r[1]),float(r[2]),float(r[4]) if r[4]!='NA' else None))
 med=lambda a,i: st.median([x[i] for x in a if x[i] is not None]) if any(x[i] is not None for x in a) else None
 z=med(m.get('Z',[]),0) or 0; a=med(m.get('A',[]),0) or 0
-print("\nmedians over the two rounds (millicores of the whole host):")
+WIN=$SECS_WIN
+print("\nmedians over the two rounds (millicores of the whole host; core-seconds over the %d s window in brackets):" % WIN)
+quiet = (a - z) * WIN / 1000.0 < 10.0
 for k in 'ZABCD':
     if k not in m: continue
     c=med(m[k],0); tun=c-z
     ratio=(tun/(a-z)) if k not in 'ZA' and a>z else None
     names={'Z':'load alone','A':'plain WireGuard (control)','B':'WG over the UDP lane','C':'WG over the UDP lane + GSO','D':'WG over the TCP lanes'}
-    print("  %s %-28s %5.0f mc   tunnel cost %5.0f mc   ratio to plain WG %s   delivered %.0f Mbit   ping p50 %s ms" % (k,names[k],c,tun,("%.2f"%ratio) if ratio else "-",med(m[k],1),med(m[k],2)))
+    rs = "-" if ratio is None else ("too quiet to read" if quiet else "%.2f" % ratio)
+    print("  %s %-28s %5.0f mc (%5.1f core-s)   tunnel cost %5.0f mc (%5.1f core-s)   ratio to plain WG %s   delivered %.0f Mbit   ping p50 %s ms" % (k,names[k],c,c*WIN/1000.0,tun,tun*WIN/1000.0,rs,med(m[k],1),med(m[k],2)))
+if quiet: print("plain WG minus load alone is under 10 core-seconds over the window: no ratio is stated (too quiet to read on this host); on the router the ratio is the number")
 print("gate: ratio <= 1.30 for B (UDP lane). Rehearsal only: the decision is on the router.")
 P

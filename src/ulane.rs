@@ -318,7 +318,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut big: Vec<u8> = Vec::with_capacity(BATCH * MTU);
     let mut sizes: Vec<usize> = Vec::with_capacity(BATCH);
-    let gso = s.cfg.lane_gso;
+    let mut gso = s.cfg.lane_gso; // falls back to plain sendmmsg for good if this kernel or socket cannot do UDP_SEGMENT
     let mut carry: Option<Vec<u8>> = None;
     let mut last_tx = Instant::now();
     let mut done: Vec<Vec<u8>> = Vec::with_capacity(16);
@@ -470,6 +470,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                     if tx.sock.writable().await.is_err() {
                         break;
                     }
+                }
+                Err(e) if gso && matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)) => {
+                    gso = false; // retry the same datagrams without GSO
                 }
                 Err(_) => break,
             }
