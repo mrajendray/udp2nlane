@@ -43,3 +43,14 @@ Per datagram the new work is: one `VecDeque` push (writer, mutex once per batch)
 - Retransmit amplification when a lane is black-holed but not yet declared dead (2 s): bounded by the age cutoff and attempt limit C; the lane is judged dead on the same timers as today.
 - Reader/writer contention on the store mutex: one lock per batch on the writer, one per ack on the reader; a batch is 4-32 datagrams, an ack every 8 datagrams or 5 ms; expected to be uncontended at the measured rates (2.6-37 kpps per lane).
 - The server side runs the same code for its downlink sends (the download is the heavy direction on the router): both ends need the same version; a mixed pair falls back to no repair because the ack format is unchanged and an old peer simply never gets retransmissions requested (acks flow either way).
+
+## 7. Review decisions (reviewer, 2026-11-08 05:30) - these replace sections 1 and 2 where they differ
+- **A.** No retransmit of a frame older than wait_ns/2, and no hand-over of such frames on lane death either. The receiver's reorder wait must stay >= 2.5 RTT so one PTO retransmit can land (the 500 ms floor covers it today): the receiver logs ONCE if wait < srtt + 4 rttvar + 5 ms + srtt.
+- **B.** Fast-path frames (no session seq) are never retransmitted while `-hedge 1` (their twin is the repair). With `-hedge 0` (router profile) they are retransmitted like any frame; duplicates are harmless (WireGuard's replay window drops them). No cross-lane twin bookkeeping.
+- **C.** Two attempts per frame, the second on a different lane than the first, then give up and count.
+- **D.** Spurious retransmissions are counted only.
+- **E.** No pacing or congestion change in this step.
+- **F. (changed from section 1.3)** Retransmits ARE charged to the bucket: they go to the front of the best other lane's queue and take tokens when dequeued, so new data waits instead of the wire exceeding `-rate-total` (the bucket is the latency guard on the site-a upload at 95 % of the line; same as the approved FEC rule). A 3 % goodput cost at 3 % loss is the right price. Metric: retransmitted bytes.
+- **G.** Storm bound independent of F: retransmit bytes per lane-second capped at 10 % of that lane's current send rate (1 s window); above it, retransmits from that lane are dropped and counted (`retx_capped`). A lane losing > 10 % is a step-4 problem (rest, re-dial), not a repair problem.
+- **Tests added:** asymmetric loss (10 % on the ack direction only: spurious retransmits stay bounded, goodput unchanged) and the capped case (30 % loss on one lane: the other lanes keep their latency). The 90 % CUBIC criterion at 1 % loss stays the headline.
+- **Gate:** router per-datagram cost <= 1.10 x 0.0.42 after (c); step (a) is measured alone on x86 first so the bookkeeping cost is known before detection is added.
