@@ -62,6 +62,7 @@ struct Cfg {
     udpbuf_ms: Duration, // -udpbuf-ms MS: kernel UDP buffer = sum of lane rates x MS, 256 KB..16 MB; only with the intake queue off (0 = off)
     rtt_auto: bool,     // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 500..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
     wait_set: bool,
+    weight: usize,      // -lane-weight K (v0.0.21): pick() adds K x (lane retransmitted share over 3 s relative to the median of the others, capped at 20) frames to a lane's queue depth; 0 = off
     hold: usize,        // -hold SLOTS: reorder window in packets (0 = grows with the measured packet rate, 0.5 s worth, 8192..65536)
     lane_rest: bool,    // -lane-rest 1: track each lane's BBR min-RTT timer (TCP_CC_INFO) and rest the lane across its expiry, one lane at a time
     lossless: bool,     // -lossless 1: keep written frames per lane until the kernel reports them acknowledged; a dying lane re-sends them on the others
@@ -88,7 +89,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, psk: String::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, queue_ms: Duration::ZERO, lowat_ms: Duration::ZERO, udpbuf_ms: Duration::ZERO, rtt_auto: false, wait_set: false, hold: 0, redial: false, lane_rest: false, lossless: false, kill_rst: false, epoch: false, seq_start: 0, rate_auto: None, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
+        fast: 150, hedge: true, batch: 32, qdelay: Duration::ZERO, qmax: 1024, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::ZERO, queue_ms: Duration::ZERO, lowat_ms: Duration::ZERO, udpbuf_ms: Duration::ZERO, rtt_auto: false, wait_set: false, weight: 0, hold: 0, redial: false, lane_rest: false, lossless: false, kill_rst: false, epoch: false, seq_start: 0, rate_auto: None, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
     let mut udp_set = false;
     while i < args.len() {
@@ -116,6 +117,7 @@ fn parse(args: &[String]) -> Cfg {
             "queue-ms" => c.queue_ms = dur(&v),
             "lowat-ms" => c.lowat_ms = dur(&v),
             "udpbuf-ms" => c.udpbuf_ms = dur(&v),
+            "lane-weight" => c.weight = v.parse().unwrap_or(0),
             "hold" => c.hold = v.parse().unwrap_or(0),
             "rtt-auto" => c.rtt_auto = v == "1",
             "stats" => c.stats = dur(&v),
@@ -272,6 +274,7 @@ struct Lane {
     rx_pk: AtomicU64,
     full: AtomicU64,
     reconnects: AtomicU64,
+    penalty: AtomicUsize, // -lane-weight: extra queue-depth score for a degrading lane
     lowat_cur: AtomicU64, // last TCP_NOTSENT_LOWAT applied by -lowat-ms
 }
 
@@ -280,7 +283,7 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), lowat_cur: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
     }
 }
 
@@ -456,6 +459,11 @@ impl Session {
             let h = tokio::spawn(async move { t.redial_loop().await });
             s.tasks.lock().unwrap().push(h.abort_handle());
         }
+        if s.cfg.weight > 0 {
+            let t = s.clone();
+            let h = tokio::spawn(async move { t.weight_loop().await });
+            s.tasks.lock().unwrap().push(h.abort_handle());
+        }
         if s.cfg.rate_auto.is_some() {
             let t = s.clone();
             let h = tokio::spawn(async move { t.rate_auto_loop().await });
@@ -473,6 +481,53 @@ impl Session {
     /// that sent under 1 MB in the window is ignored). Weak = share > 1% and > 3 x the median of the other lanes, twice in a row. Action: close that lane
     /// with a reset (the connect loop dials it again from a new source port; -lossless re-queues what it held). One lane at a time, 5 s cooldown per
     /// lane, at most 10 re-dials per minute.
+    /// -lane-weight: once per second, each lane's retransmitted share over the last 3 s against the median of the others;
+    /// a lane that is worse than its peers gets a penalty (in queued frames) in pick(), so traffic leaves it before a re-dial fires
+    async fn weight_loop(self: Arc<Self>) {
+        let n = self.lanes.len();
+        let mut hist: Vec<VecDeque<(u64, u64)>> = vec![VecDeque::new(); n];
+        loop {
+            sleep(Duration::from_secs(1)).await;
+            let mut share: Vec<Option<f64>> = vec![None; n];
+            for (i, l) in self.lanes.iter().enumerate() {
+                if !l.alive.load(Relaxed) {
+                    hist[i].clear();
+                    l.penalty.store(0, Relaxed);
+                    continue;
+                }
+                let cur = (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed));
+                if let Some(&(_, sb)) = hist[i].back() {
+                    if cur.1 < sb {
+                        hist[i].clear();
+                    }
+                }
+                hist[i].push_back(cur);
+                while hist[i].len() > 4 {
+                    hist[i].pop_front();
+                }
+                if hist[i].len() >= 4 {
+                    let (r0, s0) = hist[i][0];
+                    let (ds, dr) = (cur.1.saturating_sub(s0), cur.0.saturating_sub(r0));
+                    if ds >= 300_000 {
+                        share[i] = Some(dr as f64 / ds as f64 * 100.0);
+                    }
+                }
+            }
+            for i in 0..n {
+                let pen = match share[i] {
+                    Some(sh) if sh > 0.3 => {
+                        let mut others: Vec<f64> = (0..n).filter(|&j| j != i).filter_map(|j| share[j]).collect();
+                        others.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        let med = if others.is_empty() { 0.0 } else { others[others.len() / 2] };
+                        ((sh - med).max(0.0) / med.max(0.1)).min(20.0) * self.cfg.weight as f64
+                    }
+                    _ => 0.0,
+                };
+                self.lanes[i].penalty.store(pen as usize, Relaxed);
+            }
+        }
+    }
+
     async fn redial_loop(self: Arc<Self>) {
         let n = self.lanes.len();
         let mut hist: Vec<VecDeque<(u64, u64)>> = vec![VecDeque::new(); n];
@@ -860,10 +915,11 @@ impl Session {
             if !fast && q >= l.cap.load(Relaxed) {
                 continue;
             }
-            if q < bs {
+            let score = q + l.penalty.load(Relaxed);
+            if score < bs {
                 best = Some(l);
-                bs = q;
-                if q == 0 {
+                bs = score;
+                if score == 0 {
                     break;
                 }
             }
@@ -2052,6 +2108,7 @@ mod tests {
         let i = parse(&["-intake-delay".into(), "20".into()]);
         assert_eq!((i.intake, i.udpbuf), (Duration::from_millis(20), 4 << 20));
         assert_eq!(parse(&["-intake-delay".into(), "20".into(), "-udpbuf".into(), "1048576".into()]).udpbuf, 1 << 20);
+        assert_eq!(parse(&["-lane-weight".into(), "16".into()]).weight, 16);
         let t = parse(&["-queue-ms".into(), "25".into(), "-lowat-ms".into(), "4".into(), "-udpbuf-ms".into(), "20".into(), "-rtt-auto".into(), "1".into()]);
         assert_eq!((t.queue_ms, t.lowat_ms, t.udpbuf_ms, t.rtt_auto, t.wait_set), (Duration::from_millis(25), Duration::from_millis(4), Duration::from_millis(20), true, false));
         assert!(parse(&["-wait".into(), "50ms".into()]).wait_set);
