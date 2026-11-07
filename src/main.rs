@@ -2005,7 +2005,16 @@ async fn connect_lane(cfg: &Cfg, s: &Session, sid: &[u8; 8], idx: usize) -> std:
     Ok((c, epoch))
 }
 
-async fn run_client(cfg: Cfg) {
+/// a client is a set of sessions, each to a far end with its own key, channels and rate; the command line starts one (a second `-connect` group is the
+/// way to a direct site-to-site route later: supported by this structure, not built)
+async fn run_client(cfgs: Vec<Cfg>) {
+    let hs: Vec<_> = cfgs.into_iter().map(|c| tokio::spawn(run_client_session(c))).collect();
+    for h in hs {
+        let _ = h.await;
+    }
+}
+
+async fn run_client_session(cfg: Cfg) {
     let udp = UdpSocket::bind(&cfg.listen).await.expect("listen");
     set_udp_bufs(&udp, cfg.udpbuf);
     let udp = Arc::new(udp);
@@ -2424,7 +2433,7 @@ async fn real_main() {
             eprintln!("client needs -connect");
             std::process::exit(2);
         }
-        run_client(cfg).await;
+        run_client(vec![cfg]).await;
     } else {
         if cfg.forward.is_empty() {
             eprintln!("server needs -forward");

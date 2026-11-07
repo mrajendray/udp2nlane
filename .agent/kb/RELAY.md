@@ -1,7 +1,11 @@
-# udp2nlane relay mode: design (APPROVED with five amendments, 2026-11-07; coding starts at 0.0.27)
+# udp2nlane relay mode: design (approved 2026-11-07; static routes implemented in v0.0.27)
 
 Status: design only. Builds on v0.0.26 (per-client keys with a key id in the handshake, a reserved channel byte in the frame header).
-Hard rules from the maintainer: **site-a and site-b never open a WAN port**; all site-to-site traffic goes through the relay; no direct path.
+Example deployment rule (not of the tool): **site-a and site-b never open a WAN port**, so all their site-to-site traffic goes through the relay.
+The tool does not forbid a direct route: the client is structured as a set of **sessions**, each dialled to a far end with its own key, channels and rate
+(today the command line starts one; `run_client` takes a list). A direct site-to-site route is simply a session dialled to the other site, which runs the
+listener; the relay case is two sites each dialling the relay. A direct route is **supported by structure, not built or tested** now. The relay records each site's
+public address and port from its lane connections (`sites_pub`; exposed in the metrics, also the basis for later hole punching).
 No WireGuard parsing anywhere: the relay moves opaque UDP datagrams between channels.
 
 ## 1. What changes
@@ -35,9 +39,9 @@ Channel ranges: 0 local WireGuard, 1..63 **static** (site-to-site routes, set in
 ## 4. The relay side
 ### 4.1 Table file (`-relay FILE`, read at start and on SIGHUP; keys stay in `-keys FILE`)
 ```
-# sites are key ids from the key file; rate = the bucket toward that site (Mbit/s), intake = its CoDel target (ms)
-site site-a    1  rate 520  intake 5
-site site-b  2  rate 400  intake 5
+# sites are public keys (the peers file, `-peers`); rate = the bucket toward that site (Mbit/s), intake = its CoDel target (ms)
+site site-a    <PUBLIC KEY of site-a>    rate 520  intake 5
+site site-b  <PUBLIC KEY of site-b>  rate 400  intake 5
 # site to site: channel 10 at site-a <-> channel 10 at site-b (the same number at both ends is the convention, not a rule)
 route  site-a:10  site-b:10
 route  site-a:11  site-b:12
@@ -46,8 +50,8 @@ device-port  51821  site-a
 device-port  51822  site-b
 ```
 - A `route` is bidirectional. Only the two named sites may use it: a datagram arriving on (site, channel) with no route is dropped and counted.
-- A site is bound to its **current session**: the newest authenticated session of that key id (a restarted client replaces its old session at once;
-  the old one is closed after its lanes die). This is also the takeover path if a key leaks, so every replacement is **logged** (key id, site name,
+- A site is bound to its **current session**: the newest authenticated session of that public key (a restarted client replaces its old session at once;
+  the old one is closed after its lanes die). This is also the takeover path if a key leaks, so every replacement is **logged** (public key, site name,
   old and new source address) and counted (`site_takeover`); the keys remain the security boundary, there is no extra rule.
 - **Per-site rate**: `rate` and `intake` give the site's session its own bucket and CoDel target (today one `-rate-total` serves all sessions of a server). The
   re-framer hands a frame to the destination session's normal send path, so site-to-site traffic into B shares **B's bucket** with B's channel-0 traffic

@@ -1,7 +1,7 @@
 # udp2nlane (formerly udp2ntcp): one UDP flow over N outbound TCP lanes
 
-Status: lab-proven, **not in production**. Code `udp2nlane` (Rust, tokio; `udp2ntcp-rs` is a symlink for old paths), binary `bin/udp2nlane-0.0.26` (this page describes
-v0.0.26; lab kind `u2n`, alias `u2l`, old binary names `udp2ntcp-rs-*` still work in the lab). Relay mode: `.agent/kb/RELAY.md` (design). Versions: one 0.0.N line, everything behind flags; v0.1 is tagged after a week of use. Development history, every rejected idea and the older measurements: `.agent/history/versions.md`. Lab: `lab/bufexp2.py`
+Status: lab-proven, **not in production**. Code `udp2nlane` (Rust, tokio; `udp2ntcp-rs` is a symlink for old paths), binary `bin/udp2nlane-0.0.27` (this page describes
+v0.0.27; lab kind `u2n`, alias `u2l`, old binary names `udp2ntcp-rs-*` still work in the lab). Relay mode: `.agent/kb/RELAY.md` (design). Versions: one 0.0.N line, everything behind flags; v0.1 is tagged after a week of use. Development history, every rejected idea and the older measurements: `.agent/history/versions.md`. Lab: `lab/bufexp2.py`
 (matrices `m1`..`m5`, `s9`..`s12`), analysis `lab/analyze_peak.py`, fault-test scripts in `tests/netns/` (copies of the
 `/tmp/u2nbench` scripts listed below).
 
@@ -18,13 +18,15 @@ MPTCP did not reach the speed. udp2ntcp stripes every datagram over all lanes **
 - Frame: `len u16` (bits 0-13 length, **bit 15 = fast path**, **bit 14 = a channel byte follows**) + `seq u32` (fast-path frames carry no sequence
   number: they have no reorder wait) + [channel u8] + payload. Channel 0 (absent) = the local WireGuard, today's behaviour; channels 1..255 are
   reserved for relay mode (this build counts and drops them: `chan_drop`). Datagrams over 16,383 bytes are refused (`oversize` counter). Overhead 6 bytes per datagram (~0.4%).
-- Handshake (client -> server, 48 bytes, one per lane): magic `U2N3`, **key id (u16)**, session id (8 bytes), lane index, lane count, HMAC-SHA256 over
-  (magic, key id, sid, idx, n, server nonce) with that client's own key. The server looks the key up by id: `-keys FILE` (one line per client:
-  `KEYID KEY [NAME]`, re-read at every handshake, so keys can be added or revoked without a restart) or, without a file, `-psk` as key id 0. A lane
-  of another key id cannot join an existing session; an unknown id or a wrong key is dropped silently. Client: `-psk`/`-psk-file` with `-key-id N`. With epoch (default): the server first sends a 16-byte nonce; its answer is
-  `1` + its 8-byte **epoch**. A different epoch than before means the server restarted: the client resets once (sequence back to 0,
-  replay data dropped). Lanes of one session group on the server; each session has its own UDP socket towards the WireGuard server.
-- Sessions expire after `-session-idle` (24 h) with no live lane. Keys: `-psk KEY`, `-psk-file PATH` (keeps it off the command line), `-keys FILE` (server).
+- Handshake **U2N4** (identities like WireGuard keys; no pre-shared secret, `-psk` is gone). Every end has an Ed25519 key pair: `udp2nlane genkey > private`,
+  `udp2nlane pubkey < private`. Per lane: the server sends magic + a fresh 32-byte challenge; the client answers with its public key, session id,
+  lane index/count, a nonce and a signature over (challenge, its public key, session id, lane, count, nonce); the server looks the public key up in
+  its `-peers` file (a `site NAME PUBLICKEY [rate MBIT] [intake MS]` line per allowed client; the file is re-read when it changes, so sites can be added
+  or revoked without a restart), verifies, and answers with the epoch and **its own signature over the transcript**; the client checks it against
+  `-server-key` and refuses a server that is not the holder of that key. A lane of another public key cannot join a session. The lanes still carry WireGuard
+  ciphertext untouched: there is no data-plane crypto in the tool, the handshake only decides who may open lanes.
+  Client: `-key-file PRIVATE -server-key SERVER_PUBLIC`; server: `-key-file PRIVATE -peers FILE`.
+- Sessions expire after `-session-idle` (24 h) with no live lane. Keys: `-key-file`, `-server-key`, `-peers` (section 2).
 - Per lane: `TCP_CONGESTION bbr`, `TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, `TCP_USER_TIMEOUT 5 s`, keepalive. Options are per socket, not system-wide.
 
 ## 3. How a datagram travels
@@ -83,11 +85,12 @@ rest_bad rest_ms retx_segs retx_bytes cwnd4_ep cwnd4_max_ms loss_entries recov_e
 | Server restart under 5k pps | 70016/70016, max delay 900 ms. **Bug found and fixed in v0.0.23**: replay data of the old session (lossless ring, parked frames, channels of unconnected lanes) was replayed into the new one: 38% delivered since v0.0.16 |
 | Client restart (kill -9, back 0.5 s) | 67,520/70,013 = exactly the downtime; old session idles out |
 | Sequence wrap (start 10,000 below 2^32) | 30016/30016, skipped 0 |
-| Per-client keys (v0.0.26): two clients with their own keys, one wrong key, one unknown id | 2016 + 2016 datagrams pass; wrong key 0, unknown id 0 |
+| Identities (v0.0.27): two sites with their own key pairs, a client whose public key is not listed, a client given the wrong server public key | 2016 + 2016 datagrams pass; unknown key 0, wrong server key 0 |
+| Relay, static routes (v0.0.27, `relay_test.py`): site site-a <-> site site-b through the relay, two routes | 3000/3000 in order, 200/200 back, second route 100/100 |
 | 3% loss on one lane from t=8 s, 60 s, 441 Mbit offered | p50 11.6 ms vs 11.4 clean; goodput equal; re-dial in ~3 s |
 **Every recipe before v0.0.23 (including the reference recipe of all link sessions from S9 to S12, v0.0.16-v0.0.22) would have lost most of the traffic
 for several seconds after a server restart under load** (`-lossless` and `-epoch` together replayed the old session's frames into the new one).
-`tests/netns/faults.sh BIN` runs the six tests above (one PASS/FAIL line each, exit status 0 only if all pass) and is run on every tag;
+`tests/netns/faults.sh BIN` runs the six tests above (the relay test is separate: `relay_test.py BIN`) (one PASS/FAIL line each, exit status 0 only if all pass) and is run on every tag;
 on v0.0.22 it prints `FAIL 3 server restart under load: received 25320/70016`, on v0.0.23 all five PASS.
 Unit tests: 10 (`cargo test --release`).
 
