@@ -1,10 +1,11 @@
 #!/bin/bash
 # one lane of four is black-holed (iptables DROP, both directions) at t=8 s while 20,000 packets/s flow; rule removed at t=20 s
+. /tmp/u2nbench/keys.env
 BIN=$1; SECS=26; RATE=20000
 /tmp/u2nbench/ns_up.sh 0% >/dev/null
-sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 -forward 127.0.0.1:19600 -psk k -stats 1s -lowat 65536 -fast 150 2>/tmp/u2nbench/srv.err & SP=$!
+sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 -forward 127.0.0.1:19600 $SK -stats 1s -lowat 65536 -fast 150 2>/tmp/u2nbench/srv.err & SP=$!
 sleep 0.4
-sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 -connect 198.18.0.2:18360 -lanes 4 -psk k -stats 1s -lowat 65536 -fast 150 2>/tmp/u2nbench/cli.err & CP=$!
+sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 -connect 198.18.0.2:18360 -lanes 4 $CK -stats 1s -lowat 65536 -fast 150 2>/tmp/u2nbench/cli.err & CP=$!
 sleep 1.2
 sudo ip netns exec u2nb /tmp/u2nbench/blast sink 19600 $SECS > /tmp/u2nbench/sink.out & KP=$!
 sleep 0.3
@@ -18,7 +19,7 @@ sleep 12
 echo "t=20s: rule removed"
 sudo ip netns exec u2nb iptables -F
 wait $BP; wait $KP
-sudo pkill -f "udp2n(tcp-rs|lane)-0.0.[0-9]* .* -psk k" 2>/dev/null; sleep 0.5
+sudo pkill -f "udp2n(tcp-rs|lane)-0.0.[0-9]* .* -key-file" 2>/dev/null; sleep 0.5
 echo "RESULT: $(cat /tmp/u2nbench/sink.out)"
 echo "lane states over time (client log, 1 s lines; digits = lanes up):"
 python3 - <<'P'

@@ -1,5 +1,6 @@
 #!/bin/bash
 # one lane of four throttled to 60 Mbit at t=8 s (tc htb on the client egress); 44000 pkt/s x 1380 B offered for 28 s.  usage: ns_weak.sh BIN "CLIENT FLAGS"
+. /tmp/u2nbench/keys.env
 BIN=$1; FL="$2"; SECS=60; RATE=${RATE:-40000}
 sudo ip netns del u2na 2>/dev/null; sudo ip netns del u2nb 2>/dev/null
 sudo ip netns add u2na; sudo ip netns add u2nb; sudo ip link add vA type veth peer name vB
@@ -8,9 +9,9 @@ sudo ip -n u2na addr add 198.18.0.1/30 dev vA; sudo ip -n u2nb addr add 198.18.0
 sudo ip -n u2na link set vA up; sudo ip -n u2nb link set vB up; sudo ip -n u2na link set lo up; sudo ip -n u2nb link set lo up
 sudo ip netns exec u2na tc qdisc add dev vA root netem delay 10ms loss 0.05% rate 480mbit limit 100000
 sudo ip netns exec u2nb tc qdisc add dev vB root netem delay 10ms loss 0.05% rate 480mbit limit 100000
-sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 -forward 127.0.0.1:19600 -psk k -stats 1s 2>/tmp/u2nbench/srv.err & SP=$!
+sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 -forward 127.0.0.1:19600 $SK -stats 1s 2>/tmp/u2nbench/srv.err & SP=$!
 sleep 0.4
-sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 -connect 198.18.0.2:18360 -psk k -stats 1s $FL 2>/tmp/u2nbench/cli.err & CP=$!
+sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 -connect 198.18.0.2:18360 $CK -stats 1s $FL 2>/tmp/u2nbench/cli.err & CP=$!
 sleep 1.2
 sudo ip netns exec u2nb /tmp/u2nbench/blast sink 19600 $SECS > /tmp/u2nbench/sink.out & KP=$!
 sleep 0.3

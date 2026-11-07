@@ -1,5 +1,6 @@
 #!/bin/bash
 # WireGuard over udp2ntcp inside two namespaces, inner TCP via iperf3 (upload = u2na -> u2nb). usage: ns_wg.sh BIN "CLIENT FLAGS" [LOSS] [P] [SECS]
+. /tmp/u2nbench/keys.env
 BIN=$1; FL="$2"; LOSS=${3:-1%}; P=${4:-1}; SECS=${5:-15}
 for n in u2na u2nb; do sudo ip netns pids $n 2>/dev/null | xargs -r sudo kill 2>/dev/null; done; sleep 0.3
 for n in u2na u2nb; do sudo ip netns del $n 2>/dev/null; done
@@ -13,9 +14,9 @@ sudo ip netns exec u2na tc qdisc add dev vA root handle 1: netem delay 10ms loss
 sudo ip netns exec u2na tc qdisc add dev vA parent 1:1 handle 10: tbf rate ${RATE:-480}mbit burst ${BURST:-48}kb limit ${LIM:-60}kb
 sudo ip netns exec u2nb tc qdisc add dev vB root netem delay 10ms loss 0.05% rate ${RATE:-480}mbit limit 1000
 KA=$(wg genkey); KB=$(wg genkey); PA=$(echo $KA | wg pubkey); PB=$(echo $KB | wg pubkey)
-sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 -forward 127.0.0.1:19600 -psk k -stats 1s $FL 2>/tmp/u2nbench/srv.err & SP=$!
+sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 -forward 127.0.0.1:19600 $SK -stats 1s $FL 2>/tmp/u2nbench/srv.err & SP=$!
 sleep 0.4
-sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 -connect 198.18.0.2:18360 -psk k -stats 1s $FL 2>/tmp/u2nbench/cli.err & CP=$!
+sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 -connect 198.18.0.2:18360 $CK -stats 1s $FL 2>/tmp/u2nbench/cli.err & CP=$!
 sleep 1
 echo $KA > /tmp/u2nbench/ka; echo $KB > /tmp/u2nbench/kb
 sudo ip netns exec u2nb bash -c "ip link add wg0 type wireguard; wg set wg0 private-key /tmp/u2nbench/kb listen-port 19600 peer $PA allowed-ips 198.18.50.1/32; ip addr add 198.18.50.2/24 dev wg0; ip link set wg0 mtu 1380 up"
