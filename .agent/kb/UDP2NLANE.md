@@ -1,0 +1,113 @@
+# udp2nlane (formerly udp2ntcp): one UDP flow over N outbound TCP lanes
+
+Status: lab-proven, **not in production**. Code `udp2nlane` (Rust, tokio; `udp2ntcp-rs` is a symlink for old paths), binary `bin/udp2nlane-0.0.26` (this page describes
+v0.0.26; lab kind `u2n`, alias `u2l`, old binary names `udp2ntcp-rs-*` still work in the lab). Relay mode: `.agent/kb/RELAY.md` (design). Versions: one 0.0.N line, everything behind flags; v0.1 is tagged after a week of use. Development history, every rejected idea and the older measurements: `.agent/history/versions.md`. Lab: `lab/bufexp2.py`
+(matrices `m1`..`m5`, `s9`..`s12`), analysis `lab/analyze_peak.py`, fault-test scripts in `tests/netns/` (copies of the
+`/tmp/u2nbench` scripts listed below).
+
+## 1. What it is, and why
+```
+WireGuard -UDP-> client == N outbound TCP lanes ==> server -UDP-> WireGuard
+```
+Goal: one unconfigured CUBIC device (one TCP stream, no tuning) gets the full line (>= 450 Mbit up and down on a ~520 Mbit fibre
+with a lossy uplink) with low latency under load, with **no port opened at site-a** (all lanes are outbound) and **no TCP split proxy**
+(WireGuard stays end to end). Per-flow lanes pin a stream to one lane (single stream 275-340 Mbit); plain per-packet striping reorders;
+MPTCP did not reach the speed. udp2ntcp stripes every datagram over all lanes **and** restores the order before WireGuard sees it.
+
+## 2. Wire format and handshake
+- Frame: `len u16` (bits 0-13 length, **bit 15 = fast path**, **bit 14 = a channel byte follows**) + `seq u32` (fast-path frames carry no sequence
+  number: they have no reorder wait) + [channel u8] + payload. Channel 0 (absent) = the local WireGuard, today's behaviour; channels 1..255 are
+  reserved for relay mode (this build counts and drops them: `chan_drop`). Datagrams over 16,383 bytes are refused (`oversize` counter). Overhead 6 bytes per datagram (~0.4%).
+- Handshake (client -> server, 48 bytes, one per lane): magic `U2N3`, **key id (u16)**, session id (8 bytes), lane index, lane count, HMAC-SHA256 over
+  (magic, key id, sid, idx, n, server nonce) with that client's own key. The server looks the key up by id: `-keys FILE` (one line per client:
+  `KEYID KEY [NAME]`, re-read at every handshake, so keys can be added or revoked without a restart) or, without a file, `-psk` as key id 0. A lane
+  of another key id cannot join an existing session; an unknown id or a wrong key is dropped silently. Client: `-psk`/`-psk-file` with `-key-id N`. With epoch (default): the server first sends a 16-byte nonce; its answer is
+  `1` + its 8-byte **epoch**. A different epoch than before means the server restarted: the client resets once (sequence back to 0,
+  replay data dropped). Lanes of one session group on the server; each session has its own UDP socket towards the WireGuard server.
+- Sessions expire after `-session-idle` (24 h) with no live lane. Keys: `-psk KEY`, `-psk-file PATH` (keeps it off the command line), `-keys FILE` (server).
+- Per lane: `TCP_CONGESTION bbr`, `TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, `TCP_USER_TIMEOUT 5 s`, keepalive. Options are per socket, not system-wide.
+
+## 3. How a datagram travels
+1. **Intake** (UDP reader, `recvmmsg` batch 32). Datagrams <= 150 bytes (WireGuard keepalives, small interactive) take the **fast path**: sent
+   at once on the two least loaded lanes (hedge; WireGuard's replay window drops the second copy), served first, never waiting for order.
+2. Everything else enters the **intake queue** (`-intake-delay`, default 5 ms) with **CoDel** (RFC 8289: target = the flag, interval =
+   max(100 ms, 5 x RTT)); the queue is the one place where latency is spent on purpose. A safety cap of 250 ms of the rate (or 16 MB) tail-drops.
+3. The dispatcher takes the head, passes the **token bucket** (`-rate-total`, one bucket for all lanes, 5 ms deep) and queues the frame on
+   the lane with the lowest **score** = queue depth + `-lane-weight` x (the lane's retransmitted share over 3 s relative to the median, capped at 20).
+   Dead and resting lanes are skipped. A lane's queue is capped in time (`-queue-ms`).
+4. The **receiver** keeps out-of-order frames in a ring (grows with the packet rate: 0.5 s of packets, 8192..65,536 slots; `-hold` overrides) and
+   delivers in order. A gap is skipped only after `-wait` (default clamp(8 x RTT, 500 ms, 1 s)); a frame arriving after its gap was skipped is
+   dropped (the inner TCP never sees reordering or duplicates, a late frame counts as the loss it was).
+
+## 4. The recipe and what each flag adapts
+Defaults are the reference recipe; **`-rate-total MBIT` is the only line-specific setting** (default 0 = no bucket). `1`/`0` switch a piece on/off.
+
+| Flag (default) | What it adapts to | Measured effect |
+|---|---|---|
+| `-rate-total 520` (off) | the line's usable rate; bucket at the intake so weak lanes' share moves to the others | removes the 2-3 s upload collapses of equal per-lane caps |
+| `-intake-delay 5` | CoDel queue = the latency budget (policy, set by the maintainer) | full-size ping under load 52 -> 23-27 ms |
+| `-queue-ms 25` | per-lane queue = 25 ms of the lane's *delivery rate* (EWMA of `tcpi_delivery_rate`, never above the pacing rate), 4..1024 frames | portable across line speeds |
+| `-lowat-ms 4` | `TCP_NOTSENT_LOWAT` = 4 ms of the lane rate, 4..256 KB, re-applied when the rate moves > 25% | |
+| `-rtt-auto 1` | reorder wait = clamp(8 x RTT, 500 ms, 1 s); CoDel interval = max(100 ms, 5 x RTT). The 500 ms floor must stay above BBR ProbeRTT stalls (200-290 ms): a 200 ms floor caused skips and slow single streams | |
+| `-lane-rest 1` | BBR ProbeRTT: every ~10 s a lane drops to cwnd 4 for ~200 ms. The min-RTT timer is readable (`TCP_CC_INFO`); the lane **rests** (no new frames) across it, one lane at a time | p99 one-way delay 194 -> 40 ms (netns); worst ping per run 150-260 -> 44-140 ms (link) |
+| `-lane-redial 1` (client) | a lane whose retransmitted share over 3 s is > 1% and > 3x the others' median twice in a row is closed with a reset and dialled again from a new source port (<= 10/min, 5 s cooldown) | netns: 3% on one lane gone in ~3 s |
+| `-lane-weight 16` | traffic leaves a degrading lane before re-dial fires | netns: p50 back to the clean value with weight alone |
+| `-lossless 1` | per-lane ring of written frames trimmed by `tcpi_bytes_acked`; replayed on lane death | hard kill: 0 lost |
+| `-epoch 1` | server restart detection (section 2) | restart under load: 100% delivered |
+| `-rate-auto MIN:MAX` (off) | the bucket follows the lanes' retransmitted share (500 ms steps, +2%/+5% of MAX, x0.85/x0.95) with `-loss-target` | a **limiter**, not a tuner: use MAX = the known-good rate; on a lossy line below the loss floor it keeps cutting (S12: upload 261-273). Redesign (v4, delay signal) is open |
+| `-pacing-total MBIT` (off) | SO_MAX_PACING_RATE per lane = total/lanes | the old way to cap; hurts with the bucket (S10: dropped) |
+| `-udpbuf-ms`, `-udpbuf`, `-hold`, `-wait`, `-queue`, `-lowat`, `-fast 150`, `-hedge`, `-batch 32`, `-lanes 4`, `-cc bbr`, `-user-timeout 5000`, `-session-idle`, `-poll`, `-stats` | plain settings; `-udpbuf-ms` only with the intake queue off | |
+
+Not adaptive on purpose: lane count, fast threshold, hedge, batch, user timeout (protocol/host properties); the intake target (policy).
+
+## 5. Limits (known, v0.1)
+- No flow fairness (traffic is encrypted): shape inside WireGuard (CAKE/fq_codel before encryption) if needed.
+- A black-holed lane costs its in-flight bytes (~1.5 MB, 0.2% of a 12 s black hole at 20k pps): they are replayed after the 5 s detection,
+  later than the reorder wait, so they arrive late and are dropped. A re-dial costs a few hundred packets (0.015%) despite `-lossless` (open).
+- `-rate-auto` is a limiter only (above). Rate must be set per line.
+- Fast-path frames bypass CoDel and the bucket (counted); a lane queue of >= 2048 frames drops further fast frames (`fast_drop`).
+- Full-size p95 at 8 streams download is the one open number (58-82 ms off-peak against the 60 ms bar). Peak-hour results of the final recipe are not in yet (evening 19:00-21:30 plan).
+- Linux only (TCP_INFO offsets are hard-coded for kernel 6.x/7.0: unacked 24, rtt 68, cwnd 80, total_retrans 100, pacing 104, bytes_acked 120, notsent 144, delivery 160, bytes_sent 200, bytes_retrans 208).
+
+## 6. Counters (the `-stats` line, once per interval; per-lane block after `lanes:`)
+`delivered reordered late (dropped, dup) skipped drops held fast_tx fast_rx wait oversize hold_hist (buckets <1,2,5,10,20,50,100,200,500,>=500 ms)
+hold_max_ms overflow rate_blocked_ms iq_codel iq_cap iq_peak iq_hist rate_now rate_min rate_max rate_changes resets redials rests rest_ok
+rest_bad rest_ms retx_segs retx_bytes cwnd4_ep cwnd4_max_ms loss_entries recov_entries fast_drop udp_out_drop chan_drop`; per lane: `up tx rx q wr wb busy rwnd sndl dr pr cw ua ca ns lp rb sb re`
+(retransmitted share per lane = rb/sb). `lane_share` and `redial` lines are logged once per second. Healthy: `skipped 0`, `late 0`, `overflow 0`, `rest_bad` near 0, `udp_out_drop 0`.
+
+## 7. Fault tests (v0.0.23; scripts `ns_loss.sh`, `kill_test.sh`, `ns_blackhole.sh`, `epoch_test.sh`, `restart_only.sh`, `client_restart.sh`)
+| Test | Result |
+|---|---|
+| Hard lane kill (RST after 30k frames, 20k pps) | 120000/120000, skipped 0, max delay 2.6 ms |
+| Black hole of one lane t=8..20 s, 20k pps | 99.8% delivered (the lane's in-flight 1.5 MB lost), lane declared dead at ~7 s, back 1 s after release |
+| Server restart under 5k pps | 70016/70016, max delay 900 ms. **Bug found and fixed in v0.0.23**: replay data of the old session (lossless ring, parked frames, channels of unconnected lanes) was replayed into the new one: 38% delivered since v0.0.16 |
+| Client restart (kill -9, back 0.5 s) | 67,520/70,013 = exactly the downtime; old session idles out |
+| Sequence wrap (start 10,000 below 2^32) | 30016/30016, skipped 0 |
+| Per-client keys (v0.0.26): two clients with their own keys, one wrong key, one unknown id | 2016 + 2016 datagrams pass; wrong key 0, unknown id 0 |
+| 3% loss on one lane from t=8 s, 60 s, 441 Mbit offered | p50 11.6 ms vs 11.4 clean; goodput equal; re-dial in ~3 s |
+**Every recipe before v0.0.23 (including the reference recipe of all link sessions from S9 to S12, v0.0.16-v0.0.22) would have lost most of the traffic
+for several seconds after a server restart under load** (`-lossless` and `-epoch` together replayed the old session's frames into the new one).
+`tests/netns/faults.sh BIN` runs the six tests above (one PASS/FAIL line each, exit status 0 only if all pass) and is run on every tag;
+on v0.0.22 it prints `FAIL 3 server restart under load: received 25320/70016`, on v0.0.23 all five PASS.
+Unit tests: 10 (`cargo test --release`).
+
+**24 h soak** (`lab/soak.py`, from 2026-11-07 08:52, v0.0.23, own tunnel soak0 / port 8199 / binary `/tmp/soak/soakd`, lab untouched): every minute both ends' counters
+(delivered, skipped, late, resets, redials, rests, rest_ok/bad, overflow, udp_out_drop, fast_drop, retx, RSS, fds) and an idle ping, a 20 Mbit TCP load each way,
+and at :00 every hour a 60 s up + 60 s down burst at full rate with a full-size ping; no load 19:00-21:30 (the tunnel and the counters stay up) or while a lab sweep holds
+the lock.
+
+## 8. Measured results (real link site-a<->vps-a, lab tunnels, WireGuard + iperf3 cubic, 15 s runs, 3 repeats, medians)
+Full-size ping = 1200 bytes (no fast path); idle RTT 19.5-20 ms. Pass bar: p50 <= 30 ms, p95 <= 60 ms, >= 440 Mbit at 1 and 8 streams. Goal 25 ms.
+
+| Date, hour | Session | Recipe | Mbit up1/down1/up8/down8 | Full-size p50/p95 ms (up1, down1, up8, down8) |
+|---|---|---|---|---|
+| 2026-11-07 03:57 | M1 | `-pacing-total 530` v0.0.9 (the old speed milestone) | 472/473/470/467 | 49/88, 52/86, 54/114, 56/68 |
+| 2026-11-07 05:03 | M2 | U5 (bucket 520 + intake 5 + redial + lossless) | 461/455/465/467 | 23/51, 23/71, 26/65, 27/86 |
+| 2026-11-07 05:59 | S10 | U5 + lane-rest | 472/431/474/474 | 23/35, 35/51, 26/50, 28/65 |
+| 2026-11-07 06:21 | S11 | U5 + lane-rest (L) | 483/479/472/486 | 24/29, 24/30, 27/45, 27/69 |
+| 2026-11-07 06:21 | S11 | L + time sizes (**reference recipe**) | 483/485/478/476 | 24/38, 24/35, 26/39, 27/58 |
+| 2026-11-07 07:13 | M5 | reference recipe | 462/486/456/486 | 23/33, 23/27, 26/57, 26/63 |
+| 2026-11-07 07:19 | M5 | 4 per-flow lanes (no tool) | 337/343/471/486 | 19/22, 20/21, 28/67, 50/109 |
+| 2026-11-07 08:04 | S12 | reference + weight (line lossy 0.2-0.5% on all lanes) | 446/477/421/485 | 24/48, 25/44, 28/73, 27/54 |
+Reading: the reference recipe passes p50 everywhere (23-27 ms, the 25 ms goal at 1 stream; 26-27 at 8 streams) and >= 440 Mbit, and p95 in
+most cells off-peak; a single stream gets 460-486 Mbit where per-flow lanes give 275-457. Small ping 17-19 ms. Peak-hour numbers: pending.
