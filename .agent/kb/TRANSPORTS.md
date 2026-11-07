@@ -1,4 +1,4 @@
-# udp2nlane lane transports: tcp, ws, wss (APPROVED 2026-11-07 with the decisions in section 7; code starts after the site-c work)
+# udp2nlane lane transports: tcp, ws, wss (APPROVED 2026-11-07 with the decisions in section 7; steps 1-2 built in v0.0.33)
 
 Maintainer's decisions (2026-11-07): the lane transport becomes an abstraction: **tcp** now, **ws** and **wss** next, a **UDP lane with its own loss repair** later (backlog, after v0.1).
 WSS defaults to **our own port (8443) with TLS terminated in the tool**, so the lanes keep their own socket and every per-lane behaviour (BBR, pacing, lowat, tcp_info, rest, re-dial);
@@ -64,3 +64,7 @@ Expected cost: no BBR ProbeRTT avoidance across the proxy, so the 200 ms stalls 
 9. **Handshake rate limit per source address on the public ws/wss listeners** (and the same sane limit on the plain listener if it has none): a 404 server on 8443 will be scanned.
 10. **`-behind-proxy`**: skip `TCP_CONGESTION`, `SO_MAX_PACING_RATE` and the lowat `setsockopt`s entirely (not only the rules), and say so in the metrics: `udp2nlane_lane_transport{lane,transport,proxied="1"}`.
 11. **Order of value**: wss on 8443 is what the router needs on hotel networks; ws on 8080 matters less. If time is short: steps 1, 2 (minimal), 3, then 4 and 5.
+
+## 8. Build log
+- **v0.0.33 (steps 1+2)**: `reader`/`writer`/`run_lane` generic over AsyncRead/AsyncWrite halves, `serve_lane` (server handshake) and `client_handshake` shared by every transport; `src/ws.rs` hand-written WebSocket (RFC 6455 accept key test vector, fragmentation, ping/pong, close, masking tested at every offset); `-listen-ws`, `-connect-ws`; 30 s idle ping; per-address handshake limit (64 / 10 s); lossless offsets in wire bytes.
+  Verified through caddy 2.8.4 (static binary in /tmp, test only): 120,000/120,000, skipped 0, also with a lane RST. Not yet done: CPU per packet against tcp, wss, fallback, `-behind-proxy`.

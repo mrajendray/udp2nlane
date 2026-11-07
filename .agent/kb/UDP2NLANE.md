@@ -81,6 +81,13 @@ buckets 1, 2, 5, 10, 20, 50, 100, 200, 500 ms; no `_sum`), per-lane gauges and c
 relay mode `udp2nlane_relay_*` counters and `udp2nlane_site_info{site,addr,rate_mbit}` (addr = the public address of the site's newest lane connection; value 1 = connected).
 The lab reads this endpoint (udp2nlane >= 0.0.28) instead of parsing the stats line. `tests/netns/metrics_test.py` checks the format.
 
+## 5b. Lane transports (v0.0.33: ws; wss, auto fallback and `-behind-proxy` follow, see UDP2NLANE-TRANSPORTS.md)
+`-listen-ws ADDR` (server, in addition to `-listen`) accepts lanes as WebSocket connections (RFC 6455, HTTP/1.1 Upgrade on `/u2n`, anything else gets a plain 404; at most 64 handshakes per source address per 10 s);
+`-connect-ws HOST:PORT` (client) makes every lane a WebSocket. The U2N4 handshake runs inside the stream, so identities, epoch, takeover, lossless replay and the reorder buffer are unchanged; a session may mix tcp and ws lanes on the server.
+Each write of the lane writer (up to ~14 KB of frames) is one binary message; the client masks with one random key per message (8-byte words); a ping is sent on a lane that carried nothing for 30 s; pings from the peer are answered.
+The lossless ring's byte offsets count the WebSocket bytes actually written (headers, pongs, pings), so replay after a lane loss stays exact.
+Tested (`tests/netns/ws_test.sh`, 120,000 packets at 20 kpps, 4 lanes): direct, through a real caddy reverse proxy, and with a hard RST of lane 0 through the proxy: all delivered, skipped 0, replayed duplicates dropped (113); the proxy adds about 0.3 ms to the median.
+
 ## 6. Counters (the `-stats` line, once per interval; per-lane block after `lanes:`)
 `delivered reordered late (dropped, dup) skipped drops held fast_tx fast_rx wait oversize hold_hist (buckets <1,2,5,10,20,50,100,200,500,>=500 ms)
 hold_max_ms overflow rate_blocked_ms iq_codel iq_cap iq_peak iq_hist rate_now rate_min rate_max rate_changes resets redials rests rest_ok

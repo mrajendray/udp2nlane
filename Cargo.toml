@@ -1,6 +1,6 @@
 [package]
 name = "udp2nlane"
-version = "0.0.32"
+version = "0.0.33"
 edition = "2021"
 description = "udp2nlane (formerly udp2ntcp): one UDP flow over N outbound transport lanes with in-order delivery"
 
@@ -11,6 +11,7 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std", "f
 base64 = "0.22"
 socket2 = "0.5"
 getrandom = "0.2"
+sha1 = "0.10"
 
 [profile.release]
 opt-level = 3
