@@ -1,4 +1,4 @@
-# udp2nlane UDP lane: design (DRAFT for review, nothing coded)
+# udp2nlane UDP lane: design (APPROVED 2026-11-07 with the decisions in section 14; code after ws/wss)
 
 Order set by the maintainer: ws/wss listeners first, then the UDP lane, before any P1 work. Reason: site-b's 5G allows UDP, limits per flow (231 Mbit one stream against 513 with eight) and the router cannot afford TCP lanes
 (measured: the TCP carrier costs ~0.60 router-busy-% per Mbit against 0.25-0.38 for plain WireGuard; ceiling ~140 Mbit down with TCP lanes, ~350 plain).
@@ -84,3 +84,14 @@ One session mixes lanes: client `-connect HOST:PORT -lanes 2` (TCP) and `-connec
 3. Lane MTU default 1450 and no PMTUD in v1.
 4. Whether the first version should repair at the **session** level (one end-to-end ack/NACK across all lanes keyed on the session seq, simpler, no per-lane pn space) instead of per lane (proposed: per-lane pn spaces give per-lane RTT, loss share and congestion state, which the scheduler, re-dial and the delay rule all need).
 5. Default UDP lane count on a router (8 proposed) and whether a session may be UDP-only on a network known to allow UDP.
+
+## 14. Review decisions (2026-11-07) - these replace the proposals above where they differ
+Open points: (1) header-only tag: yes (WireGuard authenticates the payload; the tag protects the token, the acks and the migration probe). (2) ephemeral X25519 in the handshake: yes (a key derived from the transcript alone is computable by anyone who saw it). (3) lane MTU 1450, no PMTUD in v1, **plus**: at lane start send the handshake twice, padded to 1450 and to 1350, and keep the largest size that was answered (mobile paths at 1400-1428 are common; a lane that silently cannot pass full datagrams would look like 100% loss). (4) per-lane pn spaces and per-lane repair, as proposed (per-lane RTT, loss and state are what re-dial, weights and rest need). (5) default **8 UDP lanes on a router, 4 elsewhere**; a UDP-only session only when configured explicitly (`-lanes 0`), the default keeps one TCP lane.
+Additions:
+- **a) FEC bytes count against the session bucket** (they are sent below it; at 95% of the line a 6-12% parity overhead would push into loss). FEC stays off until step 5 has proven it on a lossy netns; it repairs ONE loss per group on ONE lane (the v0.0.6 lesson), nothing more.
+- **b) The delay rule is blind to a policer that drops without queueing**: each UDP lane's loss share feeds the same weight / re-dial rules as the TCP lanes, so a policed or capped lane loses share before it hurts (the loss side of the rule, without halving).
+- **c) Public UDP port hygiene**: no Ed25519 verification on an unauthenticated first packet. The first datagram from a new source gets a **stateless cookie** (HMAC of address, port and a rotating server secret); signatures are verified only when the cookie comes back; an unvalidated source is never answered with more than 3x what it sent. Otherwise scanning the port becomes a CPU attack on the relay.
+- **d) Ack frequency is adaptive**: every 2 datagrams at a low rate, every 8-16 at a high rate, at once on a gap, capped at about 2,000 acks/s per lane (40k pps with "every 2 or 2 ms" would be 20k acks/s; on a 40 Mbit uplink the ack stream of a 400 Mbit download is the budget).
+- **e) Pacing burst**: the 1 ms tick gives bursts of ~11 datagrams per lane at 125 Mbit; fine on fibre, to be watched in the 5G test (burst loss shows up there first).
+- **f) Gate at step 2**: measure CPU per Mbit on the router with the datagram lane WITHOUT repair; if that alone is above 1.3x plain WireGuard, STOP and run the quinn spike before any repair code is written.
+- **g) Test 3 adds**: full-size latency under load not worse than the TCP lanes on the same netns, next to the 90% goodput rule.
