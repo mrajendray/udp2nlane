@@ -4,7 +4,7 @@
 //!
 //! Datagram: type(1) | token(8, LE) | pn(4, LE) | flags(1) | [ack block 16] | frames...      (DHDR = 14)
 //!   flags bit 0: an ack block follows; bit 1: ack-eliciting without frames (keepalive).
-//!   ack block: largest pn (4) | ack delay in us (4) | window (8): bit k = pn (largest - k) was received.
+//!   ack block: largest pn (4) | ack delay in us (4) | window (32): bit k = pn (largest - k) was received (256 pns; 64 was too few at 200 Mbit: acks come once per receive batch).
 //! Handshake (UDP, the U2N4 messages): HELLO (client, >= 40 bytes so the answer is never bigger than the question) -> CHAL (server: magic + challenge, kept per source address
 //! for 10 s) -> AUTH (client: the 122-byte signed message) -> ACCEPT (server: the lane token + the 73-byte signed answer). Both client messages are retransmitted by a timer.
 use super::*;
@@ -16,20 +16,53 @@ pub const T_ACCEPT: u8 = 4;
 pub const T_DATA: u8 = 5;
 pub const T_RESET: u8 = 6; // server -> client: data for a token the server does not know (it restarted): re-dial now. Unauthenticated in step 2 (the header tag is a later step).
 const DHDR: usize = 14;
-const ACKB: usize = 16;
+const WINBITS: u32 = 256;
+const ACKB: usize = 8 + 32; // largest pn (4) | ack delay us (4) | 256-bit window (32)
+type Win = [u64; 4];
+
+fn win_bit(w: &Win, d: u32) -> bool {
+    d < WINBITS && (w[(d / 64) as usize] >> (d % 64)) & 1 == 1
+}
+
+/// shift the window towards older pns by d (a newer largest arrived)
+fn win_shift(w: &mut Win, d: u32) {
+    if d >= WINBITS {
+        *w = [0; 4];
+        return;
+    }
+    let (ws, bs) = ((d / 64) as usize, d % 64);
+    let mut n = [0u64; 4];
+    for i in (0..4).rev() {
+        if i >= ws {
+            let mut v = w[i - ws] << bs;
+            if bs > 0 && i > ws {
+                v |= w[i - ws - 1] >> (64 - bs);
+            }
+            n[i] = v;
+        }
+    }
+    *w = n;
+}
+
+fn win_set(w: &mut Win, d: u32) {
+    if d < WINBITS {
+        w[(d / 64) as usize] |= 1u64 << (d % 64);
+    }
+}
 pub const MTU: usize = 1450;
 const ACK_EVERY: u32 = 8;
 const ACK_DELAY_NS: i64 = 5_000_000;
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const DEAD_NO_ACK_NS: i64 = 2_000_000_000; // ack-eliciting datagrams out and nothing acknowledged for this long: the lane is dead
 const DEAD_SILENCE_NS: i64 = 20_000_000_000; // nothing received at all (a live peer sends a keepalive every 15 s)
+static WAIT_WARNED: AtomicBool = AtomicBool::new(false);
 const RING: usize = 4096;
 const BATCH: usize = 32; // datagrams per sendmmsg
 
 struct Rx {
     any: bool,
     largest: u32,
-    win: u64,
+    win: Win,
     largest_ns: i64,
     pending: bool,
     first_ns: i64,
@@ -59,12 +92,60 @@ pub struct UState {
     inflight: Mutex<InFl>,        // step 3 (a): frames of the datagrams that are not yet judged, until the ack frees them
     pub inflight_n: AtomicU32,    // datagrams in the store (gauge)
     pub inflight_evicted: AtomicU64, // datagrams pushed out of a full store (never judged)
+    pub retx_frames: AtomicU64,   // frames retransmitted after a loss judgement
+    pub retx_bytes: AtomicU64,
+    pub retx_aged: AtomicU64,     // lost frames not retransmitted: older than wait_ns / 2
+    pub retx_giveup: AtomicU64,   // lost frames not retransmitted: two attempts used
+    pub retx_capped: AtomicU64,   // lost frames not retransmitted: the 10 % storm bound of this lane
+    pub retx_hedged: AtomicU64,   // lost fast-path frames not retransmitted: -hedge 1 sent a twin
+    pub retx_spurious_judged: AtomicU64,
+    pub ack_rx: AtomicU64,        // acks that advanced the largest pn
+    pub ack_jump: [AtomicU64; 5], // by how many pn they advanced: <= 8, <= 16, <= 32, <= 64, > 64
+    pub slid: AtomicU64, // frames whose datagram slid out of the ack window unjudged (not repaired)
+    cap_t0: AtomicI64, cap_wb0: AtomicU64, cap_prev: AtomicU64, cap_retx: AtomicU64, // storm bound window (1 s)
 }
 
 /// the inflight store: datagram (pn, number of frames) in send order, and the frames of all of them flat in the same order (one allocation-free push per frame)
 struct InFl {
-    ents: VecDeque<(u32, u16)>,
+    ents: VecDeque<Ent>,
     frames: VecDeque<Vec<u8>>,
+    tmp_e: Vec<Ent>, // scratch of sweep()
+    tmp_f: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Ent {
+    pn: u32,
+    n: u16,
+    sent_ns: i64,
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Verdict {
+    Acked,
+    Lost,
+    Keep,
+    Slid, // fell out of the 64-bit ack window without being seen acked: unknown (acks are sparse at high rate), freed, not retransmitted
+}
+
+const PKT_THRESHOLD: u32 = 3;
+
+/// the loss judgement of one stored datagram against an ack (RFC 9002 section 6.1, pn arithmetic modulo 2^32): None = newer than the largest acked (not judgeable yet).
+/// `d` = largest - pn, `win` bit k = pn (largest - k) was received, `largest_sent` = send time of the largest acked datagram, `thr_ns` = the time threshold.
+fn judge_one(d: u32, acked: bool, sent_ns: i64, largest_sent: i64, thr_ns: i64) -> Option<Verdict> {
+    if (d as i32) < 0 {
+        return None;
+    }
+    if d < WINBITS {
+        if acked {
+            return Some(Verdict::Acked);
+        }
+        if d >= PKT_THRESHOLD || (largest_sent > 0 && largest_sent - sent_ns >= thr_ns) {
+            return Some(Verdict::Lost);
+        }
+        return Some(Verdict::Keep);
+    }
+    Some(Verdict::Slid)
 }
 
 impl UState {
@@ -77,7 +158,7 @@ impl UState {
             have_ack: AtomicBool::new(false),
             acked_largest: AtomicU32::new(0),
             scanned: AtomicU32::new(0),
-            rx: Mutex::new(Rx { any: false, largest: 0, win: 0, largest_ns: 0, pending: false, first_ns: 0, count: 0 }),
+            rx: Mutex::new(Rx { any: false, largest: 0, win: [0; 4], largest_ns: 0, pending: false, first_ns: 0, count: 0 }),
             ack_now: Notify::new(),
             last_rx_ns: AtomicI64::new(now),
             last_ack_ns: AtomicI64::new(now),
@@ -89,7 +170,9 @@ impl UState {
             acked: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             srtt_us_pub: AtomicU32::new(0),
-            inflight: Mutex::new(InFl { ents: VecDeque::with_capacity(RING), frames: VecDeque::with_capacity(RING) }),
+            inflight: Mutex::new(InFl { ents: VecDeque::with_capacity(RING), frames: VecDeque::with_capacity(RING), tmp_e: Vec::new(), tmp_f: Vec::new() }),
+            retx_frames: AtomicU64::new(0), retx_bytes: AtomicU64::new(0), retx_aged: AtomicU64::new(0), retx_giveup: AtomicU64::new(0), retx_capped: AtomicU64::new(0), retx_hedged: AtomicU64::new(0), retx_spurious_judged: AtomicU64::new(0), slid: AtomicU64::new(0), ack_rx: AtomicU64::new(0), ack_jump: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            cap_t0: AtomicI64::new(0), cap_wb0: AtomicU64::new(0), cap_prev: AtomicU64::new(0), cap_retx: AtomicU64::new(0),
             inflight_n: AtomicU32::new(0),
             inflight_evicted: AtomicU64::new(0),
         }
@@ -102,19 +185,17 @@ impl UState {
             if !r.any {
                 r.any = true;
                 r.largest = pn;
-                r.win = 1;
+                r.win = [1, 0, 0, 0];
                 r.largest_ns = now;
             } else if pn > r.largest {
                 let d = pn - r.largest;
-                r.win = if d >= 64 { 0 } else { r.win << d };
-                r.win |= 1;
+                win_shift(&mut r.win, d);
+                win_set(&mut r.win, 0);
                 r.largest = pn;
                 r.largest_ns = now;
             } else {
                 let back = r.largest - pn;
-                if back < 64 {
-                    r.win |= 1u64 << back;
-                }
+                win_set(&mut r.win, back);
             }
             if eliciting {
                 r.count += 1;
@@ -153,17 +234,27 @@ impl UState {
         let mut b = [0u8; ACKB];
         b[..4].copy_from_slice(&r.largest.to_le_bytes());
         b[4..8].copy_from_slice(&(((now - r.largest_ns) / 1000).clamp(0, u32::MAX as i64) as u32).to_le_bytes());
-        b[8..].copy_from_slice(&r.win.to_le_bytes());
+        for k in 0..4 {
+            b[8 + 8 * k..16 + 8 * k].copy_from_slice(&r.win[k].to_le_bytes());
+        }
         Some(b)
     }
 
-    fn on_ack(&self, l: &Lane, b: &[u8], now: i64) {
+    fn on_ack(&self, s: &Session, l: &Lane, b: &[u8], now: i64) {
         let largest = u32::from_le_bytes(b[..4].try_into().unwrap());
         let delay_us = u32::from_le_bytes(b[4..8].try_into().unwrap()) as i64;
-        let win = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let mut win: Win = [0; 4];
+        for k in 0..4 {
+            win[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
+        }
         let first = !self.have_ack.swap(true, Relaxed);
         if !first && largest <= self.acked_largest.load(Relaxed) {
             return; // an old ack, or one that tells nothing new
+        }
+        if !first {
+            let j = largest.wrapping_sub(self.acked_largest.load(Relaxed));
+            self.ack_rx.fetch_add(1, Relaxed);
+            self.ack_jump[if j <= 8 { 0 } else if j <= 16 { 1 } else if j <= 32 { 2 } else if j <= 64 { 3 } else { 4 }].fetch_add(1, Relaxed);
         }
         self.acked_largest.store(largest, Relaxed);
         self.last_ack_ns.store(now, Relaxed);
@@ -179,11 +270,11 @@ impl UState {
         }
         // judge every datagram at least 3 behind the largest: in the peer's window = acknowledged, not in it = lost
         let to = largest.saturating_sub(3);
-        let from = (self.scanned.load(Relaxed) + 1).max(largest.saturating_sub(63));
+        let from = (self.scanned.load(Relaxed) + 1).max(largest.saturating_sub(WINBITS - 1));
         let (mut ok, mut bad) = (0u64, 0u64);
         let mut pn = from;
         while pn <= to {
-            if (win >> (largest - pn)) & 1 == 1 {
+            if win_bit(&win, largest - pn) {
                 ok += 1;
             } else {
                 bad += 1;
@@ -195,25 +286,140 @@ impl UState {
         }
         self.acked.fetch_add(ok, Relaxed);
         self.lost.fetch_add(bad, Relaxed);
-        // step 3 (a): everything judged (at least 3 behind the largest ack) leaves the store, acked or lost; its frame buffers go back to the pool
-        if to > 0 {
-            let mut g = self.inflight.lock().unwrap();
-            if g.ents.front().map_or(false, |e| e.0 <= to) {
-                let mut pool = l.fpool.lock().unwrap();
-                while let Some(&(p, n)) = g.ents.front() {
-                    if p > to {
-                        break;
-                    }
-                    g.ents.pop_front();
-                    for _ in 0..n {
-                        if let Some(fr) = g.frames.pop_front() {
-                            if pool.len() < 8192 {
-                                pool.push(fr);
-                            }
-                        }
-                    }
+        // step 3 (b): judge the store against this ack: acked entries free their buffers, lost ones go to repair()
+        let latest_rtt_us = if sent > 0 { ((now - sent) / 1000 - delay_us).max(1) as i64 } else { 0 };
+        let thr_ns = (self.srtt_us.load(Relaxed) as i64).max(latest_rtt_us) * 1000 * 9 / 8;
+        let (freed, lost) = self.sweep(largest, &win, sent, thr_ns);
+        if !freed.is_empty() {
+            let mut pool = l.fpool.lock().unwrap();
+            for fr in freed {
+                if pool.len() < 8192 {
+                    pool.push(fr);
                 }
-                self.inflight_n.store(g.ents.len() as u32, Relaxed);
+            }
+        }
+        if !lost.is_empty() {
+            self.repair(s, l, lost, now);
+        }
+    }
+
+    /// judge the stored datagrams with pn <= largest against the ack; returns (frames of acked datagrams, (frame, datagram send time) of lost ones). Entries still in doubt stay in the store.
+    fn sweep(&self, largest: u32, win: &Win, largest_sent: i64, thr_ns: i64) -> (Vec<Vec<u8>>, Vec<(Vec<u8>, i64)>) {
+        let mut g = self.inflight.lock().unwrap();
+        let mut tmp_e = std::mem::take(&mut g.tmp_e);
+        let mut tmp_f = std::mem::take(&mut g.tmp_f);
+        tmp_e.clear();
+        tmp_f.clear();
+        while let Some(&e) = g.ents.front() {
+            if (largest.wrapping_sub(e.pn) as i32) < 0 {
+                break;
+            }
+            g.ents.pop_front();
+            for _ in 0..e.n {
+                if let Some(f) = g.frames.pop_front() {
+                    tmp_f.push(f);
+                }
+            }
+            tmp_e.push(e);
+        }
+        let (mut freed, mut lost) = (Vec::new(), Vec::new());
+        let (mut keep_e, mut keep_f): (Vec<Ent>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+        let mut it = tmp_f.drain(..);
+        for e in tmp_e.iter() {
+            let dd = largest.wrapping_sub(e.pn);
+            let v = judge_one(dd, win_bit(win, dd), e.sent_ns, largest_sent, thr_ns).unwrap_or(Verdict::Keep);
+            for _ in 0..e.n {
+                let Some(f) = it.next() else { break };
+                match v {
+                    Verdict::Acked => freed.push(f),
+                    Verdict::Slid => {
+                        self.slid.fetch_add(1, Relaxed);
+                        freed.push(f)
+                    }
+                    Verdict::Lost => lost.push((f, e.sent_ns)),
+                    Verdict::Keep => keep_f.push(f),
+                }
+            }
+            if v == Verdict::Keep {
+                keep_e.push(*e);
+            }
+        }
+        drop(it);
+        for e in keep_e.into_iter().rev() {
+            g.ents.push_front(e);
+        }
+        for f in keep_f.into_iter().rev() {
+            g.frames.push_front(f);
+        }
+        tmp_e.clear();
+        g.tmp_e = tmp_e;
+        g.tmp_f = tmp_f;
+        self.inflight_n.store(g.ents.len() as u32, Relaxed);
+        (freed, lost)
+    }
+
+    /// loss repair (UDPLANE repair design, decisions A-G): the frames of lost datagrams go to the front of the best other lane, charged to the session bucket
+    fn repair(&self, s: &Session, l: &Lane, lost: Vec<(Vec<u8>, i64)>, now: i64) {
+        let wait_ns = s.wait_ns.load(Relaxed) as i64;
+        let srtt_ns = self.srtt_us.load(Relaxed) as i64 * 1000;
+        if wait_ns < srtt_ns * 5 / 2 + 5_000_000 && !WAIT_WARNED.swap(true, Relaxed) {
+            eprintln!("udp2nlane: the reorder wait ({} ms) is below 2.5 x the lane RTT + 5 ms ({} ms): a retransmitted frame may arrive after the receiver skipped it", wait_ns / 1_000_000, (srtt_ns * 5 / 2 + 5_000_000) / 1_000_000);
+        }
+        // storm bound (G): retransmit bytes per lane-second <= 10 % of what the lane sent in the previous second (at least 30 kB)
+        if now - self.cap_t0.load(Relaxed) >= 1_000_000_000 {
+            let wb = l.wb.load(Relaxed);
+            self.cap_prev.store(wb.saturating_sub(self.cap_wb0.load(Relaxed)), Relaxed);
+            self.cap_wb0.store(wb, Relaxed);
+            self.cap_t0.store(now, Relaxed);
+            self.cap_retx.store(0, Relaxed);
+        }
+        let allowed = (self.cap_prev.load(Relaxed) / 10).max(30_000);
+        let mut pool = l.fpool.lock().unwrap();
+        for (fr, sent_ns) in lost {
+            if fr.len() < HDR {
+                continue;
+            }
+            let raw = u16::from_be_bytes([fr[0], fr[1]]);
+            let fast = raw & FLAG_FAST != 0;
+            if fast && s.cfg.hedge {
+                self.retx_hedged.fetch_add(1, Relaxed); // the twin on the other lane is its repair
+                continue;
+            }
+            let seq = u32::from_be_bytes([fr[2], fr[3], fr[4], fr[5]]);
+            let (mut born, mut attempts) = (sent_ns, 0u8);
+            if !fast {
+                if let Some(&(b, a)) = s.retx_meta.lock().unwrap().get(&seq) {
+                    born = b;
+                    attempts = a;
+                }
+            }
+            if now - born >= wait_ns / 2 {
+                self.retx_aged.fetch_add(1, Relaxed);
+            } else if attempts >= 2 {
+                self.retx_giveup.fetch_add(1, Relaxed);
+            } else if self.cap_retx.load(Relaxed) + fr.len() as u64 > allowed {
+                self.retx_capped.fetch_add(1, Relaxed);
+            } else {
+                self.cap_retx.fetch_add(fr.len() as u64, Relaxed);
+                self.retx_frames.fetch_add(1, Relaxed);
+                self.retx_bytes.fetch_add(fr.len() as u64, Relaxed);
+                if !fast {
+                    let mut mm = s.retx_meta.lock().unwrap();
+                    if mm.len() > 4096 {
+                        mm.retain(|_, v| now - v.0 < wait_ns);
+                    }
+                    mm.insert(seq, (born, attempts + 1));
+                }
+                s.bucket_take(fr.len(), true); // charged: new data waits instead of the wire going above -rate-total
+                let target = match s.pick(Some(l.idx), true) {
+                    Some(o) => o,
+                    None => l,
+                };
+                Session::enqueue(target, fr, true);
+                continue;
+            }
+            if pool.len() < 8192 {
+                pool.push(fr);
             }
         }
     }
@@ -336,7 +542,7 @@ pub async fn on_data(s: &Session, l: &Lane, u: &UState, d: &[u8]) -> bool {
         if d.len() < DHDR + ACKB {
             return true;
         }
-        u.on_ack(l, &d[DHDR..DHDR + ACKB], now);
+        u.on_ack(s, l, &d[DHDR..DHDR + ACKB], now);
         off += ACKB;
     }
     u.dg_rx.fetch_add(1, Relaxed);
@@ -361,7 +567,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
     let mut last_batch = Instant::now() - Duration::from_secs(10);
     let gather = Duration::from_micros(s.cfg.gather_us);
     let mut done: Vec<Vec<u8>> = Vec::with_capacity(16);
-    let mut dgs: Vec<(u32, u16)> = Vec::with_capacity(BATCH);
+    let mut dgs: Vec<Ent> = Vec::with_capacity(BATCH);
     loop {
         // the first frame (the one that did not fit last time, or the next queued), or a timer
         let first: Option<Vec<u8>> = if let Some(c) = carry.take() {
@@ -441,7 +647,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         sizes.clear();
         done.clear();
         dgs.clear();
-        let ack = u.take_ack(now);
+        let mut ack_pending = u.ack_state(now).1; // taken only when it fits next to a frame (the 40-byte block does not fit next to a full-size WireGuard frame)
         let t_batch = Instant::now();
         let mut next = Some(first);
         while sizes.len() < BATCH {
@@ -472,19 +678,23 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                     }
                 }
             };
-            let start = big.len();
-            let pn = u.pn_tx.fetch_add(1, Relaxed);
-            let with_ack = if sizes.is_empty() { ack } else { None };
-            header_into(&mut big, u.token, pn, with_ack.is_some() as u8);
-            if let Some(a) = with_ack {
-                big.extend_from_slice(&a);
-            }
-            if big.len() - start + f0.len() > MTU {
-                // cannot ever fit (the lane MTU is below the frame): count and drop; the header written for it is taken back
-                big.truncate(start);
+            if DHDR + f0.len() > MTU {
+                // cannot ever fit (the lane MTU is below the frame): count and drop
                 s.oversize.fetch_add(1, Relaxed);
                 let _ = l.qlen.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
                 continue;
+            }
+            let start = big.len();
+            let pn = u.pn_tx.fetch_add(1, Relaxed);
+            let with_ack = if sizes.is_empty() && ack_pending && DHDR + ACKB + f0.len() <= MTU {
+                ack_pending = false;
+                u.take_ack(now)
+            } else {
+                None
+            };
+            header_into(&mut big, u.token, pn, with_ack.is_some() as u8);
+            if let Some(a) = with_ack {
+                big.extend_from_slice(&a);
             }
             let nb = done.len();
             big.extend_from_slice(&f0);
@@ -505,20 +715,33 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 done.push(f);
             }
             u.sent_ns[pn as usize % RING].store(now, Relaxed);
-            dgs.push((pn, (done.len() - nb) as u16));
+            dgs.push(Ent { pn, n: (done.len() - nb) as u16, sent_ns: now });
             sizes.push(big.len() - start);
+        }
+        let data_dgs = sizes.len();
+        if ack_pending && u.ack_state(now).0 {
+            // the ack did not fit next to a frame: a datagram of its own at the end of the batch (it cannot wait for an idle moment under bulk traffic)
+            if let Some(a) = u.take_ack(now) {
+                let start = big.len();
+                let pn = u.pn_tx.fetch_add(1, Relaxed);
+                u.sent_ns[pn as usize % RING].store(now, Relaxed);
+                header_into(&mut big, u.token, pn, 1);
+                big.extend_from_slice(&a);
+                sizes.push(big.len() - start);
+                u.acks_tx.fetch_add(1, Relaxed);
+            }
         }
         if sizes.is_empty() {
             continue;
         }
         last_batch = Instant::now();
-        u.eliciting_out.fetch_add(sizes.len() as u32, Relaxed);
+        u.eliciting_out.fetch_add(data_dgs as u32, Relaxed);
         let count = done.len();
         {
             // the store is filled BEFORE the datagrams leave, so an ack can never find its entry missing
             let mut g = u.inflight.lock().unwrap();
-            for &(p, n) in dgs.iter() {
-                g.ents.push_back((p, n));
+            for &e in dgs.iter() {
+                g.ents.push_back(e);
             }
             for fr in done.drain(..) {
                 g.frames.push_back(fr);
@@ -526,7 +749,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             if g.ents.len() > RING {
                 let mut pool = l.fpool.lock().unwrap();
                 while g.ents.len() > RING {
-                    let (_, n) = g.ents.pop_front().unwrap();
+                    let n = g.ents.pop_front().unwrap().n;
                     u.inflight_evicted.fetch_add(1, Relaxed);
                     for _ in 0..n {
                         if let Some(fr) = g.frames.pop_front() {
@@ -820,5 +1043,145 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
         }
         }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(u: &UState, items: &[(u32, u8)]) {
+        let mut g = u.inflight.lock().unwrap();
+        for &(pn, tag) in items {
+            g.ents.push_back(Ent { pn, n: 1, sent_ns: pn as i64 * 1000 });
+            g.frames.push_back(vec![tag]);
+        }
+        u.inflight_n.store(g.ents.len() as u32, Relaxed);
+    }
+
+    #[test]
+    fn judge_one_rules() {
+        assert_eq!(judge_one(0, true, 0, 0, 1_000_000), Some(Verdict::Acked));
+        // not in the window: 3 behind = lost (packet threshold), 2 behind = in doubt
+        assert_eq!(judge_one(3, false, 0, 0, i64::MAX), Some(Verdict::Lost));
+        assert_eq!(judge_one(2, false, 0, 0, i64::MAX), Some(Verdict::Keep));
+        // time threshold: sent long enough before the newest acked datagram
+        assert_eq!(judge_one(2, false, 1000, 50_000_000, 28_000_000), Some(Verdict::Lost));
+        assert_eq!(judge_one(2, false, 40_000_000, 50_000_000, 28_000_000), Some(Verdict::Keep));
+        // newer than the largest acked: not judgeable
+        assert_eq!(judge_one(0u32.wrapping_sub(1), true, 0, 0, 0), None);
+        // 255 behind is still judged, 256 behind slid out of the 256-bit window without ever being acked
+        assert_eq!(judge_one(255, false, 0, 0, i64::MAX), Some(Verdict::Lost));
+        assert_eq!(judge_one(256, true, 0, 0, i64::MAX), Some(Verdict::Slid));
+        assert_eq!(judge_one(1000, false, 0, 0, i64::MAX), Some(Verdict::Slid));
+    }
+
+    #[test]
+    fn window_shift_and_bits() {
+        let mut w: Win = [0; 4];
+        win_set(&mut w, 0);
+        win_set(&mut w, 63);
+        win_set(&mut w, 64);
+        win_set(&mut w, 255);
+        assert!(win_bit(&w, 0) && win_bit(&w, 63) && win_bit(&w, 64) && win_bit(&w, 255) && !win_bit(&w, 1) && !win_bit(&w, 256));
+        win_shift(&mut w, 1); // bit 255 falls out, the rest move one older
+        assert!(win_bit(&w, 1) && win_bit(&w, 64) && win_bit(&w, 65) && !win_bit(&w, 0) && !win_bit(&w, 255));
+        win_shift(&mut w, 70);
+        assert!(win_bit(&w, 71) && win_bit(&w, 134) && win_bit(&w, 135) && !win_bit(&w, 72) && !win_bit(&w, 255));
+        let mut v: Win = [0; 4];
+        win_set(&mut v, 10);
+        win_shift(&mut v, 200);
+        assert!(win_bit(&v, 210) && !win_bit(&v, 10));
+        win_shift(&mut v, 60); // 270 is out of the window
+        assert_eq!(v, [0; 4]);
+        let mut x: Win = [u64::MAX; 4];
+        win_shift(&mut x, 256);
+        assert_eq!(x, [0; 4]);
+    }
+
+    #[test]
+    fn judge_one_pn_wrap() {
+        // largest = 1 after the counter wrapped; pn = u32::MAX is 2 behind, pn = u32::MAX - 6 is 8 behind
+        assert_eq!(1u32.wrapping_sub(u32::MAX), 2);
+        assert_eq!(judge_one(1u32.wrapping_sub(u32::MAX), true, 0, 0, i64::MAX), Some(Verdict::Acked));
+        assert_eq!(judge_one(1u32.wrapping_sub(u32::MAX - 6), false, 0, 0, i64::MAX), Some(Verdict::Lost)); // 8 behind, inside the window, bit clear
+        // an entry sent after the largest acked pn (also across the wrap) is not judged
+        assert_eq!(judge_one(u32::MAX.wrapping_sub(0).wrapping_sub(1), false, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn sweep_frees_acked_keeps_doubtful_returns_lost() {
+        let u = UState::new(1);
+        let items: Vec<(u32, u8)> = (10..20).map(|p| (p, p as u8)).collect();
+        store(&u, &items);
+        // ack of largest 19: everything received except 12 (7 behind) and 17 (2 behind)
+        let mut win: Win = [0; 4];
+        for pn in 10..=19u32 {
+            if pn != 12 && pn != 17 {
+                win_set(&mut win, 19 - pn);
+            }
+        }
+        let (freed, lost) = u.sweep(19, &win, 19_000, 1_000_000_000);
+        let mut f: Vec<u8> = freed.iter().map(|v| v[0]).collect();
+        f.sort();
+        assert_eq!(f, vec![10, 11, 13, 14, 15, 16, 18, 19]);
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].0, vec![12u8]);
+        assert_eq!(lost[0].1, 12_000);
+        // pn 17 stays in doubt, in order
+        let g = u.inflight.lock().unwrap();
+        assert_eq!(g.ents.iter().map(|e| e.pn).collect::<Vec<_>>(), vec![17]);
+        assert_eq!(g.frames.iter().map(|v| v[0]).collect::<Vec<_>>(), vec![17]);
+        drop(g);
+        assert_eq!(u.inflight_n.load(Relaxed), 1);
+        // the next ack (largest 22, 17 still missing, 5 behind) judges it lost
+        let (freed, lost) = u.sweep(22, &[0b0111, 0, 0, 0], 22_000, 1_000_000_000);
+        assert!(freed.is_empty());
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].0, vec![17u8]);
+        assert_eq!(u.inflight_n.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn sweep_across_pn_wrap() {
+        let u = UState::new(1);
+        store(&u, &[(u32::MAX - 1, 1), (u32::MAX, 2), (0, 3), (1, 4)]);
+        let (freed, lost) = u.sweep(1, &[0b1111, 0, 0, 0], 1_000, 1_000_000_000);
+        assert_eq!(freed.len(), 4);
+        assert!(lost.is_empty());
+        assert_eq!(u.inflight_n.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn sweep_multi_frame_datagram_and_old_entries() {
+        let u = UState::new(1);
+        {
+            let mut g = u.inflight.lock().unwrap();
+            g.ents.push_back(Ent { pn: 0, n: 3, sent_ns: 0 });
+            for t in [1u8, 2, 3] {
+                g.frames.push_back(vec![t]);
+            }
+            g.ents.push_back(Ent { pn: 300, n: 2, sent_ns: 0 });
+            for t in [4u8, 5] {
+                g.frames.push_back(vec![t]);
+            }
+        }
+        // largest 300 acked: pn 0 is 300 behind = slid out of the window = freed unjudged (3 frames, counted), pn 300 acked (2 frames)
+        let (freed, lost) = u.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        assert_eq!(freed.iter().map(|v| v[0]).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert!(lost.is_empty());
+        assert_eq!(u.slid.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn a_new_lane_connection_never_judges_the_old_store() {
+        // a re-dial creates a fresh UState (fresh pn space): an ack on it cannot touch what the old connection still holds
+        let old = UState::new(1);
+        store(&old, &[(5, 1), (6, 2), (7, 3)]);
+        let fresh = UState::new(2);
+        let (freed, lost) = fresh.sweep(7, &[0b111, 0, 0, 0], 7_000, 1_000_000_000);
+        assert!(freed.is_empty() && lost.is_empty());
+        assert_eq!(old.inflight_n.load(Relaxed), 3);
+        assert_eq!(old.inflight.lock().unwrap().ents.len(), 3);
     }
 }

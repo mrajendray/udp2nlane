@@ -1,0 +1,50 @@
+#!/bin/bash
+# Loss repair test (.agent/kb/REPAIR.md section 4, test 3): ONE iperf3 TCP stream (and 8) through WireGuard, 25 ms RTT (ns_up.sh: 10 ms each way + netem; here 12 ms each way is not needed, the ns pair has 10 ms each way = 20 ms RTT),
+# over: P = plain WireGuard, N = the UDP lane of binary BIN_N (no repair), R = the UDP lane of binary BIN_R (repair). Loss list in LOSSES (per direction, netem), default "0% 1%".
+# The headline: R at 1% loss keeps >= 90% of R at 0%. Prints Mbit per arm and the repair counters of the client (the sender). Takes the lab lock, pauses the soaks.
+# env: RATE=200M paces each TCP stream (iperf3 -b), ARMS="P N R D" (D = the TCP lanes of BIN_R), LOSSES="0% 1%"
+# usage: repair_test.sh BIN_N BIN_R [SECS=20] [STREAMS=1]      needs sudo, wg, iperf3; run under bash with timeout
+ulimit -u 3000
+BN=$(readlink -f "$1"); BR=$(readlink -f "$2"); SECS=${3:-20}; STREAMS=${4:-1}
+W=/tmp/u2nbench; LOCK=${U2N_LOCK:-$W/lock}
+. $W/keys.env || { echo "run keys_setup.sh first"; exit 2; }
+exec 9> $LOCK; flock 9
+touch /tmp/soak.pause
+cleanup() { for n in u2na u2nb; do sudo ip netns pids $n 2>/dev/null | xargs -r sudo kill 2>/dev/null; done; sleep 0.3; for n in u2na u2nb; do sudo ip netns del $n 2>/dev/null; done; }
+trap 'cleanup; rm -f /tmp/soak.pause' EXIT
+echo "soaks paused; waiting 75 s"; sleep 75
+run_arm() { # loss arm
+  local loss=$1 arm=$2 BIN EA LB SP="" CP=""
+  cleanup; $W/ns_up.sh $loss > /dev/null
+  local KA KB PA PB; KA=$(wg genkey); KB=$(wg genkey); PA=$(echo $KA | wg pubkey); PB=$(echo $KB | wg pubkey); echo $KA > $W/ka; echo $KB > $W/kb
+  if [ $arm = P ]; then EA=198.18.0.2:51820; LB=51820
+  else
+    BIN=$BN; [ $arm = R -o $arm = D ] && BIN=$BR; LB=19600; EA=127.0.0.1:18460
+    local SF="-listen-udp 198.18.0.2:18390" CF="-connect-udp 198.18.0.2:18390"
+    [ $arm = D ] && { SF=""; CF="-connect 198.18.0.2:18360"; }
+    sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 $SF -forward 127.0.0.1:19600 -metrics 127.0.0.1:19102 $SK 2>/dev/null & SP=$!
+    sleep 0.5
+    sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes 4 -metrics 127.0.0.1:19101 $CK 2>/dev/null & CP=$!
+    sleep 1.5
+  fi
+  sudo ip netns exec u2nb bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/kb listen-port $LB peer $PA allowed-ips 198.18.50.1/32; ip addr add 198.18.50.2/24 dev wg0; ip link set wg0 mtu 1380 up"
+  sudo ip netns exec u2na bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/ka peer $PB allowed-ips 198.18.50.2/32 endpoint $EA persistent-keepalive 25; ip addr add 198.18.50.1/24 dev wg0; ip link set wg0 mtu 1380 up"
+  sleep 1
+  sudo ip netns exec u2na ping -c 3 -W 2 198.18.50.2 > /dev/null 2>&1 || { echo "$loss $arm: tunnel did not come up"; return; }
+  sudo ip netns exec u2nb iperf3 -s -1 -B 198.18.50.2 > /dev/null 2>&1 &
+  sleep 0.5
+  local mb
+  mb=$(sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $SECS -O 2 -P $STREAMS ${RATE:+-b $RATE} -J 2>/dev/null | python3 -c "
+import json,sys
+try: print('%.0f'%(json.load(sys.stdin)['end']['sum_received']['bits_per_second']/1e6))
+except Exception: print(-1)")
+  local ctr=""
+  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_lane_udp_(retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|ack_jump_[0-9a-z]*_total|retx_hedged_total|inflight_evicted_total)' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
+  local rx=""
+  [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
+  echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  $ctr"
+  [ -n "$rx" ] && echo "   receiver: $rx"
+  [ -n "$SP" ] && sudo kill $SP $CP 2>/dev/null
+}
+for L in ${LOSSES:-0% 1%}; do for a in ${ARMS:-P N R D}; do run_arm $L $a; done; done
+echo finished
