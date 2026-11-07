@@ -1724,6 +1724,7 @@ impl Session {
             if pool.len() < 8192 {
                 pool.push(p);
             }
+            self.recycle(pool);
         }
     }
 
@@ -1742,6 +1743,19 @@ impl Session {
             if pool.len() < 8192 {
                 pool.push(v);
             }
+        }
+        self.recycle(pool);
+    }
+
+    /// hand the reorder task's spent payload buffers back to the shared pool the lane readers draw from (one lock per batch)
+    fn recycle(&self, pool: &mut Vec<Vec<u8>>) {
+        if pool.len() >= 32 {
+            let mut f = self.fpool.lock().unwrap();
+            let room = 8192usize.saturating_sub(f.len());
+            let k = pool.len().min(room);
+            let at = pool.len() - k;
+            f.extend(pool.drain(at..));
+            pool.clear();
         }
     }
 
@@ -2236,7 +2250,8 @@ async fn consume_frames(s: &Session, l: &Lane, buf: &[u8], mut start: usize, end
             }
             start += hl + n;
         } else {
-            let mut p = Vec::with_capacity(n + 1);
+            let mut p = s.fpool.lock().unwrap().pop().unwrap_or_else(|| Vec::with_capacity(2048)); // recycled by the reorder task (no malloc per received frame in steady state)
+            p.clear();
             p.extend_from_slice(&buf[body..body + n]);
             p.push(chan); // the channel rides along as the last byte through the reorder buffer
             start += hl + n;
