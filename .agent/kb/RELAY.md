@@ -1,4 +1,4 @@
-# udp2nlane relay mode: design (DRAFT for review, nothing coded)
+# udp2nlane relay mode: design (APPROVED with five amendments, 2026-11-07; coding starts at 0.0.27)
 
 Status: design only. Builds on v0.0.26 (per-client keys with a key id in the handshake, a reserved channel byte in the frame header).
 Hard rules from the maintainer: **site-a and site-b never open a WAN port**; all site-to-site traffic goes through the relay; no direct path.
@@ -16,7 +16,7 @@ away device --UDP--> public port ---> | table    |
 ```
 
 ## 2. Frame layout (already in v0.0.26)
-`len u16 | seq u32 | [channel u8] | payload`. `len` bit 15 = fast path (no sequence number), bit 14 = a channel byte follows. Channel 0 has no extra
+`len u16 | seq u32 | [channel u8] | payload`. `len` bit 15 = fast path (no sequence number), bit 14 = a channel byte follows. **The two bits are independent and may both be set**: a WireGuard handshake initiation (148 B) and keepalives (32 B) are <= the fast threshold and take the fast path, and on a non-zero channel the frame is `fast + channel`. Tests 3 and 4 depend on it and cover it explicitly (unit test: the header round trip in v0.0.26 already has the combination). Channel 0 has no extra
 byte (today's frames, no overhead). Channels 1..255 cost one byte. The channel travels in both directions of a lane: it is the *name of the
 conversation inside this session*, interpreted by the end that receives it.
 
@@ -35,9 +35,9 @@ Channel ranges: 0 local WireGuard, 1..63 **static** (site-to-site routes, set in
 ## 4. The relay side
 ### 4.1 Table file (`-relay FILE`, read at start and on SIGHUP; keys stay in `-keys FILE`)
 ```
-# sites are key ids from the key file
-site site-a    1
-site site-b  2
+# sites are key ids from the key file; rate = the bucket toward that site (Mbit/s), intake = its CoDel target (ms)
+site site-a    1  rate 520  intake 5
+site site-b  2  rate 400  intake 5
 # site to site: channel 10 at site-a <-> channel 10 at site-b (the same number at both ends is the convention, not a rule)
 route  site-a:10  site-b:10
 route  site-a:11  site-b:12
@@ -47,7 +47,11 @@ device-port  51822  site-b
 ```
 - A `route` is bidirectional. Only the two named sites may use it: a datagram arriving on (site, channel) with no route is dropped and counted.
 - A site is bound to its **current session**: the newest authenticated session of that key id (a restarted client replaces its old session at once;
-  the old one is closed after its lanes die).
+  the old one is closed after its lanes die). This is also the takeover path if a key leaks, so every replacement is **logged** (key id, site name,
+  old and new source address) and counted (`site_takeover`); the keys remain the security boundary, there is no extra rule.
+- **Per-site rate**: `rate` and `intake` give the site's session its own bucket and CoDel target (today one `-rate-total` serves all sessions of a server). The
+  re-framer hands a frame to the destination session's normal send path, so site-to-site traffic into B shares **B's bucket** with B's channel-0 traffic
+  (correct: it is B's downlink), never a separate one.
 - `device-port` opens a public UDP socket. No other public ports exist. Channel 0 is untouched (the relay's own WireGuard, `-forward`).
 
 ### 4.2 Datagram path
@@ -55,7 +59,7 @@ device-port  51822  site-b
    - k = 0: to `-forward` (today).
    - k static with a route to (T, m): handed to T's session as channel m, through T's normal send path (T's bucket, intake queue/CoDel, lane scheduler, own sequence numbers). The relay is a **re-framer**: each hop repairs order and loss independently, and the relay-to-site direction gets its own latency budget.
    - k dynamic: look up the device-address bound to (S, k) and send from the device-port's socket to it.
-2. A datagram arrives on a public device-port from address X: look up X; if known, take its channel; otherwise allocate the lowest free dynamic channel of the port's site, bind (X, channel), then send the datagram to the site's current session as that channel. If the site is not connected: drop, count.
+2. A datagram arrives on a public device-port from address X (**IPv4 or IPv6**: the device-port socket is dual-stack from the start, X is a full `SocketAddr` in the table, v4-mapped addresses are normalised): look up X; if known, take its channel; otherwise allocate the lowest free dynamic channel of the port's site, bind (X, channel), then send the datagram to the site's current session as that channel. If the site is not connected: drop, count.
 3. No parsing: the only inputs are the receiving socket / channel and the table.
 
 ### 4.3 Roaming of away devices
@@ -74,8 +78,8 @@ Lane scheduling, reorder, CoDel intake, bucket (`-rate-total`), re-dial, lane re
 ## 6. Test plan (netns, no link; script `tests/netns/relay_*.sh`)
 Topology: namespaces `relay` (public 198.18.1.1), `siteA`, `siteB`, `dev` (an away device), connected through veths with 10 ms delay each; WireGuard in siteA, siteB, dev (dev peers with siteA); three clients/servers: relay server, client in siteA and siteB (no inbound port in siteA/siteB: their firewall drops everything inbound, to prove the hard rule).
 1. Regression: faults.sh on the relay binary with an empty table (channel 0 only).
-2. Site to site: iperf3 siteA <-> siteB over the routes, 1 and 8 streams, both directions; goodput and full-size ping against the same lab with a direct veth (expected: two hops of re-framing cost ~one more intake delay, goodput within 5% of the single-hop figure at the same bucket).
-3. Device to site: dev -> relay:51821 -> siteA; iperf3 and ping; latency budget.
+2. Site to site: iperf3 siteA <-> siteB over the routes, 1 and 8 streams, both directions; goodput and full-size ping, **compared with the same two sites each talking to the relay's own WireGuard (channel 0)**, 1 and 8 streams, so the cost of the second hop is a measured number (goodput, full-size p50/p95), written into this document, not an assumption. Pass: goodput within 5% of the single-hop figure at the same bucket.
+3. Device to site: dev -> relay:51821 -> siteA; iperf3 and ping; latency budget; the handshake initiation and keepalives take the fast path with a channel byte (counters `fast_rx` on the channel); the same over IPv6 (dev reaches the relay's v6 address).
 4. Roaming: during a 30 s iperf3 flow, change the device's source port (conntrack/NAT rebinding or an address change) at t = 10 s; require the flow to resume within one WireGuard keepalive / rekey interval (< 5 s with PersistentKeepalive 5), and the old channel to be freed after 180 s.
 5. Two devices on one device-port to the same site: distinct channels, each keeps its own session, replies not mixed.
 6. Isolation: a client with another key id sends on a channel it does not own: dropped, `no_route` counted; the unknown-key case is already test 6 of faults.sh.
@@ -84,11 +88,14 @@ Topology: namespaces `relay` (public 198.18.1.1), `siteA`, `siteB`, `dev` (an aw
 9. 24 h soak with two sites and one device at 20 Mbit each, as the current soak.
 
 ## 7. Work packages (each a version on the 0.0.N line, behind flags)
-- 0.0.27: `-relay` table parser (unit tests), `-listen-chan`, `-device-forward`, channel demux in the client and the relay's re-framer for static routes; tests 1, 2, 6, 8.
-- 0.0.28: `device-port`, dynamic channels, roaming, limits; tests 3, 4, 5, 7.
-- 0.0.29: relay counters in the dashboard, soak; v0.2 is tagged when 2-8 pass and the soak is clean.
+- 0.0.27: `-relay` table parser (unit tests; per-site rate/intake), `-listen-chan`, channel demux in the client and the relay's re-framer for static routes through the destination session's bucket, session takeover log + `site_takeover`; tests 1, 2 (incl. the second-hop measurement), 6, 8.
+- 0.0.28: **`-metrics 127.0.0.1:PORT`**: Prometheus text over HTTP, off the packet path (a separate task reading atomics): everything the stats line has (session counters, hold-time and intake histograms as histogram metrics, rate_now, redials/rests/resets) and per-lane values labelled by lane index and local port (bytes sent, retransmitted, rtt, cwnd, ca state, queue depth, resting). The lab then reads the endpoint instead of parsing the stats line (which broke twice on 2026-11-07).
+- 0.0.29: `device-port` (dual-stack), dynamic channels, roaming, limits, `-device-forward`; per-route and per-device-port counters in the metrics endpoint; tests 3, 4, 5, 7.
+- 0.0.30: soak with two sites and a device, dashboard; v0.2 is tagged when 2-8 pass and the soak is clean.
+- Later (transport abstraction): lanes choose tcp / ws / wss (WSS default port 8443, TLS in the tool; behind a reverse proxy on 443 the socket is only the local hop and the lane rules that act on the path are disabled); v0.3.
 
-## 8. Open points for the review
+## 8. Decisions (review 2026-11-07)
+8.1 dynamic channels per device-port, NAT-style: **approved**. 8.2 re-framing at every hop: **approved**. Amendments 1-5 above are in. Original open points:
 1. One public port per **site** with dynamic channels (this document) instead of one port per **device** with a static channel each. The dynamic scheme needs no per-device configuration and handles roaming for free; the price is a small state table and the 190-channel cap. If you prefer static, the table gets `device  PORT  SITE:CHAN`.
 2. Re-framing at the relay (one reorder/CoDel/bucket per hop) versus forwarding the original frame bytes to the other session (saves a queue, but the two sessions' sequence spaces differ so a re-frame is needed anyway). I assume re-framing.
 3. Where the relay's own WireGuard (channel 0) fits when a site is also a relay client: unchanged.
