@@ -3,7 +3,7 @@
 # needs sudo (netns), gcc (the traffic generator tests/netns/blast.c) and the scripts of this directory (copied to /tmp/u2nbench).
 BIN=$(readlink -f "$1"); [ -x "$BIN" ] || { echo "usage: faults.sh BIN"; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd); W=/tmp/u2nbench; mkdir -p $W
-cp -f $HERE/*.sh $W/ 2>/dev/null; chmod +x $W/*.sh
+cp -f $HERE/*.sh $HERE/*.py $W/ 2>/dev/null; chmod +x $W/*.sh
 $HERE/keys_setup.sh $BIN || { echo "FAIL key setup"; exit 2; }
 [ -x $W/blast ] || gcc -O2 -o $W/blast $HERE/blast.c || { echo "FAIL build blast"; exit 2; }
 [ -x $W/ns_up.sh ] || { echo "FAIL missing ns_up.sh (netns bring-up) in $W"; exit 2; }
@@ -28,4 +28,8 @@ o=$(timeout 90 $W/epoch_test.sh $BIN 2>&1 | sed -n 2,3p); r=$(echo "$o" | grep -
 chk "5 sequence wrap" $([ "${r:-0}" = 30016 ] && [ "${s:-1}" = 0 ] && echo 1 || echo 0) "received ${r:-?}/30016 skipped ${s:-?}"
 o=$(timeout 60 $W/keys_test.sh $BIN 2>&1 | tail -1); a=$(echo "$o" | grep -o 'site1=[0-9]*' | grep -o '[0-9]*$'); b=$(echo "$o" | grep -o 'site2=[0-9]*' | grep -o '[0-9]*$'); w=$(echo "$o" | grep -o 'unknownkey=[0-9]*' | grep -o '[0-9]*$'); u=$(echo "$o" | grep -o 'wrongserverkey=[0-9]*' | grep -o '[0-9]*$')
 chk "6 identities" $([ "${a:-0}" -ge 1900 ] && [ "${b:-0}" -ge 1900 ] && [ "${w:-1}" = 0 ] && [ "${u:-1}" = 0 ] && echo 1 || echo 0) "site1 ${a:-?}, site2 ${b:-?}, unknown public key ${w:-?}, wrong server key ${u:-?} (of ~2000 each; the last two must be 0)"
+o=$(timeout 60 python3 $W/relay_test.py $BIN 2>&1 | tail -2 | tr '\n' ' ')
+chk "7 relay static routes" $(echo "$o" | grep -q PASS && echo 1 || echo 0) "$(echo "$o" | cut -c1-110)"
+o=$(timeout 60 python3 $W/metrics_test.py $BIN 2>&1 | tail -2 | tr '\n' ' ')
+chk "8 metrics endpoint" $(echo "$o" | grep -q PASS && echo 1 || echo 0) "$(echo "$o" | cut -c1-110)"
 exit $fail

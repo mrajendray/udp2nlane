@@ -1,7 +1,7 @@
 # udp2nlane (formerly udp2ntcp): one UDP flow over N outbound TCP lanes
 
-Status: lab-proven, **not in production**. Code `udp2nlane` (Rust, tokio; `udp2ntcp-rs` is a symlink for old paths), binary `bin/udp2nlane-0.0.27` (this page describes
-v0.0.27; lab kind `u2n`, alias `u2l`, old binary names `udp2ntcp-rs-*` still work in the lab). Relay mode: `.agent/kb/RELAY.md` (design). Versions: one 0.0.N line, everything behind flags; v0.1 is tagged after a week of use. Development history, every rejected idea and the older measurements: `.agent/history/versions.md`. Lab: `lab/bufexp2.py`
+Status: lab-proven, **not in production**. Code `udp2nlane` (Rust, tokio; `udp2ntcp-rs` is a symlink for old paths), binary `bin/udp2nlane-0.0.28` (this page describes
+v0.0.28; lab kind `u2n`, alias `u2l`, old binary names `udp2ntcp-rs-*` still work in the lab). Relay mode: `.agent/kb/RELAY.md` (design). Versions: one 0.0.N line, everything behind flags; v0.1 is tagged after a week of use. Development history, every rejected idea and the older measurements: `.agent/history/versions.md`. Lab: `lab/bufexp2.py`
 (matrices `m1`..`m5`, `s9`..`s12`), analysis `lab/analyze_peak.py`, fault-test scripts in `tests/netns/` (copies of the
 `/tmp/u2nbench` scripts listed below).
 
@@ -71,6 +71,15 @@ Not adaptive on purpose: lane count, fast threshold, hedge, batch, user timeout 
 - Full-size p95 at 8 streams download is the one open number (58-82 ms off-peak against the 60 ms bar). Peak-hour results of the final recipe are not in yet (evening 19:00-21:30 plan).
 - Linux only (TCP_INFO offsets are hard-coded for kernel 6.x/7.0: unacked 24, rtt 68, cwnd 80, total_retrans 100, pacing 104, bytes_acked 120, notsent 144, delivery 160, bytes_sent 200, bytes_retrans 208).
 
+## 5a. Metrics endpoint (`-metrics 127.0.0.1:PORT`, v0.0.28)
+Prometheus text format over plain HTTP at `/metrics`, served by its own task from the sessions' atomics (nothing on the packet path waits for it); bind it to loopback unless a
+scraper on another host needs it. 69 families: the session counters of the stats line (`udp2nlane_delivered_total`, `_reordered_`, `_late_`, `_skipped_`, `_resets_`,
+`_redials_`, `_lane_rests_*`, `_rate_bucket_mbit` ...), two histograms (`udp2nlane_hold_seconds` = time in the reorder buffer, `udp2nlane_intake_sojourn_seconds`;
+buckets 1, 2, 5, 10, 20, 50, 100, 200, 500 ms; no `_sum`), per-lane gauges and counters labelled `session`, `site` (relay), `lane` and the local TCP `port`
+(`udp2nlane_lane_rtt_seconds`, `_cwnd_segments`, `_ca_state`, `_queue_frames`, `_resting`, `_sent_bytes_total`, `_retransmitted_bytes_total`, `_delivery_bytes_per_second` ...), and in
+relay mode `udp2nlane_relay_*` counters and `udp2nlane_site_info{site,addr,rate_mbit}` (addr = the public address of the site's newest lane connection; value 1 = connected).
+The lab reads this endpoint (udp2nlane >= 0.0.28) instead of parsing the stats line. `tests/netns/metrics_test.py` checks the format.
+
 ## 6. Counters (the `-stats` line, once per interval; per-lane block after `lanes:`)
 `delivered reordered late (dropped, dup) skipped drops held fast_tx fast_rx wait oversize hold_hist (buckets <1,2,5,10,20,50,100,200,500,>=500 ms)
 hold_max_ms overflow rate_blocked_ms iq_codel iq_cap iq_peak iq_hist rate_now rate_min rate_max rate_changes resets redials rests rest_ok
@@ -90,7 +99,7 @@ rest_bad rest_ms retx_segs retx_bytes cwnd4_ep cwnd4_max_ms loss_entries recov_e
 | 3% loss on one lane from t=8 s, 60 s, 441 Mbit offered | p50 11.6 ms vs 11.4 clean; goodput equal; re-dial in ~3 s |
 **Every recipe before v0.0.23 (including the reference recipe of all link sessions from S9 to S12, v0.0.16-v0.0.22) would have lost most of the traffic
 for several seconds after a server restart under load** (`-lossless` and `-epoch` together replayed the old session's frames into the new one).
-`tests/netns/faults.sh BIN` runs the six tests above (the relay test is separate: `relay_test.py BIN`) (one PASS/FAIL line each, exit status 0 only if all pass) and is run on every tag;
+`tests/netns/faults.sh BIN` runs the eight tests (the six above, `relay_test.py`, `metrics_test.py`) (one PASS/FAIL line each, exit status 0 only if all pass) and is run on every tag;
 on v0.0.22 it prints `FAIL 3 server restart under load: received 25320/70016`, on v0.0.23 all five PASS.
 Unit tests: 10 (`cargo test --release`).
 

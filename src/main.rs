@@ -5,6 +5,7 @@
 //!
 //! Frame: len u16 | seq u32 | payload. Each datagram goes to the least loaded live lane; the receiver restores the order
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
+mod metrics;
 mod ratectl;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -182,6 +183,7 @@ struct Cfg {
     connect: String,
     forward: String,
     lanes: usize,
+    metrics: Option<String>,           // -metrics ADDR: Prometheus text over HTTP (v0.0.28)
     key_file: Option<String>,          // -key-file PATH: this end's private key (base64 seed; `udp2nlane genkey`)
     server_key: Option<String>,        // client: -server-key PUBLIC: the server's public key; a server that cannot sign with it is refused
     peers: Option<String>,             // server: -peers FILE: the allowed clients (public keys) and, in relay mode, the routes
@@ -238,7 +240,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -251,6 +253,7 @@ fn parse(args: &[String]) -> Cfg {
             "connect" => c.connect = v,
             "forward" => c.forward = v,
             "lanes" => c.lanes = v.parse().unwrap_or(8),
+            "metrics" => c.metrics = Some(v),
             "key-file" => c.key_file = Some(v),
             "server-key" => c.server_key = Some(v),
             "peers" => c.peers = Some(v),
@@ -2021,6 +2024,7 @@ async fn run_client_session(cfg: Cfg) {
     let mut sid = [0u8; 8];
     getrandom::getrandom(&mut sid).unwrap();
     let s = Session::new(&cfg, cfg.lanes, udp.clone(), false);
+    metrics::CLIENT_SESSIONS.lock().unwrap().push(s.clone());
     for &(k, port) in &cfg.listen_chans {
         // one local UDP port per far side (relay mode): what arrives there is sent as channel k, frames of channel k go back out of it
         let host = cfg.listen.rsplit_once(':').map(|x| x.0).unwrap_or("127.0.0.1");
@@ -2122,6 +2126,25 @@ async fn run_server(cfg: Cfg) {
         eprintln!("[peers] {} sites, {} route ends, {} device ports (device ports are served from a later version)", table.sites.len(), table.routes.len(), table.device_ports.len());
         Arc::new(Relay { path: path.clone(), mtime: Mutex::new(std::fs::metadata(path).and_then(|m| m.modified()).ok()), cur_table: Mutex::new(Arc::new(table)), current: Mutex::new(HashMap::new()), sites_pub: Mutex::new(HashMap::new()), fwd: AtomicU64::new(0), no_route: AtomicU64::new(0), route_down: AtomicU64::new(0), takeover: AtomicU64::new(0) })
     });
+    if let Some(addr) = cfg.metrics.clone() {
+        let (ss, rl) = (sessions.clone(), relay.clone());
+        tokio::spawn(metrics::serve(addr, move || {
+            let (ss, rl) = (ss.clone(), rl.clone());
+            Box::pin(async move {
+                let list: Vec<(String, Arc<Session>)> = ss
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(k, v)| {
+                        let sid: String = k[..4].iter().map(|b| format!("{b:02x}")).collect();
+                        let site = rl.as_ref().and_then(|r| v.site.get().and_then(|p| r.snapshot().sites.get(p).map(|x| x.name.clone()))).unwrap_or_default();
+                        (format!("session=\"{sid}\",site=\"{site}\""), v.clone())
+                    })
+                    .collect();
+                (list, rl)
+            })
+        }));
+    }
     if !cfg.stats.is_zero() {
         let (ss, cfg2) = (sessions.clone(), cfg.clone());
         tokio::spawn(async move {
@@ -2432,6 +2455,9 @@ async fn real_main() {
         if cfg.connect.is_empty() {
             eprintln!("client needs -connect");
             std::process::exit(2);
+        }
+        if let Some(addr) = cfg.metrics.clone() {
+            tokio::spawn(metrics::serve(addr, || Box::pin(async { (metrics::CLIENT_SESSIONS.lock().unwrap().iter().map(|s| ("session=\"client\"".to_string(), s.clone())).collect(), None) })));
         }
         run_client(vec![cfg]).await;
     } else {
