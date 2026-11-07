@@ -81,7 +81,16 @@ rest_bad rest_ms retx_segs retx_bytes cwnd4_ep cwnd4_max_ms loss_entries recov_e
 | Client restart (kill -9, back 0.5 s) | 67,520/70,013 = exactly the downtime; old session idles out |
 | Sequence wrap (start 10,000 below 2^32) | 30016/30016, skipped 0 |
 | 3% loss on one lane from t=8 s, 60 s, 441 Mbit offered | p50 11.6 ms vs 11.4 clean; goodput equal; re-dial in ~3 s |
-Unit tests: 10 (`cargo test --release`). A 24 h soak with the reference recipe on the lab tunnel is planned (counters every minute).
+**Every recipe before v0.0.23 (including the reference recipe of all link sessions from S9 to S12, v0.0.16-v0.0.22) would have lost most of the traffic
+for several seconds after a server restart under load** (`-lossless` and `-epoch` together replayed the old session's frames into the new one).
+`tests/netns/faults.sh BIN` runs the five tests above (one PASS/FAIL line each, exit status 0 only if all pass) and is run on every tag;
+on v0.0.22 it prints `FAIL 3 server restart under load: received 25320/70016`, on v0.0.23 all five PASS.
+Unit tests: 10 (`cargo test --release`).
+
+**24 h soak** (`lab/soak.py`, from 2026-11-07 08:52, v0.0.23, own tunnel soak0 / port 8199 / binary `/tmp/soak/soakd`, lab untouched): every minute both ends' counters
+(delivered, skipped, late, resets, redials, rests, rest_ok/bad, overflow, udp_out_drop, fast_drop, retx, RSS, fds) and an idle ping, a 20 Mbit TCP load each way,
+and at :00 every hour a 60 s up + 60 s down burst at full rate with a full-size ping; no load 19:00-21:30 (the tunnel and the counters stay up) or while a lab sweep holds
+the lock.
 
 ## 8. Measured results (real link site-a<->vps-a, lab tunnels, WireGuard + iperf3 cubic, 15 s runs, 3 repeats, medians)
 Full-size ping = 1200 bytes (no fast path); idle RTT 19.5-20 ms. Pass bar: p50 <= 30 ms, p95 <= 60 ms, >= 440 Mbit at 1 and 8 streams. Goal 25 ms.

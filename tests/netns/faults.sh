@@ -1,0 +1,28 @@
+#!/bin/bash
+# The five fault tests, one PASS/FAIL line each; exit status 0 only if all pass. Run on every tag:  tests/netns/faults.sh /path/to/udp2ntcp-rs-X.Y.Z
+# needs sudo (netns), gcc (the traffic generator tests/netns/blast.c) and the scripts of this directory (copied to /tmp/u2nbench).
+BIN=$(readlink -f "$1"); [ -x "$BIN" ] || { echo "usage: faults.sh BIN"; exit 2; }
+HERE=$(cd "$(dirname "$0")" && pwd); W=/tmp/u2nbench; mkdir -p $W
+cp -f $HERE/*.sh $W/ 2>/dev/null; chmod +x $W/*.sh
+[ -x $W/blast ] || gcc -O2 -o $W/blast $HERE/blast.c || { echo "FAIL build blast"; exit 2; }
+[ -x $W/ns_up.sh ] || { echo "FAIL missing ns_up.sh (netns bring-up) in $W"; exit 2; }
+fail=0
+chk() { # name ok detail
+  if [ "$2" = 1 ]; then echo "PASS $1: $3"; else echo "FAIL $1: $3"; fail=1; fi; }
+n() { grep -o "$1[ =]*[0-9]*" | head -1 | grep -o '[0-9]*$'; }
+
+o=$($W/kill_test.sh $BIN "" 2>&1); r=$(echo "$o" | grep -o 'received [0-9]*' | head -1 | grep -o '[0-9]*'); s=$(echo "$o" | grep -o 'skipped=[0-9]*' | head -1 | grep -o '[0-9]*')
+chk "1 hard lane kill" $([ "${r:-0}" = 120000 ] && [ "${s:-1}" = 0 ] && echo 1 || echo 0) "received ${r:-?}/120000 skipped ${s:-?}"
+
+timeout 150 $W/ns_blackhole.sh $BIN > $W/bh.out 2>&1; r=$(grep -o 'RESULT: received [0-9]*' $W/bh.out | grep -o '[0-9]*$')
+chk "2 black hole of one lane" $([ "${r:-0}" -ge 517400 ] && echo 1 || echo 0) "received ${r:-?}/520000 (>= 99.5%)"
+
+o=$(XF="" timeout 90 $W/restart_only.sh $BIN 2>&1); r=$(echo "$o" | grep -o 'sink: received [0-9]*' | grep -o '[0-9]*$')
+chk "3 server restart under load" $([ "${r:-0}" -ge 68900 ] && echo 1 || echo 0) "received ${r:-?}/70016 (>= 98%)"
+
+o=$(timeout 90 $W/client_restart.sh $BIN 2>&1); r=$(echo "$o" | grep -o 'sink: received [0-9]*' | grep -o '[0-9]*$')
+chk "4 client restart under load" $([ "${r:-0}" -ge 66500 ] && echo 1 || echo 0) "received ${r:-?}/70013 (>= 95%: 0.5 s of downtime is lost by design)"
+
+o=$(timeout 90 $W/epoch_test.sh $BIN 2>&1 | sed -n 2,3p); r=$(echo "$o" | grep -o 'received [0-9]*' | head -1 | grep -o '[0-9]*'); s=$(echo "$o" | grep -o 'skipped=[0-9]*' | head -1 | grep -o '[0-9]*')
+chk "5 sequence wrap" $([ "${r:-0}" = 30016 ] && [ "${s:-1}" = 0 ] && echo 1 || echo 0) "received ${r:-?}/30016 skipped ${s:-?}"
+exit $fail
