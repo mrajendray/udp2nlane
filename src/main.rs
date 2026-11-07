@@ -799,6 +799,7 @@ struct Session {
     iq_hist: Vec<AtomicU64>,
     oversize: AtomicU64,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>, // background tasks of the session, aborted when the server removes it
+    wg_in: AtomicU64,       // datagrams taken from the local WireGuard socket (with delivered: per-packet CPU from the tool's own metrics)
     late_dropped: AtomicU64,
     dup_dropped: AtomicU64,
     udp: Arc<UdpSocket>,
@@ -843,7 +844,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), gso_off: AtomicBool::new(false), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -1181,6 +1182,7 @@ impl Session {
 
     /// reader side of the intake: fast-path datagrams go straight out; the rest wait in the queue (never blocks the reader)
     async fn intake(&self, p: &[u8], chan: u8) {
+        self.wg_in.fetch_add(1, Relaxed);
         if self.cfg.intake.is_zero() || p.len() > MAX_DATAGRAM || (self.cfg.fast > 0 && p.len() <= self.cfg.fast) {
             self.send_wait(p, chan).await;
             return;

@@ -63,11 +63,18 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
     let up = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
     o.head("udp2nlane_build_info", "gauge", "version");
     let _ = writeln!(o.s, "udp2nlane_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
+    // CPU of this process (user and system, softirq work charged to it included): per-packet CPU = the delta of this over the delta of delivered_total + wg_in_total, read on any host including the router
+    if let Some((u, sy)) = process_cpu() {
+        o.head("udp2nlane_process_cpu_seconds_total", "counter", "CPU time of this process by mode");
+        let _ = writeln!(o.s, "udp2nlane_process_cpu_seconds_total{{mode=\"user\"}} {}", num(u));
+        let _ = writeln!(o.s, "udp2nlane_process_cpu_seconds_total{{mode=\"system\"}} {}", num(sy));
+    }
     o.head("udp2nlane_uptime_seconds", "gauge", "seconds since the metrics endpoint started");
     let _ = writeln!(o.s, "udp2nlane_uptime_seconds {}", num(up));
     o.per_session("udp2nlane_sessions_lanes_up", "gauge", "lanes currently connected", ss, |s| s.lanes.iter().filter(|l| l.alive.load(Relaxed)).count() as f64);
     for (name, help, f) in [
         ("udp2nlane_delivered_total", "datagrams delivered to the local UDP socket (after the reorder buffer)", (|s: &Session| s.delivered.load(Relaxed) as f64) as fn(&Session) -> f64),
+        ("udp2nlane_wg_in_total", "datagrams taken from the local WireGuard socket (delivered_total is the other direction)", |s| s.wg_in.load(Relaxed) as f64),
         ("udp2nlane_reordered_total", "datagrams that arrived out of order and waited", |s| s.reordered.load(Relaxed) as f64),
         ("udp2nlane_late_total", "datagrams that arrived after their gap was skipped", |s| s.late.load(Relaxed) as f64),
         ("udp2nlane_late_dropped_total", "late datagrams dropped instead of delivered", |s| s.late_dropped.load(Relaxed) as f64),
@@ -234,4 +241,13 @@ pub async fn serve(addr: String, list: impl Fn() -> std::pin::Pin<Box<dyn std::f
             let _ = c.shutdown().await;
         });
     }
+}
+
+/// (user, system) CPU seconds of this process from /proc/self/stat
+fn process_cpu() -> Option<(f64, f64)> {
+    let st = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let rest = &st[st.rfind(')')? + 2..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    Some((f.get(11)?.parse::<f64>().ok()? / tck, f.get(12)?.parse::<f64>().ok()? / tck))
 }

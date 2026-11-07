@@ -1,6 +1,6 @@
 [package]
 name = "udp2nlane"
-version = "0.0.35"
+version = "0.0.36"
 edition = "2021"
 description = "udp2nlane (formerly udp2ntcp): one UDP flow over N outbound transport lanes with in-order delivery"
 
