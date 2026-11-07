@@ -1,0 +1,45 @@
+# UDP lane, step 3: loss repair. DRAFT for review (2026-11-08), no code yet
+
+Starting point (0.0.42, ulane.rs): per-lane datagram numbers `pn`, ack block (largest pn, ack delay, 64-bit window) sent every 8 ack-eliciting datagrams or 5 ms, an RTT sample per ack, `on_ack` already **judges** datagrams 3 or more behind the largest ack (in the window = acked, not in it = lost) and only COUNTS them (`acked`, `lost`). A lost datagram is a lost frame; the session reorder buffer skips the gap after its wait (the same as plain WireGuard over a lossy line). `sent_ns[pn % 4096]` keeps only the send time, not the frames.
+
+Goal (UDPLANE section 3 / step 3): the inner CUBIC stream keeps >= 90 % of the lossless goodput at 1 % loss, with no repair cost above 10 % of the tool's per-datagram CPU on the router.
+
+## 1. What is added (and nothing else)
+
+1. **Inflight store per lane.** The writer already builds each datagram from a `Vec<Vec<u8>>` of frames (`done`) that are dropped after the sendmmsg. Instead they are MOVED (no copy) into a per-lane `VecDeque<Sent { pn, sent_ns, frames }>` (cap 4096 datagrams, the existing RING; ~6 MB worst case per lane) behind one mutex that the writer takes once per batch, not per datagram. This store is also the lossless ring for lane death (spec line 34), so the unacked frames of a dead UDP lane are requeued from it.
+2. **Ack processing frees and judges.** `on_ack` (reader task) pops every entry the ack window marks received (frees the frame buffers back to the `fpool` that 0.0.40 introduced) and marks as LOST: (a) entries >= 3 pn behind the largest ack and not in the window (packet threshold 3, already coded for the counters), (b) entries older than 9/8 x max(srtt, latest rtt) behind the newest acked send time (time threshold), (c) entries that fell out of the 64-bit window without ever being seen acked (an ack is sent about every 8 datagrams so the windows overlap about 8 times; a pn missed by 8 consecutive lost acks is retransmitted and the duplicate is dropped by the reorder buffer).
+3. **Retransmission.** Frames of a lost datagram go to the FRONT queue of the best lane other than the lane they were lost on (`pick(Some(idx), true)` + `enqueue(front)`, the path `requeue` already uses), with their original session seq, so the receiver's reorder buffer places them; a duplicate is already counted (`dup_dropped`). They are not charged to the session bucket (they were charged once, like TCP-lane retransmissions); they do count on the wire, so `-rate-total` keeps its headroom: at 3 % loss the wire carries 3 % more than the bucket.
+4. **Probe timeout (tail loss).** Timer srtt + 4 rttvar + max ack delay (5 ms), armed by the writer when it has unacked ack-eliciting datagrams and nothing new is arriving; it retransmits the oldest unacked entry as a probe (RFC 9002 section 6.2). Lane death rule unchanged (3 PTOs without any ack, 2 s no-ack, 20 s silence).
+5. **Metrics:** `udp2nlane_udp_retx_datagrams_total`, `udp2nlane_udp_retx_frames_total`, `udp2nlane_udp_spurious_total` (a duplicate arrives for a seq that was already delivered), `udp2nlane_udp_pto_total`, inflight datagrams gauge.
+
+## 2. Decisions I want the review to make
+
+- **A. Age cutoff.** A frame older than the receiver's reorder wait (`wait_ns`, 500 ms at start, RTT-based after) is useless: the receiver already skipped it. Proposal: never retransmit a frame older than `wait_ns` / 2, and drop it from the store. Bounds retransmit storms on a dead path and bounds memory.
+- **B. Small latency-critical frames.** Repair costs one RTT (about 25-30 ms here) and holds every later frame in the reorder buffer for that time (head-of-line, the same as the TCP lanes). The existing hedge (frames under `-fast` bytes sent on two lanes) already covers small frames; proposal: repair applies to everything, hedged frames are additionally not retransmitted if their twin was acked.
+- **C. Retransmit attempts per frame:** at most 2 (the second one on a different lane than the first), then give up and let the reorder skip.
+- **D. Spurious retransmissions** from lane-local reorder are possible (3-datagram threshold, 5G reorders little); cost is a duplicate frame; counted, not tuned until measured.
+- **E. FEC stays step 5**, off here. Congestion rule stays step 4: this step adds no pacing, so repair bursts can add to a queue; the bucket plus `-rate-total` is the only limiter, as today.
+
+## 3. CPU budget and measurement
+
+Per datagram the new work is: one `VecDeque` push (writer, mutex once per batch), one pop and buffer recycle (reader, once per acked datagram, mutex once per ack), a few integer compares in `on_ack`. No allocation, no copy. Expected cost: below 1 us per datagram on x86 against about 20 us now (tool CPU per datagram on the router, 0.0.40). Gate (reviewer order): the router per-datagram cost must grow by no more than 10 % (22 us) over 0.0.42; if more, optimize before step 4. Measured at three points: (a) store + ack free without retransmission (bookkeeping cost alone), (b) with loss detection and retransmit under 0 % loss (idle cost), (c) under 1 % and 3 % loss.
+
+## 4. Test plan, x86 netns (design first, then code)
+
+1. Unit tests on the pure parts: `judge(inflight, ack) -> (acked, lost)` for the packet threshold, the time threshold, a window that slid past an entry, an old ack, a pn wrap; PTO timer arithmetic.
+2. `udp_test.sh` with `tc netem` loss 0.3 %, 1 %, 3 %, a Gilbert-Elliott burst model, reorder 5 %, delay 10-50 ms each way: UDP 120,000 datagrams must arrive with 0 lost at 1 % (without repair: about 1 % lost).
+3. The 90 % criterion: iperf3 TCP (one CUBIC stream, then 8) through WireGuard over (a) the UDP lane without repair, (b) with repair, (c) plain WireGuard, (d) the TCP lanes, at 0 % and 1 % loss, 25 ms RTT. Goal: (b) at 1 % >= 90 % of (b) at 0 %.
+4. `faults.sh` with `FAULT_TRANSPORT=udp`: hard lane kill, black hole, server restart, client restart, sequence wrap must all still pass; a killed UDP lane must hand its inflight frames to the other lanes with 0 loss.
+5. Loaded latency (full-size ping under load) at 0 % loss must not rise (the repair path is idle); p99 under 1 % loss reported.
+6. The existing 25 unit tests and the rest of the netns suites.
+
+## 5. Steps and the stop rule
+
+(a) inflight store + free on ack, metrics, no retransmit: x86 CPU delta, unit tests. (b) loss detection + retransmit + age cutoff: tests 1-3. (c) PTO + lane-death hand-over from the store: tests 4-5. (d) router gate (UDPLANE step 5 of the reviewer order) with 0.0.4x on site-b: per-datagram cost <= 1.10 x 0.0.42 or optimize first. One build and one commit per step, tag as 0.0.43 (a), 0.0.44 (b)... or one tag per working step, as with the 0.0.3x series.
+
+## 6. Risks
+
+- Memory: 4096 x 1450 bytes per lane in the worst case; bounded by the cap, and the age cutoff A frees stale entries.
+- Retransmit amplification when a lane is black-holed but not yet declared dead (2 s): bounded by the age cutoff and attempt limit C; the lane is judged dead on the same timers as today.
+- Reader/writer contention on the store mutex: one lock per batch on the writer, one per ack on the reader; a batch is 4-32 datagrams, an ack every 8 datagrams or 5 ms; expected to be uncontended at the measured rates (2.6-37 kpps per lane).
+- The server side runs the same code for its downlink sends (the download is the heavy direction on the router): both ends need the same version; a mixed pair falls back to no repair because the ack format is unchanged and an old peer simply never gets retransmissions requested (acks flow either way).
