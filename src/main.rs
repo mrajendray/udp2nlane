@@ -664,6 +664,18 @@ impl Session {
             }
             if old != 0 {
                 self.resets.fetch_add(1, Relaxed);
+                // frames kept for replay (-lossless ring, frames parked for a missing lane) belong to the old server session: their sequence
+                // numbers mean nothing to the new one, so they must not be replayed into it
+                for l in &self.lanes {
+                    l.ring.lock().unwrap().clear();
+                    l.pending.lock().unwrap().clear();
+                    // frames waiting in the channel of a lane that is not connected (its writer is not running, so it cannot see the reset)
+                    if let Ok(mut g) = l.rxs.try_lock() {
+                        while g.0.try_recv().is_ok() {}
+                        while g.1.try_recv().is_ok() {}
+                        l.qlen.store(0, Relaxed);
+                    }
+                }
                 self.seq.store(self.cfg.seq_start, Relaxed);
                 self.reset_gen.fetch_add(1, Relaxed);
                 let _ = self.rtx.send(Msg::Reset).await;
