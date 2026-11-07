@@ -565,7 +565,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
     let mut carry: Option<Vec<u8>> = None;
     let mut last_tx = Instant::now();
     let mut last_batch = Instant::now() - Duration::from_secs(10);
-    let gather = Duration::from_micros(s.cfg.gather_us);
+    let gmax = Duration::from_micros(s.cfg.gather_us); // -lane-gather-us: the longest wait; the actual wait is min(gmax, 7 datagrams at this lane's current rate)
+    let mut gather = Duration::ZERO;
+    let (mut pps_t0, mut pps_n, mut lane_pps) = (Instant::now(), 0u64, 0u64);
     let mut done: Vec<Vec<u8>> = Vec::with_capacity(16);
     let mut dgs: Vec<Ent> = Vec::with_capacity(BATCH);
     loop {
@@ -649,6 +651,10 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         dgs.clear();
         let mut ack_pending = u.ack_state(now).1; // taken only when it fits next to a frame (the 40-byte block does not fit next to a full-size WireGuard frame)
         let t_batch = Instant::now();
+        if !gmax.is_zero() {
+            // adaptive: aim at about 7 datagrams per batch; at a high rate the wait vanishes (7 / 150 kpps = 47 us), at a low one the cap applies
+            gather = if lane_pps == 0 { Duration::ZERO } else { gmax.min(Duration::from_nanos(7_000_000_000 / lane_pps)) };
+        }
         let mut next = Some(first);
         while sizes.len() < BATCH {
             let f0 = match next.take() {
@@ -719,6 +725,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             sizes.push(big.len() - start);
         }
         let data_dgs = sizes.len();
+        let done_n = done.len();
         if ack_pending && u.ack_state(now).0 {
             // the ack did not fit next to a frame: a datagram of its own at the end of the batch (it cannot wait for an idle moment under bulk traffic)
             if let Some(a) = u.take_ack(now) {
@@ -735,6 +742,12 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             continue;
         }
         last_batch = Instant::now();
+        pps_n += done_n as u64;
+        if pps_t0.elapsed() >= Duration::from_millis(100) {
+            lane_pps = pps_n * 1_000_000_000 / (pps_t0.elapsed().as_nanos() as u64).max(1);
+            pps_t0 = Instant::now();
+            pps_n = 0;
+        }
         u.eliciting_out.fetch_add(data_dgs as u32, Relaxed);
         let count = done.len();
         {

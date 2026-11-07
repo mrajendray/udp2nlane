@@ -34,10 +34,18 @@ run_arm() { # loss arm
   sudo ip netns exec u2nb iperf3 -s -1 -B 198.18.50.2 > /dev/null 2>&1 &
   sleep 0.5
   local mb
+  if [ -n "$PERF" ] && [ $arm != P ] && [ $arm != D ]; then
+    PERFPIDS=""
+    for role in client server; do pid=$(pgrep -f "^$BIN $role" | head -1); [ -n "$pid" ] && { sudo perf record -F 999 -p $pid -o /tmp/perf_$role.data -- sleep 10 > /dev/null 2>&1 & PERFPIDS="$PERFPIDS $!"; }; done
+  fi
   mb=$(sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $SECS -O 2 -P $STREAMS ${RATE:+-b $RATE} -J 2>/dev/null | python3 -c "
 import json,sys
 try: print('%.0f'%(json.load(sys.stdin)['end']['sum_received']['bits_per_second']/1e6))
 except Exception: print(-1)")
+  if [ -n "$PERF" ] && [ $arm != P ] && [ $arm != D ]; then
+    sleep 1; [ -n "$PERFPIDS" ] && wait $PERFPIDS 2>/dev/null
+    for role in client server; do echo "   perf $role (top symbols, self time):"; sudo perf report -i /tmp/perf_$role.data --stdio --no-children 2>/dev/null | grep -v '^#' | grep -v '^$' | head -${PERF:-12} | sed 's/^/     /'; done
+  fi
   local ctr=""
   [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_lane_udp_(retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|ack_jump_[0-9a-z]*_total|retx_hedged_total|inflight_evicted_total)' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
   local rx=""
