@@ -2786,11 +2786,12 @@ fn main() {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 65536);
     }
-    // worker threads: -threads N, else TOKIO_WORKER_THREADS, else 2 (one worker per core cost 3x the CPU per packet in the lab and fights WireGuard on small routers)
+    // worker threads: -threads N, else TOKIO_WORKER_THREADS, else 1: on the link one worker cost 15-17 us per received packet against 20-33 with two and 25-45 with one per core (S17), and it does not fight WireGuard
+    // for the cores of a small router; use 2 above about 500 Mbit or on a relay that serves several sites at once
     let args: Vec<String> = std::env::args().collect();
     let from_flag = args.iter().position(|a| a == "-threads").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
     let from_env = std::env::var("TOKIO_WORKER_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
-    let threads = from_flag.or(from_env).unwrap_or(2).max(1);
+    let threads = from_flag.or(from_env).unwrap_or(1).max(1);
     tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().expect("runtime").block_on(real_main());
 }
 
