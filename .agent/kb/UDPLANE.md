@@ -114,3 +114,25 @@ Tests: `tests/netns/udp_test.sh` (120,000/120,000, p50 1.7 ms, 0 out of order); 
 Not in this step: repair, FEC, congestion rule, header tag and ephemeral X25519, cookie, migration, MTU probing, IPv6, GRO, mixing with TCP lanes.
 
 Addendum (v0.0.38): `-lane-gso 1` falls back for good to plain `sendmmsg` when the kernel or socket answers EIO, EOPNOTSUPP, EINVAL or ENOPROTOOPT to a UDP_SEGMENT send (the same datagrams are retried without it), so the flag is safe on a router kernel without UDP_SEGMENT. `tests/netns/cpu_gate.sh` is the whole-host gate rehearsal (load alone, plain WireGuard, UDP lane, UDP lane + GSO, TCP lanes; core-seconds printed for every arm; a ratio is stated only when plain WireGuard minus the load alone is at least 10 core-seconds over the window, otherwise "too quiet to read"; on the router the ratio is the number).
+
+## 18. Router CPU gate, 0.0.38 on site-b (2026-11-07 22:38 and 22:56): FAIL at 2.4x
+
+Setup: site-b (MT7981B 2x A53, OpenWrt, kernel 6.12.112, aarch64 musl static build of 0.0.38), server on vps-a, WireGuard wgx1 through the lane or direct; `lab/router/router_gate.sh` / `router_gate_m.sh` (fixedrate.sh: iperf3 TCP CUBIC at 200 Mbit down and 30 Mbit up, 15 s, router busy from /proc/stat over both cores, 4 UDP lanes, `-threads 1`). Arms alternated A B C A B C A: A = plain WireGuard (control), B = UDP lane, C = UDP lane + `-lane-gso 1`. The 5G line moved between 57 and 200 Mbit from one minute to the next, so goodput is not comparable between arms; busy % per delivered Mbit is.
+
+| arm | down Mbit | router busy % | busy %/Mbit | tool share of one core | usr / sys / sirq % |
+|---|---|---|---|---|---|
+| A | 137 | 24.2 | 0.18 | - | 4.1 / 10.8 / 9.3 |
+| B | 76 | 56.8 | 0.75 | 42.6 | 8.7 / 34.0 / 14.1 |
+| C | 154 | 83.9 | 0.54 | 57.9 | 7.5 / 53.1 / 23.4 |
+| A | 57 | 12.4 | 0.22 | - | 3.5 / 4.9 / 4.0 |
+| B | 156 | 83.8 | 0.54 | 57.6 | 8.3 / 52.6 / 22.9 |
+| C | 156 | 84.7 | 0.54 | 58.1 | 7.9 / 53.4 / 23.3 |
+| A | 200 | 44.4 | 0.22 | - | 3.1 / 27.0 / 14.3 |
+| B (metrics pass) | 154 | 84.4 | 0.55 | 58.1 | 8.0 / 52.4 / 24.0 |
+| C (metrics pass) | 153 | 82.9 | 0.54 | 56.5 | 8.4 / 51.7 / 22.8 |
+
+The first B (76 Mbit, 0.75) was the line, not the lane: the same arm later read 156 and 154 at 0.54-0.55. Up (30 Mbit target, 6-23 Mbit delivered) is too small to read. Ratio to plain WireGuard: 0.54 / 0.22 = **2.4x** against the gate of 1.3: FAIL. GSO changes nothing on the router (C = B). Rehearsal on x86 (cpu_gate.sh, whole-host core-seconds) looked fine (B and C within 2.5 core-s of the load alone): the A53 is about 9x slower per packet than the x86 core (about 40 us per datagram of tool CPU against 4.4 us), and the x86 rehearsal cannot show that. Note on the rehearsal: three of five spikes of +1..3 cores in the x86 rehearsal landed on UDP-lane arms but one on the plain-WireGuard control, and none reproduced on a quiet host: host noise, not a lane problem.
+
+Tool counters over the whole metrics pass (15 s down + 15 s up, one client, 4 lanes), B / C: UDP datagrams received 242642 / 237316, sent 32534 / 32455, ack datagrams sent 3072 / 3065 (0.09 per data datagram sent: acks are not the cost), lost 293 / 192 (0.12 % / 0.08 %), summed srtt of 4 lanes 128 / 125 ms, late_dropped 0, udp_out_drop 0, delivered 241583 / 235930, wg_in 85512 / 80668, process CPU 11 s, write calls (sendmmsg) 21040 / 21834 = 1.55 / 1.49 datagrams per call on the router's mostly-ack send side. Router /proc/net/snmp Udp: InErrors, RcvbufErrors, SndbufErrors all 0 (absolute, since boot). There is no recvmmsg counter yet (to add in the next round).
+
+Reading: the cost is the structure, not drops or acks. At 154 Mbit the tool takes about 58 % of one of the two cores (about 29 % of the host) and sys goes from 27 % (plain WireGuard at 200 Mbit) to 52 % at 154 Mbit: each datagram is one UDP receive into user space plus one loopback send into the kernel's WireGuard, which plain WireGuard does not have. Decisions (reviewer, accepted): the quinn spike is cancelled (an AEAD per packet on top of the same kernel crossings cannot pass a gate this one failed); one bounded receive-path round next: `-lane-gso`-style `-lane-gro` (UDP_GRO on the lane and WireGuard-side sockets, recvmmsg with the UDP_GRO cmsg, segments split in user space), datagrams-per-recvmmsg and per-sendmmsg counters, no per-datagram allocation on the rx path; x86 first (process CPU per packet must drop there), then one router run A B C'. Read-out there: tool share (now 29 % of host at 154 Mbit) and sys (now 52 %). Bar: 1.3x long term; if the round lands at 1.6x or better (about 0.35 %/Mbit, about 280 Mbit ceiling on this router) the UDP lane is usable on site-b as a clear step over the TCP lanes (0.54 is 25 % below their 0.7); otherwise the choice for the maintainer is a stronger router or an in-kernel data path after v0.1. Repair (step 3) waits for this round.
