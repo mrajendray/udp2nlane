@@ -98,7 +98,7 @@ print('%.1f'%st.median(v) if v else 'NA')")
   pdelta $W/pd0.txt $W/pd1.txt
   echo "  tool own cpu seconds (utime+stime, server/client):"; [ -n "$SP" ] && for q in $SP $CP; do for c in $(pgrep -P $q) $q; do awk '{printf "    %s %.1f s\n",$2,($14+$15)/'$TCK'}' /proc/$c/stat 2>/dev/null; done; done
   [ -n "$SP" ] && { echo "  process ticks (utime stime) server/client:"; for q in $(pgrep -P $SP; echo $SP) $(pgrep -P $CP; echo $CP); do awk '{print "   ",$2,$14,$15}' /proc/$q/stat 2>/dev/null; done; }
-  [ -n "$SP" ] && { echo -n "  client tx counters (calls msgs datagrams): "; sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_udp_send(mmsg_calls|_messages|_datagrams)_total' | awk '{printf "%s ",$2}'; echo; }
+  [ -n "$SP" ] && { echo -n "  client tx counters (calls msgs datagrams): "; sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(udp_send(mmsg_calls|_messages|_datagrams)_total|lane_udp_inflight)' | awk '{printf "%s ",$2}'; echo; }
   [ -n "$SP" ] && sudo kill $SP $CP 2>/dev/null
 }
 echo "arm millicores delivered_Mbit loss% ping_p50_ms   (rate $RATE Mbit, $SECS s, $LANES lanes)"

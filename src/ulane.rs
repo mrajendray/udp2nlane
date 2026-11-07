@@ -56,6 +56,15 @@ pub struct UState {
     pub acked: AtomicU64, // datagrams the peer confirmed (judged 3 behind its largest ack)
     pub lost: AtomicU64,  // datagrams that were not in the peer's window when judged
     pub srtt_us_pub: AtomicU32,
+    inflight: Mutex<InFl>,        // step 3 (a): frames of the datagrams that are not yet judged, until the ack frees them
+    pub inflight_n: AtomicU32,    // datagrams in the store (gauge)
+    pub inflight_evicted: AtomicU64, // datagrams pushed out of a full store (never judged)
+}
+
+/// the inflight store: datagram (pn, number of frames) in send order, and the frames of all of them flat in the same order (one allocation-free push per frame)
+struct InFl {
+    ents: VecDeque<(u32, u16)>,
+    frames: VecDeque<Vec<u8>>,
 }
 
 impl UState {
@@ -80,6 +89,9 @@ impl UState {
             acked: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             srtt_us_pub: AtomicU32::new(0),
+            inflight: Mutex::new(InFl { ents: VecDeque::with_capacity(RING), frames: VecDeque::with_capacity(RING) }),
+            inflight_n: AtomicU32::new(0),
+            inflight_evicted: AtomicU64::new(0),
         }
     }
 
@@ -183,6 +195,27 @@ impl UState {
         }
         self.acked.fetch_add(ok, Relaxed);
         self.lost.fetch_add(bad, Relaxed);
+        // step 3 (a): everything judged (at least 3 behind the largest ack) leaves the store, acked or lost; its frame buffers go back to the pool
+        if to > 0 {
+            let mut g = self.inflight.lock().unwrap();
+            if g.ents.front().map_or(false, |e| e.0 <= to) {
+                let mut pool = l.fpool.lock().unwrap();
+                while let Some(&(p, n)) = g.ents.front() {
+                    if p > to {
+                        break;
+                    }
+                    g.ents.pop_front();
+                    for _ in 0..n {
+                        if let Some(fr) = g.frames.pop_front() {
+                            if pool.len() < 8192 {
+                                pool.push(fr);
+                            }
+                        }
+                    }
+                }
+                self.inflight_n.store(g.ents.len() as u32, Relaxed);
+            }
+        }
     }
 }
 
@@ -328,6 +361,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
     let mut last_batch = Instant::now() - Duration::from_secs(10);
     let gather = Duration::from_micros(s.cfg.gather_us);
     let mut done: Vec<Vec<u8>> = Vec::with_capacity(16);
+    let mut dgs: Vec<(u32, u16)> = Vec::with_capacity(BATCH);
     loop {
         // the first frame (the one that did not fit last time, or the next queued), or a timer
         let first: Option<Vec<u8>> = if let Some(c) = carry.take() {
@@ -406,6 +440,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         big.clear();
         sizes.clear();
         done.clear();
+        dgs.clear();
         let ack = u.take_ack(now);
         let t_batch = Instant::now();
         let mut next = Some(first);
@@ -451,6 +486,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 let _ = l.qlen.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
                 continue;
             }
+            let nb = done.len();
             big.extend_from_slice(&f0);
             done.push(f0);
             loop {
@@ -469,6 +505,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 done.push(f);
             }
             u.sent_ns[pn as usize % RING].store(now, Relaxed);
+            dgs.push((pn, (done.len() - nb) as u16));
             sizes.push(big.len() - start);
         }
         if sizes.is_empty() {
@@ -476,6 +513,32 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         }
         last_batch = Instant::now();
         u.eliciting_out.fetch_add(sizes.len() as u32, Relaxed);
+        let count = done.len();
+        {
+            // the store is filled BEFORE the datagrams leave, so an ack can never find its entry missing
+            let mut g = u.inflight.lock().unwrap();
+            for &(p, n) in dgs.iter() {
+                g.ents.push_back((p, n));
+            }
+            for fr in done.drain(..) {
+                g.frames.push_back(fr);
+            }
+            if g.ents.len() > RING {
+                let mut pool = l.fpool.lock().unwrap();
+                while g.ents.len() > RING {
+                    let (_, n) = g.ents.pop_front().unwrap();
+                    u.inflight_evicted.fetch_add(1, Relaxed);
+                    for _ in 0..n {
+                        if let Some(fr) = g.frames.pop_front() {
+                            if pool.len() < 8192 {
+                                pool.push(fr);
+                            }
+                        }
+                    }
+                }
+            }
+            u.inflight_n.store(g.ents.len() as u32, Relaxed);
+        }
         // one sendmmsg for the batch; a full socket buffer waits for writability, any other error drops the rest (a lost datagram is a lost datagram)
         let fd = tx.sock.as_raw_fd();
         let (mut sent, mut off) = (0usize, 0usize);
@@ -500,18 +563,11 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         }
         u.dg_tx.fetch_add(sizes.len() as u64, Relaxed);
         last_tx = Instant::now();
-        let count = done.len();
         l.qlen.fetch_sub(count, Relaxed);
         l.tx_pk.fetch_add(count as u64, Relaxed);
         l.wr.fetch_add(1, Relaxed);
         l.wb.fetch_add(big.len() as u64, Relaxed);
         l.room.notify_waiters();
-        let mut pool = l.fpool.lock().unwrap();
-        for fr in done.drain(..) {
-            if pool.len() < 8192 {
-                pool.push(fr);
-            }
-        }
     }
 }
 

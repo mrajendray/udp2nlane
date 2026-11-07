@@ -179,6 +179,8 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_lane_udp_acks_tx_total", "counter", "standalone ack datagrams sent", |u| u.acks_tx.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_acked_total", "counter", "datagrams the peer confirmed", |u| u.acked.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_lost_total", "counter", "datagrams missing from the peer's ack window when judged (never repaired in step 2)", |u| u.lost.load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_inflight", "gauge", "datagrams in the inflight store (sent, not yet judged)", |u| u.inflight_n.load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_inflight_evicted_total", "counter", "datagrams pushed out of a full inflight store before they were judged", |u| u.inflight_evicted.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_srtt_seconds", "gauge", "smoothed RTT of the ack path", |u| u.srtt_us_pub.load(Relaxed) as f64 / 1e6),
     ] {
         let mut any = false;
