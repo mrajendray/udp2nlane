@@ -157,8 +157,30 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
     o.head("udp2nlane_lane_transport", "gauge", "transport of the lane's current connection (tcp, ws, wss); proxied=1 when -behind-proxy is on");
     for (l, s) in ss {
         for ln in &s.lanes {
-            let t = ["tcp", "ws", "wss"].get(ln.transport.load(Relaxed) as usize).copied().unwrap_or("?");
+            let t = ["tcp", "ws", "wss", "udp"].get(ln.transport.load(Relaxed) as usize).copied().unwrap_or("?");
             let _ = writeln!(o.s, "udp2nlane_lane_transport{{{l},lane=\"{}\",transport=\"{t}\",proxied=\"{}\"}} {}", ln.idx, s.cfg.behind_proxy as u8, ln.alive.load(Relaxed) as u8);
+        }
+    }
+    // UDP lanes (.agent/kb/UDPLANE.md step 2): datagram counters, acknowledged / lost datagrams (judged from the peer's ack windows), the smoothed RTT of the ack path
+    for (name, typ, help, f) in [
+        ("udp2nlane_lane_udp_datagrams_tx_total", "counter", "datagrams sent on this UDP lane connection (acks and keepalives included)", (|u: &ulane::UState| u.dg_tx.load(Relaxed) as f64) as fn(&ulane::UState) -> f64),
+        ("udp2nlane_lane_udp_datagrams_rx_total", "counter", "datagrams received on this UDP lane connection", |u| u.dg_rx.load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_acks_tx_total", "counter", "standalone ack datagrams sent", |u| u.acks_tx.load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_acked_total", "counter", "datagrams the peer confirmed", |u| u.acked.load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_lost_total", "counter", "datagrams missing from the peer's ack window when judged (never repaired in step 2)", |u| u.lost.load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_srtt_seconds", "gauge", "smoothed RTT of the ack path", |u| u.srtt_us_pub.load(Relaxed) as f64 / 1e6),
+    ] {
+        let mut any = false;
+        for (l, s) in ss {
+            for ln in &s.lanes {
+                if let Some(u) = ln.ustate.lock().unwrap().as_ref() {
+                    if !any {
+                        o.head(name, typ, help);
+                        any = true;
+                    }
+                    let _ = writeln!(o.s, "{name}{{{l},lane=\"{}\"}} {}", ln.idx, num(f(u)));
+                }
+            }
         }
     }
     // relay

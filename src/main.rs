@@ -7,6 +7,7 @@
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
 mod metrics;
 mod tls;
+mod ulane;
 #[allow(dead_code)]
 mod ws;
 mod ratectl;
@@ -303,6 +304,9 @@ struct Cfg {
     transport: String,   // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
     probe_s: u64,        // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
     behind_proxy: bool,  // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
+    lane_gso: bool,      // -lane-gso 1: UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
+    listen_udp: String,  // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
+    connect_udp: String, // -connect-udp HOST:PORT (client): every lane is a UDP lane
     listen_wss: String,  // -listen-wss ADDR (server): lanes over WebSocket inside TLS (rustls); -tls-cert/-tls-key or a self-signed certificate next to the key file, pin printed
     connect_wss: String, // -connect-wss HOST:PORT (client): lanes over wss; needs -tls-pin HEX or -tls-ca FILE
     tls_cert: Option<String>,
@@ -373,7 +377,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -388,6 +392,9 @@ fn parse(args: &[String]) -> Cfg {
             "transport" => c.transport = v,
             "probe-s" => c.probe_s = v.parse().unwrap_or(60).max(1),
             "behind-proxy" => c.behind_proxy = v != "0",
+            "lane-gso" => c.lane_gso = v != "0",
+            "listen-udp" => c.listen_udp = v,
+            "connect-udp" => c.connect_udp = v,
             "listen-wss" => c.listen_wss = v,
             "connect-wss" => c.connect_wss = v,
             "tls-cert" => c.tls_cert = Some(v),
@@ -485,6 +492,9 @@ fn parse(args: &[String]) -> Cfg {
     }
     if !c.intake.is_zero() && !udp_set {
         c.udpbuf = 4 << 20; // the kernel buffer no longer holds a standing queue
+    }
+    if std::env::var_os("U2N_TEST_UDP").is_some() && c.connect_udp.is_empty() && !c.connect.is_empty() {
+        c.connect_udp = std::mem::take(&mut c.connect); // test hook (tests/netns/faults.sh over UDP lanes): -connect HOST:PORT is a UDP lane address
     }
     if std::env::var_os("U2N_TEST_WS").is_some() && c.connect_ws.is_empty() && !c.connect.is_empty() {
         c.connect_ws = std::mem::take(&mut c.connect); // test hook, see run_server
@@ -638,6 +648,7 @@ struct Lane {
     rx_pk: AtomicU64,
     full: AtomicU64,
     reconnects: AtomicU64,
+    ustate: Mutex<Option<Arc<ulane::UState>>>, // UDP lane: the state of the current connection (metrics)
     wsx: AtomicU64,      // bytes the ws/wss framing added to what the writer wrote (message headers, masks, pings, pongs), this connection
     transport: AtomicU8, // 0 tcp, 1 ws, 2 wss: the transport of the lane's current connection
     dr_ewma: AtomicU64,   // smoothed tcpi_delivery_rate (bytes/s): the lane's real share, which -queue-ms / -lowat-ms size against
@@ -651,7 +662,7 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), transport: AtomicU8::new(0), wsx: AtomicU64::new(0), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), transport: AtomicU8::new(0), wsx: AtomicU64::new(0), ustate: Mutex::new(None), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
     }
 }
 
@@ -2113,6 +2124,44 @@ fn now_ns() -> i64 {
 /// lane reader: reads straight into one big buffer and parses the frames in place (no BufReader copy, no read_exact per header/payload).
 /// -rcvlowat: while the lane carries a lot, SO_RCVLOWAT is raised to about 2 ms of data (at most the flag's value) so one wake-up brings a full read;
 /// the read has a 10 ms timeout while the mark is raised, and the mark falls back to 1 when the lane goes quiet, so a lone small frame waits at most 10 ms.
+/// parse and deliver every complete frame in buf[start..end] (the one in-place loop shared by the stream reader and the UDP lane); returns the new start, or None if the session is gone
+async fn consume_frames(s: &Session, l: &Lane, buf: &[u8], mut start: usize, end: usize) -> Option<usize> {
+    loop {
+        if end - start < HDR {
+            break;
+        }
+        let mut h = [0u8; HDR];
+        h.copy_from_slice(&buf[start..start + HDR]);
+        let (fast, has_chan, n, seq) = parse_header(&h);
+        let hl = HDR + has_chan as usize;
+        if end - start < hl + n {
+            break;
+        }
+        let chan = if has_chan { buf[start + HDR] } else { 0 };
+        let body = start + hl;
+        l.rx_pk.fetch_add(1, Relaxed);
+        if fast {
+            s.fast_rx.fetch_add(1, Relaxed);
+            s.last_rx.store(now_ns(), Relaxed);
+            if chan == 0 {
+                s.deliver(&buf[body..body + n]); // no sequence number: bypasses the reorder buffer
+            } else {
+                s.deliver_chan(chan, &buf[body..body + n]);
+            }
+            start += hl + n;
+        } else {
+            let mut p = Vec::with_capacity(n + 1);
+            p.extend_from_slice(&buf[body..body + n]);
+            p.push(chan); // the channel rides along as the last byte through the reorder buffer
+            start += hl + n;
+            if s.rtx.send(Msg::Data(seq, p)).await.is_err() {
+                return None;
+            }
+        }
+    }
+    Some(start)
+}
+
 async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
     const BUF: usize = 256 << 10;
     const MAXFRAME: usize = HDR + 1 + 16383;
@@ -2123,38 +2172,9 @@ async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
     let set_lowat = |l: &Lane, v: i32| setsockopt_int(l.fd.load(Relaxed), libc::SOL_SOCKET, libc::SO_RCVLOWAT, v);
     loop {
         // every complete frame in the buffer
-        loop {
-            if end - start < HDR {
-                break;
-            }
-            let mut h = [0u8; HDR];
-            h.copy_from_slice(&buf[start..start + HDR]);
-            let (fast, has_chan, n, seq) = parse_header(&h);
-            let hl = HDR + has_chan as usize;
-            if end - start < hl + n {
-                break;
-            }
-            let chan = if has_chan { buf[start + HDR] } else { 0 };
-            let body = start + hl;
-            l.rx_pk.fetch_add(1, Relaxed);
-            if fast {
-                s.fast_rx.fetch_add(1, Relaxed);
-                s.last_rx.store(now_ns(), Relaxed);
-                if chan == 0 {
-                    s.deliver(&buf[body..body + n]); // no sequence number: bypasses the reorder buffer
-                } else {
-                    s.deliver_chan(chan, &buf[body..body + n]);
-                }
-                start += hl + n;
-            } else {
-                let mut p = Vec::with_capacity(n + 1);
-                p.extend_from_slice(&buf[body..body + n]);
-                p.push(chan); // the channel rides along as the last byte through the reorder buffer
-                start += hl + n;
-                if s.rtx.send(Msg::Data(seq, p)).await.is_err() {
-                    return;
-                }
-            }
+        match consume_frames(&s, &l, &buf, start, end).await {
+            Some(x) => start = x,
+            None => return,
         }
         if start == end {
             start = 0;
@@ -2453,10 +2473,45 @@ async fn dial(cfg: &Cfg, target: &str) -> std::io::Result<TcpStream> {
 }
 
 /// the client side of U2N4 on any byte stream; returns the server's epoch
-async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg, s: &Session, sid: &[u8; 8], idx: usize, r: &mut R, w: &mut W) -> std::io::Result<u64> {
-    let (Some(sk), Some(server_pub)) = (cfg.ident.as_ref(), cfg.server_pub.as_ref()) else {
+/// the client's signed message for `challenge`: (hs bytes, cnonce, own public key)
+fn client_auth_msg(cfg: &Cfg, challenge: &[u8; 32], sid: &[u8; 8], idx: usize, n: usize) -> std::io::Result<(Vec<u8>, [u8; 16], PubKey)> {
+    let Some(sk) = cfg.ident.as_ref() else {
         return Err(std::io::Error::other("no key"));
     };
+    let mut cnonce = [0u8; 16];
+    getrandom::getrandom(&mut cnonce).unwrap();
+    let pk: PubKey = sk.verifying_key().to_bytes();
+    let (idx8, n8) = (idx as u8, n as u8);
+    let sig = sk.sign(&hs_msg_client(challenge, &pk, sid, idx8, n8, &cnonce));
+    let mut hs = Vec::with_capacity(CLI_HS);
+    hs.extend_from_slice(&pk);
+    hs.extend_from_slice(sid);
+    hs.push(idx8);
+    hs.push(n8);
+    hs.extend_from_slice(&cnonce);
+    hs.extend_from_slice(&sig.to_bytes());
+    Ok((hs, cnonce, pk))
+}
+
+/// check the server's answer: ok flag, epoch, and its signature over the transcript (proves it holds the private key of -server-key); returns the epoch
+#[allow(clippy::too_many_arguments)]
+fn client_check_ack(cfg: &Cfg, ack: &[u8; SRV_ACK], challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8; 8], idx: usize, n: usize) -> std::io::Result<u64> {
+    let Some(server_pub) = cfg.server_pub.as_ref() else {
+        return Err(std::io::Error::other("no key"));
+    };
+    if ack[0] != 1 {
+        return Err(std::io::Error::other("rejected"));
+    }
+    let epoch = u64::from_le_bytes(ack[1..9].try_into().unwrap());
+    let sig = Signature::from_slice(&ack[9..]).map_err(|_| std::io::Error::other("bad server signature"))?;
+    let vk = VerifyingKey::from_bytes(server_pub).map_err(|_| std::io::Error::other("bad server key"))?;
+    if vk.verify(&hs_msg_server(challenge, cnonce, pk, sid, idx as u8, n as u8, epoch), &sig).is_err() {
+        return Err(std::io::Error::other("server identity does not match -server-key"));
+    }
+    Ok(epoch)
+}
+
+async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg, s: &Session, sid: &[u8; 8], idx: usize, r: &mut R, w: &mut W) -> std::io::Result<u64> {
     // server -> client: magic + a fresh challenge
     let mut ch = [0u8; CH_LEN];
     timeout(step(cfg), r.read_exact(&mut ch)).await??;
@@ -2465,36 +2520,18 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg
     }
     let mut challenge = [0u8; 32];
     challenge.copy_from_slice(&ch[4..]);
-    let mut cnonce = [0u8; 16];
-    getrandom::getrandom(&mut cnonce).unwrap();
-    let pk: PubKey = sk.verifying_key().to_bytes();
-    let (idx8, n8) = (idx as u8, s.lanes.len() as u8);
-    let sig = sk.sign(&hs_msg_client(&challenge, &pk, sid, idx8, n8, &cnonce));
-    let mut hs = Vec::with_capacity(CLI_HS);
-    hs.extend_from_slice(&pk);
-    hs.extend_from_slice(sid);
-    hs.push(idx8);
-    hs.push(n8);
-    hs.extend_from_slice(&cnonce);
-    hs.extend_from_slice(&sig.to_bytes());
+    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, idx, s.lanes.len())?;
     timeout(step(cfg), w.write_all(&hs)).await??;
     let mut ack = [0u8; SRV_ACK];
     timeout(step(cfg), r.read_exact(&mut ack)).await??;
-    if ack[0] != 1 {
-        return Err(std::io::Error::other("rejected"));
-    }
-    let epoch = u64::from_le_bytes(ack[1..9].try_into().unwrap());
-    // the server proves it holds the private key of the public key we were given
-    let sig = Signature::from_slice(&ack[9..]).map_err(|_| std::io::Error::other("bad server signature"))?;
-    let vk = VerifyingKey::from_bytes(server_pub).map_err(|_| std::io::Error::other("bad server key"))?;
-    if vk.verify(&hs_msg_server(&challenge, &cnonce, &pk, sid, idx8, n8, epoch), &sig).is_err() {
-        return Err(std::io::Error::other("server identity does not match -server-key"));
-    }
-    Ok(epoch)
+    client_check_ack(cfg, &ack, &challenge, &cnonce, &pk, sid, idx, s.lanes.len())
 }
 
 /// one connection of a client lane: connect (tcp or ws), handshake, run until it ends. Err = it never got to run.
 async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8; 8], level: u8) -> std::io::Result<()> {
+    if !cfg.connect_udp.is_empty() {
+        return ulane::client_lane_once(cfg, s, l, sid).await;
+    }
     if level == 2 {
         let c = dial(cfg, &cfg.connect_wss).await?;
         let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
@@ -2578,7 +2615,7 @@ impl Fb {
 }
 
 fn tname(level: u8) -> &'static str {
-    ["tcp", "ws", "wss"].get(level as usize).copied().unwrap_or("?")
+    ["tcp", "ws", "wss", "udp"].get(level as usize).copied().unwrap_or("?")
 }
 
 /// one probe of transport `level`: connect, (TLS), upgrade, and read the server's challenge; nothing is sent after that, so no lane is taken over
@@ -2926,6 +2963,12 @@ async fn run_server(cfg: Cfg) {
         ws_accept_loop(ln, cfg.clone(), sessions.clone(), relay.clone(), fwd).await;
         return;
     }
+    let listen_udp = if std::env::var_os("U2N_TEST_UDP").is_some() && cfg.listen_udp.is_empty() { cfg.listen.clone() } else { cfg.listen_udp.clone() }; // test hook: UDP lanes also on the -listen address
+    if !listen_udp.is_empty() {
+        let us = UdpSocket::bind(&listen_udp).await.expect("listen-udp");
+        set_udp_bufs(&us, cfg.udpbuf.max(8 << 20));
+        tokio::spawn(ulane::serve(Arc::new(us), cfg.clone(), sessions.clone(), relay.clone(), fwd));
+    }
     if !cfg.listen_wss.is_empty() {
         let key_file = cfg.key_file.clone().unwrap_or_default();
         let (tcfg, pin) = match tls::server_config(cfg.tls_cert.as_deref(), cfg.tls_key.as_deref(), &key_file) {
@@ -3014,22 +3057,18 @@ async fn ws_accept_loop(wl: TcpListener, cfg: Cfg, sessions: Arc<tokio::sync::Mu
 
 /// one accepted connection on any transport, after the transport is ready (tcp: right away; ws: upgraded): the U2N4 handshake, session lookup/creation, then the lane
 #[allow(clippy::too_many_arguments)]
-async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: Option<Arc<Relay>>, fwd: SocketAddr, mut r: R, mut w: W, fd: i32, lport: u64, peer_src: String, wsh: Option<WsHooks>, base: u64, transport: u8) {
-    let Some(sk) = cfg.ident.clone() else {
-        return;
-    };
-    let mut challenge = [0u8; 32];
-    getrandom::getrandom(&mut challenge).unwrap();
-    let mut ch = [0u8; CH_LEN];
-    ch[..4].copy_from_slice(MAGIC4);
-    ch[4..].copy_from_slice(&challenge);
-    if w.write_all(&ch).await.is_err() {
-        return;
-    }
-    let mut hs = [0u8; CLI_HS];
-    if !matches!(timeout(Duration::from_secs(10), r.read_exact(&mut hs)).await, Ok(Ok(_))) {
-        return;
-    }
+/// what the transport-independent part of the server handshake produces
+struct Authed {
+    s: Arc<Session>,
+    pk: PubKey,
+    sid: [u8; 8],
+    idx: usize,
+    n: usize,
+    cnonce: [u8; 16],
+}
+
+/// the server side of U2N4 that does not depend on the transport: parse the client message, check that its public key is listed and its signature over `challenge` verifies, find or create the session
+async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: &Option<Arc<Relay>>, fwd: SocketAddr, hs: &[u8; CLI_HS], challenge: &[u8; 32], peer_src: &str) -> Option<Authed> {
     let mut pk: PubKey = [0u8; 32];
     pk.copy_from_slice(&hs[..32]);
     let mut sid = [0u8; 8];
@@ -3038,25 +3077,25 @@ async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessi
     let mut cnonce = [0u8; 16];
     cnonce.copy_from_slice(&hs[42..58]);
     if n == 0 || n > 64 || idx >= n {
-        return;
+        return None;
     }
     // who is this? only a public key listed in the peers file gets in; then the signature must verify
     let Some(relay_ref) = relay.as_ref() else {
-        return; // no -peers: nobody is allowed
+        return None; // no -peers: nobody is allowed
     };
     relay_ref.refresh();
     let table = relay_ref.snapshot();
     let Some(site) = table.sites.get(&pk) else {
-        return; // unknown public key
+        return None; // unknown public key
     };
     let Ok(vk) = VerifyingKey::from_bytes(&pk) else {
-        return;
+        return None;
     };
     let Ok(sig) = Signature::from_slice(&hs[58..]) else {
-        return;
+        return None;
     };
     if vk.verify(&hs_msg_client(&challenge, &pk, &sid, idx as u8, n as u8, &cnonce), &sig).is_err() {
-        return;
+        return None;
     }
     let key_id = pk;
     // lookup and creation under one lock, so lanes that connect at the same moment share one session
@@ -3065,17 +3104,17 @@ async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessi
         match map.get(&sid).cloned() {
             Some(s) => {
                 if s.site.get() != Some(&key_id) {
-                    return; // a lane of another client's key cannot join this session
+                    return None; // a lane of another client's key cannot join this session
                 }
                 s
             }
             None => {
                 let udp = match UdpSocket::bind("127.0.0.1:0").await {
                     Ok(u) => u,
-                    Err(_) => return,
+                    Err(_) => return None,
                 };
                 if udp.connect(fwd).await.is_err() {
-                    return;
+                    return None;
                 }
                 set_udp_bufs(&udp, cfg.udpbuf);
                 // relay mode: the site's own bucket and CoDel target
@@ -3091,10 +3130,10 @@ async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessi
                 }
                 let s = Session::new(&cfg_s, n, Arc::new(udp), true);
                 let _ = s.site.set(key_id);
-                *s.src.lock().unwrap() = peer_src.clone();
-                if let Some(r) = &relay {
+                *s.src.lock().unwrap() = peer_src.to_string();
+                if let Some(r) = relay {
                     let _ = s.relay.set(r.clone());
-                    r.sites_pub.lock().unwrap().insert(key_id, peer_src.clone());
+                    r.sites_pub.lock().unwrap().insert(key_id, peer_src.to_string());
                     let old = r.current.lock().unwrap().insert(key_id, s.clone());
                     if let Some(o) = old {
                         // the newest authenticated session of a key id serves its site: a restarted client, or (if a key leaked) a takeover
@@ -3134,20 +3173,48 @@ async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessi
             }
         }
     };
-    set_pacing(&cfg, fd, n);
     if idx >= s.lanes.len() {
-        return;
+        return None;
     }
-    // answer: ok + epoch + a signature over the transcript (proves the server key to the client)
-    let epoch = s.epoch_mine;
-    let sig = sk.sign(&hs_msg_server(&challenge, &cnonce, &pk, &sid, idx as u8, n as u8, epoch));
+    Some(Authed { s, pk, sid, idx, n, cnonce })
+}
+
+/// the server's answer: ok + epoch + a signature over the transcript (proves the server key to the client)
+fn server_ack(sk: &SigningKey, a: &Authed, challenge: &[u8; 32]) -> Vec<u8> {
+    let epoch = a.s.epoch_mine;
+    let sig = sk.sign(&hs_msg_server(challenge, &a.cnonce, &a.pk, &a.sid, a.idx as u8, a.n as u8, epoch));
     let mut ack = Vec::with_capacity(SRV_ACK);
     ack.push(1);
     ack.extend_from_slice(&epoch.to_le_bytes());
     ack.extend_from_slice(&sig.to_bytes());
+    ack
+}
+
+async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: Option<Arc<Relay>>, fwd: SocketAddr, mut r: R, mut w: W, fd: i32, lport: u64, peer_src: String, wsh: Option<WsHooks>, base: u64, transport: u8) {
+    let Some(sk) = cfg.ident.clone() else {
+        return;
+    };
+    let mut challenge = [0u8; 32];
+    getrandom::getrandom(&mut challenge).unwrap();
+    let mut ch = [0u8; CH_LEN];
+    ch[..4].copy_from_slice(MAGIC4);
+    ch[4..].copy_from_slice(&challenge);
+    if w.write_all(&ch).await.is_err() {
+        return;
+    }
+    let mut hs = [0u8; CLI_HS];
+    if !matches!(timeout(Duration::from_secs(10), r.read_exact(&mut hs)).await, Ok(Ok(_))) {
+        return;
+    }
+    let Some(a) = auth_session(&cfg, &sessions, &relay, fwd, &hs, &challenge, &peer_src).await else {
+        return;
+    };
+    set_pacing(&cfg, fd, a.n);
+    let ack = server_ack(&sk, &a, &challenge);
     if w.write_all(&ack).await.is_err() {
         return;
     }
+    let (s, idx) = (a.s, a.idx);
     let l = s.lanes[idx].clone();
     l.reconnects.fetch_add(1, Relaxed);
     l.transport.store(transport, Relaxed);
@@ -3273,8 +3340,8 @@ async fn real_main() {
         std::process::exit(2);
     }
     if args[1] == "client" {
-        if cfg.connect.is_empty() && cfg.connect_ws.is_empty() && cfg.connect_wss.is_empty() {
-            eprintln!("client needs -connect (or -connect-ws, -connect-wss)");
+        if cfg.connect.is_empty() && cfg.connect_ws.is_empty() && cfg.connect_wss.is_empty() && cfg.connect_udp.is_empty() {
+            eprintln!("client needs -connect (or -connect-ws, -connect-wss, -connect-udp)");
             std::process::exit(2);
         }
         if !cfg.connect_wss.is_empty() {

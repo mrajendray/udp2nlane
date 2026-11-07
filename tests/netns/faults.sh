@@ -3,6 +3,10 @@
 # needs sudo (netns), gcc (the traffic generator tests/netns/blast.c) and the scripts of this directory (copied to /tmp/u2nbench).
 BIN=$(readlink -f "$1"); [ -x "$BIN" ] || { echo "usage: faults.sh BIN"; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd); W=/tmp/u2nbench; mkdir -p $W
+if [ "$FAULT_TRANSPORT" = udp ]; then
+  # UDP lanes (step 2: no repair, so tests that expect lossless recovery are NOT expected to pass): the plain -listen / -connect flags speak UDP when U2N_TEST_UDP is set
+  printf '#!/bin/sh\nU2N_TEST_UDP=1 exec %s "$@"\n' "$BIN" > $W/ws-wrap.sh; chmod +x $W/ws-wrap.sh; WRAP=$W/ws-wrap.sh
+fi
 if [ "$FAULT_TRANSPORT" = ws ]; then
   # all nine tests over WebSocket lanes: the plain -listen / -connect flags of the scripts speak ws when U2N_TEST_WS is set (sudo drops env, so a wrapper sets it)
   printf '#!/bin/sh\nU2N_TEST_WS=1 exec %s "$@"\n' "$BIN" > $W/ws-wrap.sh; chmod +x $W/ws-wrap.sh; WRAP=$W/ws-wrap.sh
@@ -11,7 +15,7 @@ cp -f $HERE/*.sh $HERE/*.py $W/ 2>/dev/null; chmod +x $W/*.sh
 $HERE/keys_setup.sh $BIN || { echo "FAIL key setup"; exit 2; }
 [ -x $W/blast ] || gcc -O2 -o $W/blast $HERE/blast.c || { echo "FAIL build blast"; exit 2; }
 [ -x $W/ns_up.sh ] || { echo "FAIL missing ns_up.sh (netns bring-up) in $W"; exit 2; }
-[ -n "$WRAP" ] && BIN=$WRAP && echo "(all tests over ws lanes)"
+[ -n "$WRAP" ] && BIN=$WRAP && echo "(all tests over $FAULT_TRANSPORT lanes)"
 fail=0
 chk() { # name ok detail
   if [ "$2" = 1 ]; then echo "PASS $1: $3"; else echo "FAIL $1: $3"; fail=1; fi; }
@@ -24,7 +28,11 @@ timeout 150 $W/ns_blackhole.sh $BIN > $W/bh.out 2>&1; r=$(grep -o 'RESULT: recei
 chk "2 black hole of one lane" $([ "${r:-0}" -ge 517400 ] && echo 1 || echo 0) "received ${r:-?}/520000 (>= 99.5%)"
 
 o=$(XF="" timeout 90 $W/restart_only.sh $BIN 2>&1); r=$(echo "$o" | grep -o 'sink: received [0-9]*' | grep -o '[0-9]*$')
-chk "3 server restart under load" $([ "${r:-0}" -ge 68900 ] && echo 1 || echo 0) "received ${r:-?}/70016 (>= 98%)"
+if [ "$FAULT_TRANSPORT" = udp ]; then
+  chk "3 server restart under load" $([ "${r:-0}" -ge 66500 ] && echo 1 || echo 0) "received ${r:-?}/70016 (>= 95%: UDP lanes have no repair, the restart downtime is lost)"
+else
+  chk "3 server restart under load" $([ "${r:-0}" -ge 68900 ] && echo 1 || echo 0) "received ${r:-?}/70016 (>= 98%)"
+fi
 
 o=$(timeout 90 $W/client_restart.sh $BIN 2>&1); r=$(echo "$o" | grep -o 'sink: received [0-9]*' | grep -o '[0-9]*$')
 chk "4 client restart under load" $([ "${r:-0}" -ge 66500 ] && echo 1 || echo 0) "received ${r:-?}/70013 (>= 95%: 0.5 s of downtime is lost by design)"
