@@ -153,3 +153,15 @@ site-c VM CPU (2 vCPUs, VM-wide average): recipe 32-56% on uploads, 51-66% on do
 
 Reading: the reference recipe passes p50 everywhere (23-27 ms, the 25 ms goal at 1 stream; 26-27 at 8 streams) and >= 440 Mbit, and p95 in
 most cells off-peak; a single stream gets 460-486 Mbit where per-flow lanes give 275-457. Small ping 17-19 ms. Peak-hour numbers: pending.
+
+### 8c. ws lanes against wstunnel (W1, 2026-11-07 15:33-16:08, site-a <-> vps-a, 0.0.35, reference recipe + `-rate-total 520`, WireGuard + iperf3 cubic, 15 s x 3, medians)
+Order R-tcp | R-ws | wstunnel (4 per-flow lanes, 4 MB buffers) | R-ws | R-tcp. Mbit/s, 1 stream up/down and 8 streams up/down; full-size ping p50/p95 ms with 8 streams; tool CPU per WireGuard packet (us, site-a / vps-a, tx+rx on the wgt interfaces).
+| arm | 1 up | 1 down | 8 up | 8 down | ping 8 up | ping 8 down | CPU us/pkt (8 up) |
+|---|---|---|---|---|---|---|---|
+| R-tcp (1st / 2nd) | 419 / 412 | 483 / 477 | 394 / 411 | 483 / 481 | 31/84, 34/91 | 27/65, 28/73 | 4.7 / 13.1, 4.5 / 12.6 |
+| R-ws (1st / 2nd) | 433 / 449 | 482 / 480 | 425 / 455 | 477 / 479 | 31/76, 54/91 | 28/81, 28/61 | 4.8 / 12.8, 3.9 / 11.6 |
+| wstunnel | 50 | 478 | 119 | 487 | 514/1275 | 198/336 | 9.0 / 9.0 |
+ws lanes are as fast and as cheap per packet as tcp lanes; wstunnel upload collapses on this link (loss) and its loaded ping is 7-30 times higher. Per-packet CPU of wstunnel is not lower (6-9 us at site-a, 7-23 on vps-a against 4-6 and 10-14).
+Framing overhead of ws (client to server, masked, 20 kpps, 4 lanes, loopback): 1.41 bytes per data frame = 0.10% with 1380-byte payloads, 1.54 bytes = 0.75% with 200-byte payloads (many frames share one message; the server direction has no mask, 4 bytes less per message).
+Reference from FINDINGS: wstunnel 4 lanes 492 / 485 at about 220 ms loaded ping; today's download matches, the upload does not. wss against wstunnel's TLS mode follows.
+
