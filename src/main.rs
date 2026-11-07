@@ -299,6 +299,8 @@ struct Cfg {
     connect: String,
     forward: String,
     lanes: usize,
+    rcvlowat: usize,                   // -rcvlowat BYTES: ceiling of the adaptive SO_RCVLOWAT on lane sockets (0 = off): one wake-up brings up to ~2 ms of data instead of one segment
+    udp_gso: bool,                     // -udp-gso 1: equal-sized datagrams towards the local UDP socket go out with UDP_SEGMENT (one skb per run)
     metrics: Option<String>,           // -metrics ADDR: Prometheus text over HTTP (v0.0.28)
     key_file: Option<String>,          // -key-file PATH: this end's private key (base64 seed; `udp2nlane genkey`)
     server_key: Option<String>,        // client: -server-key PUBLIC: the server's public key; a server that cannot sign with it is refused
@@ -306,7 +308,7 @@ struct Cfg {
     ident: Option<Arc<SigningKey>>,    // loaded from key_file at start
     server_pub: Option<PubKey>,
     device_forward: Option<String>,    // client: -device-forward ADDR: where the frames of dynamic channels go (the site's WireGuard)
-    listen_chans: Vec<(u8, u16)>,      // client: -listen-chan K:PORT (repeatable): channel K on local UDP port PORT
+    listen_chans: Vec<(u8, u16, Option<SocketAddr>)>, // client: -listen-chan K:PORT[:HOST:WGPORT] (repeatable): channel K on local UDP port PORT; the optional address is where the site's WireGuard listens (frames go there from the start, so a WireGuard that never sends first still receives)
     cc: String,
     lowat: i32,
     sndbuf: usize,
@@ -357,7 +359,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -370,19 +372,29 @@ fn parse(args: &[String]) -> Cfg {
             "connect" => c.connect = v,
             "forward" => c.forward = v,
             "lanes" => c.lanes = v.parse().unwrap_or(8),
+            "rcvlowat" => c.rcvlowat = v.parse().unwrap_or(0),
+            "udp-gso" => c.udp_gso = v == "1",
             "metrics" => c.metrics = Some(v),
             "threads" => {} // read before the runtime starts (main)
             "device-forward" => c.device_forward = Some(v),
             "key-file" => c.key_file = Some(v),
             "server-key" => c.server_key = Some(v),
             "peers" => c.peers = Some(v),
-            "listen-chan" => match v.split_once(':').and_then(|(k, p)| Some((k.parse::<u8>().ok()?, p.parse::<u16>().ok()?))) {
-                Some((k, p)) if k != 0 => c.listen_chans.push((k, p)),
-                _ => {
-                    eprintln!("-listen-chan K:PORT (K = 1..255)");
-                    std::process::exit(2);
+            "listen-chan" => {
+                let p: Vec<&str> = v.split(':').collect();
+                let parsed = match p.as_slice() {
+                    [k, port] => k.parse::<u8>().ok().zip(port.parse::<u16>().ok()).map(|(k, port)| (k, port, None)),
+                    [k, port, host, wg] => k.parse::<u8>().ok().zip(port.parse::<u16>().ok()).zip(format!("{host}:{wg}").parse::<SocketAddr>().ok()).map(|((k, port), a)| (k, port, Some(a))),
+                    _ => None,
+                };
+                match parsed {
+                    Some((k, port, a)) if k != 0 => c.listen_chans.push((k, port, a)),
+                    _ => {
+                        eprintln!("-listen-chan K:PORT[:HOST:WGPORT] (K = 1..255, HOST an IP address)");
+                        std::process::exit(2);
+                    }
                 }
-            },
+            }
             "cc" => c.cc = v,
             "lowat" => c.lowat = v.parse().unwrap_or(65536),
             "sndbuf" => c.sndbuf = v.parse().unwrap_or(0),
@@ -760,6 +772,7 @@ struct Session {
     site: std::sync::OnceLock<PubKey>, // server: the public key this session's first lane authenticated with
     chan_drop: AtomicU64, // frames for a channel this build does not serve (channel != 0)
     udp_out_drop: AtomicU64, // datagrams the local UDP socket refused on delivery
+    gso_off: AtomicBool,     // -udp-gso: set when the kernel refused a GSO send (the plain sendmmsg path takes over)
     max_rtt_us: AtomicU64, // largest live lane RTT (-rtt-auto)
     ub_cur: AtomicUsize,   // kernel UDP buffer applied by -udpbuf-ms
     fast_tx: AtomicU64,
@@ -788,7 +801,7 @@ impl Session {
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
             cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
-            seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
+            seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), gso_off: AtomicBool::new(false), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
             last_rx: AtomicI64::new(now_ns()),
@@ -1674,7 +1687,81 @@ impl Session {
         }
     }
 
+    /// -udp-gso: runs of equal-sized datagrams (each stored as `datagram ++ [channel]`) go out as ONE message with a UDP_SEGMENT control message, the kernel
+    /// splits them (on loopback and on NICs with UDP GSO this is one skb instead of one per datagram). Returns false if it could not be used.
+    fn send_many_gso(&self, out: &[Vec<u8>]) -> bool {
+        const SOL_UDP: i32 = 17;
+        const UDP_SEGMENT: i32 = 103;
+        let fd = self.udp.as_raw_fd();
+        let peer = *self.peer.lock().unwrap();
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut named = false;
+        if !self.connected {
+            match peer {
+                Some(SocketAddr::V4(v4)) => {
+                    sa.sin_family = libc::AF_INET as u16;
+                    sa.sin_port = v4.port().to_be();
+                    sa.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+                    named = true;
+                }
+                _ => return false,
+            }
+        }
+        // runs of equal length, at most 64 segments and 60,000 bytes
+        let mut runs: Vec<(usize, usize)> = Vec::new(); // (first index, count)
+        let mut i = 0;
+        while i < out.len() {
+            let len = out[i].len() - 1;
+            let mut j = i + 1;
+            while j < out.len() && out[j].len() - 1 == len && j - i < 64 && (j - i + 1) * len <= 60_000 {
+                j += 1;
+            }
+            runs.push((i, j - i));
+            i = j;
+        }
+        let mut iov: Vec<libc::iovec> = out.iter().map(|p| libc::iovec { iov_base: p.as_ptr() as *mut libc::c_void, iov_len: p.len() - 1 }).collect();
+        let space = unsafe { libc::CMSG_SPACE(2) } as usize;
+        let mut ctrl: Vec<u64> = vec![0u64; (space / 8 + 1) * runs.len()];
+        let words = space / 8 + 1;
+        let mut msgs: Vec<libc::mmsghdr> = Vec::with_capacity(runs.len());
+        for (k, &(first, count)) in runs.iter().enumerate() {
+            let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
+            h.msg_iov = &mut iov[first] as *mut libc::iovec;
+            h.msg_iovlen = count as _;
+            if named {
+                h.msg_name = &mut sa as *mut libc::sockaddr_in as *mut libc::c_void;
+                h.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as u32;
+            }
+            if count > 1 {
+                h.msg_control = ctrl[k * words..].as_mut_ptr() as *mut libc::c_void;
+                h.msg_controllen = space as _;
+                unsafe {
+                    let cm = libc::CMSG_FIRSTHDR(&h);
+                    (*cm).cmsg_level = SOL_UDP;
+                    (*cm).cmsg_type = UDP_SEGMENT;
+                    (*cm).cmsg_len = libc::CMSG_LEN(2) as _;
+                    *(libc::CMSG_DATA(cm) as *mut u16) = (out[first].len() - 1) as u16;
+                }
+            }
+            msgs.push(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
+        }
+        let r = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), msgs.len() as _, libc::MSG_DONTWAIT as _) };
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)) {
+                self.gso_off.store(true, Relaxed); // this kernel/socket cannot do it
+            }
+            return false;
+        }
+        let sent: usize = runs.iter().take(r as usize).map(|&(_, c)| c).sum();
+        self.delivered.fetch_add(sent as u64, Relaxed);
+        true
+    }
+
     fn send_many(&self, out: &[Vec<u8>]) {
+        if self.cfg.udp_gso && !self.gso_off.load(Relaxed) && self.send_many_gso(out) {
+            return;
+        }
         let fd = self.udp.as_raw_fd();
         let peer = *self.peer.lock().unwrap();
         let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -1978,39 +2065,94 @@ fn now_ns() -> i64 {
 }
 
 // ------------------------------------------------------------------ lane I/O
-async fn reader(mut r: BufReader<OwnedReadHalf>, s: Arc<Session>, l: Arc<Lane>) {
-    let mut h = [0u8; HDR];
-    let mut buf: Vec<u8> = vec![0u8; 32768];
+/// lane reader: reads straight into one big buffer and parses the frames in place (no BufReader copy, no read_exact per header/payload).
+/// -rcvlowat: while the lane carries a lot, SO_RCVLOWAT is raised to about 2 ms of data (at most the flag's value) so one wake-up brings a full read;
+/// the read has a 10 ms timeout while the mark is raised, and the mark falls back to 1 when the lane goes quiet, so a lone small frame waits at most 10 ms.
+async fn reader(mut r: OwnedReadHalf, s: Arc<Session>, l: Arc<Lane>) {
+    const BUF: usize = 256 << 10;
+    const MAXFRAME: usize = HDR + 1 + 16383;
+    let mut buf: Vec<u8> = vec![0u8; BUF];
+    let (mut start, mut end) = (0usize, 0usize);
+    let max_lowat = s.cfg.rcvlowat as i32;
+    let (mut win_t, mut win_bytes, mut lowat) = (Instant::now(), 0usize, 1i32);
+    let set_lowat = |l: &Lane, v: i32| setsockopt_int(l.fd.load(Relaxed), libc::SOL_SOCKET, libc::SO_RCVLOWAT, v);
     loop {
-        if r.read_exact(&mut h).await.is_err() {
-            return;
-        }
-        let (fast, has_chan, n, seq) = parse_header(&h);
-        let mut chan = 0u8;
-        if has_chan {
-            let mut c = [0u8; 1];
-            if r.read_exact(&mut c).await.is_err() {
-                return;
+        // every complete frame in the buffer
+        loop {
+            if end - start < HDR {
+                break;
             }
-            chan = c[0];
-        }
-        if r.read_exact(&mut buf[..n]).await.is_err() {
-            return;
-        }
-        l.rx_pk.fetch_add(1, Relaxed);
-        if fast {
-            s.fast_rx.fetch_add(1, Relaxed);
-            s.last_rx.store(now_ns(), Relaxed);
-            if chan == 0 {
-                s.deliver(&buf[..n]); // no sequence number: bypasses the reorder buffer
+            let mut h = [0u8; HDR];
+            h.copy_from_slice(&buf[start..start + HDR]);
+            let (fast, has_chan, n, seq) = parse_header(&h);
+            let hl = HDR + has_chan as usize;
+            if end - start < hl + n {
+                break;
+            }
+            let chan = if has_chan { buf[start + HDR] } else { 0 };
+            let body = start + hl;
+            l.rx_pk.fetch_add(1, Relaxed);
+            if fast {
+                s.fast_rx.fetch_add(1, Relaxed);
+                s.last_rx.store(now_ns(), Relaxed);
+                if chan == 0 {
+                    s.deliver(&buf[body..body + n]); // no sequence number: bypasses the reorder buffer
+                } else {
+                    s.deliver_chan(chan, &buf[body..body + n]);
+                }
+                start += hl + n;
             } else {
-                s.deliver_chan(chan, &buf[..n]);
+                let mut p = Vec::with_capacity(n + 1);
+                p.extend_from_slice(&buf[body..body + n]);
+                p.push(chan); // the channel rides along as the last byte through the reorder buffer
+                start += hl + n;
+                if s.rtx.send(Msg::Data(seq, p)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        if start == end {
+            start = 0;
+            end = 0;
+        } else if BUF - end < MAXFRAME {
+            buf.copy_within(start..end, 0);
+            end -= start;
+            start = 0;
+        }
+        let rd = if lowat > 1 {
+            match timeout(Duration::from_millis(10), r.read(&mut buf[end..])).await {
+                Ok(x) => x,
+                Err(_) => {
+                    // quiet: back to waking up for every segment
+                    set_lowat(&l, 1);
+                    lowat = 1;
+                    win_t = Instant::now();
+                    win_bytes = 0;
+                    continue;
+                }
             }
         } else {
-            let mut p = buf[..n].to_vec();
-            p.push(chan); // the channel rides along as the last byte through the reorder buffer
-            if s.rtx.send(Msg::Data(seq, p)).await.is_err() {
-                return;
+            r.read(&mut buf[end..]).await
+        };
+        match rd {
+            Ok(0) | Err(_) => return,
+            Ok(k) => {
+                end += k;
+                if max_lowat > 1 {
+                    win_bytes += k;
+                    let el = win_t.elapsed();
+                    if el >= Duration::from_millis(10) {
+                        let per_ms = win_bytes as f64 / (el.as_secs_f64() * 1000.0);
+                        let target = ((per_ms * 2.0) as i32).clamp(1, max_lowat);
+                        let target = if target < 4096 { 1 } else { target };
+                        if target != lowat && (target == 1 || lowat == 1 || ((target - lowat).abs() as f64) > 0.25 * lowat as f64) {
+                            set_lowat(&l, target);
+                            lowat = target;
+                        }
+                        win_t = Instant::now();
+                        win_bytes = 0;
+                    }
+                }
             }
         }
     }
@@ -2144,7 +2286,7 @@ async fn run_lane(s: Arc<Session>, l: Arc<Lane>, stream: TcpStream, hs_written: 
     l.fd.store(stream.as_raw_fd(), Relaxed);
     l.lport.store(stream.local_addr().map(|a| a.port() as u64).unwrap_or(0), Relaxed);
     let (r, w) = stream.into_split();
-    let rd = reader(BufReader::with_capacity(64 << 10, r), s.clone(), l.clone());
+    let rd = reader(r, s.clone(), l.clone());
     let wr = writer(w, l.clone(), s.clone(), s.cfg.kill0, s.cfg.testdrop);
     tokio::select! { _ = rd => {}, _ = wr => {}, _ = l.kick.notified() => {} }
     if l.gen.load(Relaxed) == my {
@@ -2230,12 +2372,12 @@ async fn run_client_session(cfg: Cfg) {
         });
         s.tasks.lock().unwrap().push(h.abort_handle());
     }
-    for &(k, port) in &cfg.listen_chans {
+    for &(k, port, wg) in &cfg.listen_chans {
         // one local UDP port per far side (relay mode): what arrives there is sent as channel k, frames of channel k go back out of it
         let host = cfg.listen.rsplit_once(':').map(|x| x.0).unwrap_or("127.0.0.1");
         let sock = Arc::new(UdpSocket::bind(format!("{host}:{port}")).await.expect("listen-chan"));
         set_udp_bufs(&sock, cfg.udpbuf);
-        let cs = Arc::new(ChanSock { sock: sock.clone(), last: Mutex::new(None) });
+        let cs = Arc::new(ChanSock { sock: sock.clone(), last: Mutex::new(wg) });
         s.chan_socks.lock().unwrap().insert(k, cs.clone());
         let s2 = s.clone();
         let h = tokio::spawn(async move {
