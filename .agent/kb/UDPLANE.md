@@ -185,3 +185,20 @@ Decisions: tuning stops here. 0.0.41 turns `-udp-gso` on by default (it falls ba
 | thin-lane rule + gather 1000 | 3.04 | ~122 | 21.8 ms |
 
 The gather (0.0.42, `-lane-gather-us`, default off, only on flowing thin traffic) is the lever. The thin-lane weight rule adds nothing (alone: no batching because the writer drains each frame as it arrives; with the gather: 3.04 vs 3.19, under 5 %): lever closed, code not kept. To be confirmed on the router in the 06:00 slot (arms U30/U100/duplex with `-lane-gather-us 1000`). If it pays there it becomes adaptive before it becomes a default (gather = min(1000 us, 7 / measured pps of the lane)).
+
+### 18f. Router measure with an idle baseline, 0.0.42 on site-b (2026-11-08 06:04, router_gate4.sh)
+
+15 s per arm, 2 lanes, server on vps-a. Z (router idle, nothing running): 7.7 % and 6.0 % busy, mean 6.85 %; net = busy - 6.85. Net %/Mbit divides by the Mbit delivered (down + up).
+
+| arm | delivered down / up Mbit | router busy % | net busy % | net %/Mbit | tool share of a core |
+|---|---|---|---|---|---|
+| Z idle (before / after) | - | 7.7 / 6.0 | 0 | - | 0 |
+| plain WG duplex | 20 / 30 | 28.0 | 21.2 | 0.42 | - |
+| lane duplex | 178 / 30 | 80.4 | 73.6 | 0.35 | 39.5 % |
+| lane up 30 | 0 / 30 | 29.8 | 23.0 | 0.77 | 18.8 % |
+| lane up 100 requested | 0 / 14 | 24.0 | 17.2 | 1.2 (14 Mbit only) | 13.1 % |
+| lane up 30, gather 1000 us | 0 / 30 | 27.5 | 20.7 | 0.69 (-10 % vs 0.77) | 17.0 % |
+| lane up 100 requested, gather 1000 us | 0 / 52 | 43.7 | 36.9 | 0.71 | 29.4 % |
+| lane duplex, gather 1000 us | 207 / 31 | 84.7 | 77.9 | 0.33 (-8 % vs 0.35) | 38.8 % |
+
+Reading: (1) duplex is not the sum of the parts guessed earlier: lane duplex costs 0.35 net %/Mbit at 178+30 Mbit (the sum guess was ~100 % at 200+30; measured 80 % at 208 Mbit), and 84.7 % at 238 Mbit with the gather: the router is near its ceiling at about 240-250 Mbit duplex. (2) Subtracting the idle baseline lowers every figure by about 7 points but does not remove the up/down gap: up-only 0.77 net vs duplex 0.35 net per Mbit. (3) The gather helps by 8-10 % at 30 Mbit up and in duplex (clears the 5 % bar): it stays, becomes adaptive before it becomes a default. (4) The uplink delivered only 14 Mbit of the 100 requested in one arm and 52 in another: per-Mbit cost at higher upload rates cannot be read from these two arms (the line, not the tool, limited them). (5) Plain WG in duplex delivered only 20 Mbit down in the same slot while the lane delivered 178-207: the lane's gain on this line is not a CPU effect.
