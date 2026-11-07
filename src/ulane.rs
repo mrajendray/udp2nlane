@@ -267,7 +267,11 @@ fn send_batch(fd: i32, peer: Option<SocketAddr>, big: &[u8], sizes: &[usize], gs
     if r < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(runs.iter().take(r as usize).map(|&(_, c)| c).sum())
+    let dg: usize = runs.iter().take(r as usize).map(|&(_, c)| c).sum();
+    TX_CALLS.fetch_add(1, Relaxed);
+    TX_MSGS.fetch_add(r as u64, Relaxed);
+    TX_DGRAMS.fetch_add(dg as u64, Relaxed);
+    Ok(dg)
 }
 
 fn header_into(buf: &mut Vec<u8>, token: u64, pn: u32, flags: u8) {
@@ -496,12 +500,12 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
 
 /// the client's receive loop of one lane: recvmmsg batches
 async fn client_reader(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, sock: Arc<UdpSocket>) {
-    let mut rb = RecvBatch::new(BATCH);
+    let mut rb = RecvBatch::with_gro(BATCH, if s.cfg.lane_gro { Some(sock.as_raw_fd()) } else { None });
     loop {
         match read_batch(&sock, &mut rb).await {
             Ok(n) => {
                 for i in 0..n {
-                    let d = rb.packet(i);
+                  for d in rb.segs(i) {
                     if d.is_empty() {
                         continue;
                     }
@@ -512,6 +516,7 @@ async fn client_reader(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, sock: Arc<
                     } else if d[0] == T_RESET && d.len() >= 9 && u64::from_le_bytes(d[1..9].try_into().unwrap()) == u.token {
                         return;
                     }
+                  }
                 }
             }
             Err(_) => sleep(Duration::from_millis(5)).await, // e.g. ICMP port unreachable on a connected socket: the dead-lane rules decide
@@ -632,7 +637,7 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
     };
     let table: Arc<Mutex<Table>> = Arc::new(Mutex::new(Table::default()));
     let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
-    let mut rb = RecvBatch::new(BATCH);
+    let mut rb = RecvBatch::with_gro(BATCH, if cfg.lane_gro { Some(sock.as_raw_fd()) } else { None });
     let mut resets: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut cache: Option<(u64, Arc<ULane>)> = None; // the lane of the last data datagram: most datagrams of a batch belong to one lane, so they skip the table lock
     loop {
@@ -642,7 +647,7 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
         };
         for i in 0..cnt {
         let Some(from) = rb.addr(i) else { continue }; // step 2: IPv4 lanes only
-        let buf: &[u8] = rb.packet(i);
+        for buf in rb.segs(i) {
         let n = buf.len();
         if n == 0 {
             continue;
@@ -739,6 +744,7 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
                 });
             }
             _ => {}
+        }
         }
         }
     }

@@ -304,6 +304,7 @@ struct Cfg {
     transport: String,   // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
     probe_s: u64,        // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
     behind_proxy: bool,  // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
+    lane_gro: bool,      // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
     lane_gso: bool,      // -lane-gso 1: UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String,  // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
     connect_udp: String, // -connect-udp HOST:PORT (client): every lane is a UDP lane
@@ -377,7 +378,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -393,6 +394,7 @@ fn parse(args: &[String]) -> Cfg {
             "probe-s" => c.probe_s = v.parse().unwrap_or(60).max(1),
             "behind-proxy" => c.behind_proxy = v != "0",
             "lane-gso" => c.lane_gso = v != "0",
+            "lane-gro" => c.lane_gro = v != "0",
             "listen-udp" => c.listen_udp = v,
             "connect-udp" => c.connect_udp = v,
             "listen-wss" => c.listen_wss = v,
@@ -2051,21 +2053,67 @@ fn grow_reorder(rb: &mut Reorder, n: usize) {
 }
 
 // ------------------------------------------------------------------ recvmmsg batch
+pub static RX_CALLS: AtomicU64 = AtomicU64::new(0); // recvmmsg calls that returned something
+pub static RX_MSGS: AtomicU64 = AtomicU64::new(0); // messages those calls returned (one per skb handed up)
+pub static RX_SEGS: AtomicU64 = AtomicU64::new(0); // datagrams in them (with UDP_GRO one message holds several)
+pub static TX_CALLS: AtomicU64 = AtomicU64::new(0); // sendmmsg calls of the UDP lanes
+pub static TX_MSGS: AtomicU64 = AtomicU64::new(0); // messages in them (a UDP_SEGMENT run is one)
+pub static TX_DGRAMS: AtomicU64 = AtomicU64::new(0); // datagrams in them
+
+const SOL_UDP: i32 = 17;
+const UDP_GRO: i32 = 104;
+const CTRL_WORDS: usize = 8; // 64 bytes of control data per message: room for the UDP_GRO cmsg
+
+/// ask the kernel to hand up coalesced bursts of equal-size datagrams as one message with a UDP_GRO cmsg (the segment size); false = refused (old kernel)
+fn enable_gro(fd: i32) -> bool {
+    let one: libc::c_int = 1;
+    unsafe { libc::setsockopt(fd, SOL_UDP, UDP_GRO, &one as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as u32) == 0 }
+}
+
 struct RecvBatch {
     bufs: Vec<Vec<u8>>,
     iov: Vec<libc::iovec>,
     msgs: Vec<libc::mmsghdr>,
     addrs: Vec<libc::sockaddr_storage>,
+    ctrl: Vec<u64>,  // CTRL_WORDS per message, only with gro
+    gsz: Vec<u16>,   // per message: segment size from the UDP_GRO cmsg, 0 = one datagram
+    gro: bool,
 }
 
 // the raw pointers inside point into this struct's own heap buffers and the struct is used by one task at a time
 unsafe impl Send for RecvBatch {}
 
+/// the datagrams of one received message: the whole buffer, or its UDP_GRO segments
+struct Segs<'a> {
+    b: &'a [u8],
+    sz: usize,
+}
+
+impl<'a> Iterator for Segs<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.b.is_empty() {
+            return None;
+        }
+        let n = if self.sz == 0 { self.b.len() } else { self.sz.min(self.b.len()) };
+        let (h, t) = self.b.split_at(n);
+        self.b = t;
+        Some(h)
+    }
+}
+
 impl RecvBatch {
     fn new(n: usize) -> Box<RecvBatch> {
-        let mut rb = Box::new(RecvBatch { bufs: (0..n).map(|_| vec![0u8; 16384]).collect(), iov: Vec::new(), msgs: Vec::new(), addrs: vec![unsafe { std::mem::zeroed() }; n] });
+        RecvBatch::with_gro(n, None)
+    }
+
+    /// `gro_fd`: the socket these messages will be read from; with Some(fd) UDP_GRO is switched on for it (if the kernel accepts it) and the buffers are sized for coalesced messages
+    fn with_gro(n: usize, gro_fd: Option<i32>) -> Box<RecvBatch> {
+        let gro = gro_fd.map(enable_gro).unwrap_or(false);
+        let size = if gro { 65535 } else { 16384 };
+        let mut rb = Box::new(RecvBatch { bufs: (0..n).map(|_| vec![0u8; size]).collect(), iov: Vec::new(), msgs: Vec::new(), addrs: vec![unsafe { std::mem::zeroed() }; n], ctrl: if gro { vec![0u64; CTRL_WORDS * n] } else { Vec::new() }, gsz: vec![0u16; n], gro });
         for i in 0..n {
-            rb.iov.push(libc::iovec { iov_base: rb.bufs[i].as_mut_ptr() as *mut libc::c_void, iov_len: 16384 });
+            rb.iov.push(libc::iovec { iov_base: rb.bufs[i].as_mut_ptr() as *mut libc::c_void, iov_len: size });
         }
         for i in 0..n {
             let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -2073,25 +2121,63 @@ impl RecvBatch {
             h.msg_iovlen = 1;
             h.msg_name = &mut rb.addrs[i] as *mut libc::sockaddr_storage as *mut libc::c_void;
             h.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+            if gro {
+                h.msg_control = rb.ctrl[i * CTRL_WORDS..].as_mut_ptr() as *mut libc::c_void;
+                h.msg_controllen = (CTRL_WORDS * 8) as _;
+            }
             rb.msgs.push(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
         }
         rb
     }
 
     fn recv(&mut self, fd: i32) -> std::io::Result<usize> {
-        for m in self.msgs.iter_mut() {
+        for (i, m) in self.msgs.iter_mut().enumerate() {
             m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+            if self.gro {
+                m.msg_hdr.msg_controllen = (CTRL_WORDS * 8) as _;
+                self.gsz[i] = 0;
+            }
         }
         let r = unsafe { libc::recvmmsg(fd, self.msgs.as_mut_ptr(), self.msgs.len() as _, libc::MSG_DONTWAIT as _, std::ptr::null_mut()) };
         if r < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(r as usize)
+            return Err(std::io::Error::last_os_error());
         }
+        let r = r as usize;
+        let mut segs = 0u64;
+        for i in 0..r {
+            if self.gro {
+                // the UDP_GRO cmsg carries the segment size (u16 in current kernels; read 2 or 4 bytes by its length)
+                unsafe {
+                    let h = &self.msgs[i].msg_hdr;
+                    let mut cm = libc::CMSG_FIRSTHDR(h);
+                    while !cm.is_null() {
+                        if (*cm).cmsg_level == SOL_UDP && (*cm).cmsg_type == UDP_GRO {
+                            let d = libc::CMSG_DATA(cm);
+                            let len = (*cm).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                            self.gsz[i] = if len >= 4 { std::ptr::read_unaligned(d as *const i32) as u16 } else { std::ptr::read_unaligned(d as *const u16) };
+                            break;
+                        }
+                        cm = libc::CMSG_NXTHDR(h, cm);
+                    }
+                }
+            }
+            let len = self.msgs[i].msg_len as usize;
+            segs += if self.gsz[i] > 0 { ((len + self.gsz[i] as usize - 1) / self.gsz[i] as usize) as u64 } else { 1 };
+        }
+        RX_CALLS.fetch_add(1, Relaxed);
+        RX_MSGS.fetch_add(r as u64, Relaxed);
+        RX_SEGS.fetch_add(segs, Relaxed);
+        Ok(r)
     }
 
+    /// message i whole (the WireGuard-side sockets never coalesce)
     fn packet(&self, i: usize) -> &[u8] {
         &self.bufs[i][..self.msgs[i].msg_len as usize]
+    }
+
+    /// the datagrams of message i
+    fn segs(&self, i: usize) -> Segs<'_> {
+        Segs { b: self.packet(i), sz: self.gsz[i] as usize }
     }
 
     fn addr(&self, i: usize) -> Option<SocketAddr> {

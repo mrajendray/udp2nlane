@@ -64,6 +64,17 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
     o.head("udp2nlane_build_info", "gauge", "version");
     let _ = writeln!(o.s, "udp2nlane_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
     // CPU of this process (user and system, softirq work charged to it included): per-packet CPU = the delta of this over the delta of delivered_total + wg_in_total, read on any host including the router
+    for (name, help, v) in [
+        ("udp2nlane_udp_recvmmsg_calls_total", "recvmmsg calls that returned messages (UDP lane and local UDP sockets)", crate::RX_CALLS.load(Relaxed)),
+        ("udp2nlane_udp_recv_messages_total", "messages those recvmmsg calls returned (with UDP_GRO one message holds several datagrams)", crate::RX_MSGS.load(Relaxed)),
+        ("udp2nlane_udp_recv_datagrams_total", "datagrams in those messages", crate::RX_SEGS.load(Relaxed)),
+        ("udp2nlane_udp_sendmmsg_calls_total", "sendmmsg calls of the UDP lanes", crate::TX_CALLS.load(Relaxed)),
+        ("udp2nlane_udp_send_messages_total", "messages in them (a UDP_SEGMENT run is one message)", crate::TX_MSGS.load(Relaxed)),
+        ("udp2nlane_udp_send_datagrams_total", "datagrams in them", crate::TX_DGRAMS.load(Relaxed)),
+    ] {
+        o.head(name, "counter", help);
+        let _ = writeln!(o.s, "{} {}", name, v);
+    }
     if let Some((u, sy)) = process_cpu() {
         o.head("udp2nlane_process_cpu_seconds_total", "counter", "CPU time of this process by mode");
         let _ = writeln!(o.s, "udp2nlane_process_cpu_seconds_total{{mode=\"user\"}} {}", num(u));
