@@ -325,6 +325,8 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
     let mut gso = s.cfg.lane_gso; // falls back to plain sendmmsg for good if this kernel or socket cannot do UDP_SEGMENT
     let mut carry: Option<Vec<u8>> = None;
     let mut last_tx = Instant::now();
+    let mut last_batch = Instant::now() - Duration::from_secs(10);
+    let gather = Duration::from_micros(s.cfg.gather_us);
     let mut done: Vec<Vec<u8>> = Vec::with_capacity(16);
     loop {
         // the first frame (the one that did not fit last time, or the next queued), or a timer
@@ -405,6 +407,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         sizes.clear();
         done.clear();
         let ack = u.take_ack(now);
+        let t_batch = Instant::now();
         let mut next = Some(first);
         while sizes.len() < BATCH {
             let f0 = match next.take() {
@@ -416,6 +419,19 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                         f
                     } else if let Ok(f) = nrx.try_recv() {
                         f
+                    } else if !gather.is_zero() && sizes.len() < 8 && last_batch.elapsed() < gather * 2 + Duration::from_micros(500) && t_batch.elapsed() < gather {
+                        // traffic is flowing but thin: wait a little (at most `gather` after the first frame) so the sendmmsg carries more than one datagram
+                        let dl = tokio::time::Instant::from_std(t_batch + gather);
+                        let got = tokio::select! {
+                            biased;
+                            f = frx.recv() => f,
+                            n = nrx.recv() => n,
+                            _ = tokio::time::sleep_until(dl) => None,
+                        };
+                        match got {
+                            Some(f) => f,
+                            None => break,
+                        }
                     } else {
                         break;
                     }
@@ -458,6 +474,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         if sizes.is_empty() {
             continue;
         }
+        last_batch = Instant::now();
         u.eliciting_out.fetch_add(sizes.len() as u32, Relaxed);
         // one sendmmsg for the batch; a full socket buffer waits for writability, any other error drops the rest (a lost datagram is a lost datagram)
         let fd = tx.sock.as_raw_fd();

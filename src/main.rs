@@ -304,6 +304,7 @@ struct Cfg {
     transport: String,   // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
     probe_s: u64,        // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
     behind_proxy: bool,  // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
+    gather_us: u64,      // -lane-gather-us N (default 0 = off): a UDP lane writer waits up to N us (and for up to 8 datagrams) for more frames when traffic is flowing, so low-rate directions still batch
     lane_gro: bool,      // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
     lane_gso: bool,      // -lane-gso 1: UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String,  // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
@@ -378,7 +379,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: true, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, gather_us: 0, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: true, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -394,6 +395,7 @@ fn parse(args: &[String]) -> Cfg {
             "probe-s" => c.probe_s = v.parse().unwrap_or(60).max(1),
             "behind-proxy" => c.behind_proxy = v != "0",
             "lane-gso" => c.lane_gso = v != "0",
+            "lane-gather-us" => c.gather_us = v.parse().unwrap_or(0),
             "lane-gro" => c.lane_gro = v != "0",
             "listen-udp" => c.listen_udp = v,
             "connect-udp" => c.connect_udp = v,

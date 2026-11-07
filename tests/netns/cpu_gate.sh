@@ -61,7 +61,7 @@ run_arm() { # name
       [ $arm = D ] && { SF=""; CF="-connect 198.18.0.2:18360"; }
       sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 $SF -forward 127.0.0.1:19600 $SK 2>/dev/null & SP=$!
       sleep 0.5
-      sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes $LANES $CK 2>/dev/null & CP=$!
+      sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes $LANES $XF -metrics 127.0.0.1:19101 $CK 2>/dev/null & CP=$!
       sleep 1.5 ;;
   esac
   local TGT=198.18.0.2
@@ -98,6 +98,7 @@ print('%.1f'%st.median(v) if v else 'NA')")
   pdelta $W/pd0.txt $W/pd1.txt
   echo "  tool own cpu seconds (utime+stime, server/client):"; [ -n "$SP" ] && for q in $SP $CP; do for c in $(pgrep -P $q) $q; do awk '{printf "    %s %.1f s\n",$2,($14+$15)/'$TCK'}' /proc/$c/stat 2>/dev/null; done; done
   [ -n "$SP" ] && { echo "  process ticks (utime stime) server/client:"; for q in $(pgrep -P $SP; echo $SP) $(pgrep -P $CP; echo $CP); do awk '{print "   ",$2,$14,$15}' /proc/$q/stat 2>/dev/null; done; }
+  [ -n "$SP" ] && { echo -n "  client tx counters (calls msgs datagrams): "; sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_udp_send(mmsg_calls|_messages|_datagrams)_total' | awk '{printf "%s ",$2}'; echo; }
   [ -n "$SP" ] && sudo kill $SP $CP 2>/dev/null
 }
 echo "arm millicores delivered_Mbit loss% ping_p50_ms   (rate $RATE Mbit, $SECS s, $LANES lanes)"
