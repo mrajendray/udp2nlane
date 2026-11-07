@@ -1,8 +1,8 @@
 [package]
-name = "udp2ntcp-rs"
-version = "0.0.25"
+name = "udp2nlane"
+version = "0.0.26"
 edition = "2021"
-description = "UDP over N TCP lanes with in-order delivery (Rust port of prototype-go)"
+description = "udp2nlane (formerly udp2ntcp): one UDP flow over N outbound transport lanes with in-order delivery"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }

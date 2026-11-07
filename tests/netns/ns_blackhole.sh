@@ -18,7 +18,7 @@ sleep 12
 echo "t=20s: rule removed"
 sudo ip netns exec u2nb iptables -F
 wait $BP; wait $KP
-sudo pkill -f "udp2ntcp-rs-0.0.[0-9]* .* -psk k" 2>/dev/null; sleep 0.5
+sudo pkill -f "udp2n(tcp-rs|lane)-0.0.[0-9]* .* -psk k" 2>/dev/null; sleep 0.5
 echo "RESULT: $(cat /tmp/u2nbench/sink.out)"
 echo "lane states over time (client log, 1 s lines; digits = lanes up):"
 python3 - <<'P'

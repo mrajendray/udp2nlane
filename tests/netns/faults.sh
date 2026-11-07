@@ -25,4 +25,6 @@ chk "4 client restart under load" $([ "${r:-0}" -ge 66500 ] && echo 1 || echo 0)
 
 o=$(timeout 90 $W/epoch_test.sh $BIN 2>&1 | sed -n 2,3p); r=$(echo "$o" | grep -o 'received [0-9]*' | head -1 | grep -o '[0-9]*'); s=$(echo "$o" | grep -o 'skipped=[0-9]*' | head -1 | grep -o '[0-9]*')
 chk "5 sequence wrap" $([ "${r:-0}" = 30016 ] && [ "${s:-1}" = 0 ] && echo 1 || echo 0) "received ${r:-?}/30016 skipped ${s:-?}"
+o=$(timeout 60 $W/keys_test.sh $BIN 2>&1 | tail -1); a=$(echo "$o" | grep -o 'client1=[0-9]*' | grep -o '[0-9]*$'); b=$(echo "$o" | grep -o 'client2=[0-9]*' | grep -o '[0-9]*$'); w=$(echo "$o" | grep -o 'wrongkey=[0-9]*' | grep -o '[0-9]*$'); u=$(echo "$o" | grep -o 'unknownid=[0-9]*' | grep -o '[0-9]*$')
+chk "6 per-client keys" $([ "${a:-0}" -ge 1900 ] && [ "${b:-0}" -ge 1900 ] && [ "${w:-1}" = 0 ] && [ "${u:-1}" = 0 ] && echo 1 || echo 0) "client1 ${a:-?}, client2 ${b:-?}, wrong key ${w:-?}, unknown id ${u:-?} (of ~2000 each; the last two must be 0)"
 exit $fail
