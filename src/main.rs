@@ -1513,7 +1513,7 @@ impl Session {
                 }
                 msgs.push(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
             }
-            let r = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), msgs.len() as u32, libc::MSG_DONTWAIT) };
+            let r = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), msgs.len() as _, libc::MSG_DONTWAIT as _) };
             let sent = if r > 0 { r as usize } else { 0 };
             self.delivered.fetch_add(sent as u64, Relaxed);
         }
@@ -1744,7 +1744,7 @@ impl RecvBatch {
         for m in self.msgs.iter_mut() {
             m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as u32;
         }
-        let r = unsafe { libc::recvmmsg(fd, self.msgs.as_mut_ptr(), self.msgs.len() as u32, libc::MSG_DONTWAIT, std::ptr::null_mut()) };
+        let r = unsafe { libc::recvmmsg(fd, self.msgs.as_mut_ptr(), self.msgs.len() as _, libc::MSG_DONTWAIT as _, std::ptr::null_mut()) };
         if r < 0 {
             Err(std::io::Error::last_os_error())
         } else {
