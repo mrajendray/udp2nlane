@@ -1,4 +1,4 @@
-# udp2nlane lane transports: tcp, ws, wss (APPROVED 2026-11-07 with the decisions in section 7; steps 1-2 built in v0.0.33)
+# udp2nlane lane transports: tcp, ws, wss (APPROVED 2026-11-07 with the decisions in section 7; steps 1-3 built in v0.0.33-34)
 
 Maintainer's decisions (2026-11-07): the lane transport becomes an abstraction: **tcp** now, **ws** and **wss** next, a **UDP lane with its own loss repair** later (backlog, after v0.1).
 WSS defaults to **our own port (8443) with TLS terminated in the tool**, so the lanes keep their own socket and every per-lane behaviour (BBR, pacing, lowat, tcp_info, rest, re-dial);
@@ -68,3 +68,5 @@ Expected cost: no BBR ProbeRTT avoidance across the proxy, so the 200 ms stalls 
 ## 8. Build log
 - **v0.0.33 (steps 1+2)**: `reader`/`writer`/`run_lane` generic over AsyncRead/AsyncWrite halves, `serve_lane` (server handshake) and `client_handshake` shared by every transport; `src/ws.rs` hand-written WebSocket (RFC 6455 accept key test vector, fragmentation, ping/pong, close, masking tested at every offset); `-listen-ws`, `-connect-ws`; 30 s idle ping; per-address handshake limit (64 / 10 s); lossless offsets in wire bytes.
   Verified through caddy 2.8.4 (static binary in /tmp, test only): 120,000/120,000, skipped 0, also with a lane RST. Not yet done: CPU per packet against tcp, wss, fallback, `-behind-proxy`.
+- **v0.0.34 (step 3, wss)**: `src/tls.rs` (rustls 0.23 + ring, tokio-rustls, rcgen for the self-signed certificate; no aws-lc); `-listen-wss`, `-connect-wss`, `-tls-cert/-tls-key/-tls-pin/-tls-ca`; pin printed at start and kept in `<key-file>.tls.*`; a byte counter under TLS keeps the lossless offsets exact; the writer flushes each message on ws/wss so "sent" means in the socket.
+  Tested: pinned handshake and wrong pin (unit test), direct, wrong pin, RST of lane 0 on loopback. Not yet: wss behind a TLS-terminating proxy (step 5), CPU per packet of tls vs tcp, fallback (step 4). Lesson: `localhost` resolves to ::1 first; the client takes the first address.

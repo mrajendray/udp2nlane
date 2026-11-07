@@ -6,6 +6,7 @@
 //! Frame: len u16 | seq u32 | payload. Each datagram goes to the least loaded live lane; the receiver restores the order
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
 mod metrics;
+mod tls;
 #[allow(dead_code)]
 mod ws;
 mod ratectl;
@@ -299,6 +300,13 @@ struct Cfg {
     listen: String,
     connect: String,
     listen_ws: String,   // -listen-ws ADDR (server): lanes over WebSocket, same session table as -listen
+    listen_wss: String,  // -listen-wss ADDR (server): lanes over WebSocket inside TLS (rustls); -tls-cert/-tls-key or a self-signed certificate next to the key file, pin printed
+    connect_wss: String, // -connect-wss HOST:PORT (client): lanes over wss; needs -tls-pin HEX or -tls-ca FILE
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
+    tls_pin: Option<String>,
+    tls_ca: Option<String>,
+    tls_client: Option<Arc<rustls::ClientConfig>>,
     connect_ws: String,  // -connect-ws HOST:PORT (client): all lanes over WebSocket (HTTP Upgrade on /u2n)
     forward: String,
     lanes: usize,
@@ -362,7 +370,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: false, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -374,6 +382,12 @@ fn parse(args: &[String]) -> Cfg {
             "listen" => c.listen = v,
             "connect" => c.connect = v,
             "listen-ws" => c.listen_ws = v,
+            "listen-wss" => c.listen_wss = v,
+            "connect-wss" => c.connect_wss = v,
+            "tls-cert" => c.tls_cert = Some(v),
+            "tls-key" => c.tls_key = Some(v),
+            "tls-pin" => c.tls_pin = Some(v),
+            "tls-ca" => c.tls_ca = Some(v),
             "connect-ws" => c.connect_ws = v,
             "forward" => c.forward = v,
             "lanes" => c.lanes = v.parse().unwrap_or(8),
@@ -2238,7 +2252,7 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
         }
         let count = batch.len();
         *l.pending.lock().unwrap() = batch; // kept here while the write is in progress, so a dying lane can hand them over
-        if w.write_all(&buf).await.is_err() {
+        if w.write_all(&buf).await.is_err() || (wsh.is_some() && w.flush().await.is_err()) {
             return;
         }
         // only now are they in the kernel socket
@@ -2306,6 +2320,48 @@ const WS_KEEPALIVE: Duration = Duration::from_secs(30);
 struct WsHooks {
     wire: Arc<AtomicU64>,
     ctl: ws::Ctl,
+}
+
+/// the TCP socket under TLS, counting every byte written to it (TLS records, handshake and the HTTP upgrade included): the lossless offsets of a wss lane must be socket bytes, which is what bytes_acked counts
+struct CountIo {
+    s: TcpStream,
+    n: Arc<AtomicU64>,
+}
+
+impl AsyncRead for CountIo {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.s).poll_read(cx, b)
+    }
+}
+
+impl AsyncWrite for CountIo {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.s).poll_write(cx, b);
+        if let std::task::Poll::Ready(Ok(k)) = &r {
+            self.n.fetch_add(*k as u64, Relaxed);
+        }
+        r
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.s).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.s).poll_shutdown(cx)
+    }
+}
+
+/// handshakes per source address per 10 s on the public ws/wss listeners; false = drop the connection unanswered
+fn accept_allowed(limit: &Mutex<HashMap<std::net::IpAddr, (Instant, u32)>>, ip: std::net::IpAddr) -> bool {
+    let mut m = limit.lock().unwrap();
+    if m.len() > 4096 {
+        m.retain(|_, v| v.0.elapsed() < Duration::from_secs(10));
+    }
+    let e = m.entry(ip).or_insert((Instant::now(), 0));
+    if e.0.elapsed() >= Duration::from_secs(10) {
+        *e = (Instant::now(), 0);
+    }
+    e.1 += 1;
+    e.1 <= WS_ACCEPTS_PER_10S
 }
 
 async fn run_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(s: Arc<Session>, l: Arc<Lane>, r: R, w: W, fd: i32, lport: u64, hs_written: u64, wsh: Option<WsHooks>) {
@@ -2379,7 +2435,27 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg
 
 /// one connection of a client lane: connect (tcp or ws), handshake, run until it ends. Err = it never got to run.
 async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8; 8]) -> std::io::Result<()> {
-    if cfg.connect_ws.is_empty() {
+    if !cfg.connect_wss.is_empty() {
+        let c = dial(cfg, &cfg.connect_wss).await?;
+        let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
+        let Some(tc) = cfg.tls_client.clone() else {
+            return Err(std::io::Error::other("no tls config"));
+        };
+        let host = cfg.connect_wss.rsplit_once(':').map(|x| x.0).unwrap_or(&cfg.connect_wss).trim_matches(|c| c == '[' || c == ']').to_string();
+        let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| std::io::Error::other("bad host name for TLS"))?;
+        let n = Arc::new(AtomicU64::new(0));
+        let mut t = timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(tc).connect(name, CountIo { s: c, n: n.clone() })).await??;
+        timeout(Duration::from_secs(10), ws::client_upgrade(&mut t, &host, ws::PATH)).await??;
+        let (r, w) = tokio::io::split(t);
+        let ctl = ws::new_ctl();
+        let (mut r, mut w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, true, ctl.clone()));
+        let epoch = client_handshake(cfg, s, sid, l.idx, &mut r, &mut w).await?;
+        if epoch != 0 {
+            s.on_epoch(epoch).await;
+        }
+        l.reconnects.fetch_add(1, Relaxed);
+        run_lane(s.clone(), l.clone(), r, w, fd, lport, 0, Some(WsHooks { wire: n, ctl })).await;
+    } else if cfg.connect_ws.is_empty() {
         let c = dial(cfg, &cfg.connect).await?;
         let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
         let (mut r, mut w) = c.into_split();
@@ -2658,25 +2734,13 @@ async fn run_server(cfg: Cfg) {
         let (cfg, sessions, relay) = (cfg.clone(), sessions.clone(), relay.clone());
         tokio::spawn(async move {
             let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
-            let limit = Arc::new(limit);
             loop {
                 let (c, from) = match wl.accept().await {
                     Ok(x) => x,
                     Err(_) => continue,
                 };
-                {
-                    let mut m = limit.lock().unwrap();
-                    if m.len() > 4096 {
-                        m.retain(|_, v| v.0.elapsed() < Duration::from_secs(10));
-                    }
-                    let e = m.entry(from.ip()).or_insert((Instant::now(), 0));
-                    if e.0.elapsed() >= Duration::from_secs(10) {
-                        *e = (Instant::now(), 0);
-                    }
-                    e.1 += 1;
-                    if e.1 > WS_ACCEPTS_PER_10S {
-                        continue; // dropped without an answer
-                    }
+                if !accept_allowed(&limit, from.ip()) {
+                    continue; // dropped without an answer
                 }
                 let (cfg, sessions, relay) = (cfg.clone(), sessions.clone(), relay.clone());
                 tokio::spawn(async move {
@@ -2691,6 +2755,49 @@ async fn run_server(cfg: Cfg) {
                     let (r, w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, false, ctl.clone()));
                     let hooks = WsHooks { wire: w.wire.clone(), ctl };
                     serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, from.to_string(), Some(hooks), up).await;
+                });
+            }
+        });
+    }
+    if !cfg.listen_wss.is_empty() {
+        let key_file = cfg.key_file.clone().unwrap_or_default();
+        let (tcfg, pin) = match tls::server_config(cfg.tls_cert.as_deref(), cfg.tls_key.as_deref(), &key_file) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("-listen-wss: {e}");
+                std::process::exit(2);
+            }
+        };
+        eprintln!("[tls] wss on {}: certificate pin (give it to the clients as -tls-pin): {pin}", cfg.listen_wss);
+        let wl = TcpListener::bind(&cfg.listen_wss).await.expect("listen-wss");
+        let acceptor = tokio_rustls::TlsAcceptor::from(tcfg);
+        let (cfg, sessions, relay) = (cfg.clone(), sessions.clone(), relay.clone());
+        tokio::spawn(async move {
+            let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
+            loop {
+                let (c, from) = match wl.accept().await {
+                    Ok(x) => x,
+                    Err(_) => continue,
+                };
+                if !accept_allowed(&limit, from.ip()) {
+                    continue;
+                }
+                let (cfg, sessions, relay, acceptor) = (cfg.clone(), sessions.clone(), relay.clone(), acceptor.clone());
+                tokio::spawn(async move {
+                    tune_fd(&cfg, c.as_raw_fd());
+                    let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
+                    let n = Arc::new(AtomicU64::new(0));
+                    let Ok(Ok(mut t)) = timeout(Duration::from_secs(10), acceptor.accept(CountIo { s: c, n: n.clone() })).await else {
+                        return;
+                    };
+                    let Ok(Ok(Some(_))) = timeout(Duration::from_secs(10), ws::server_upgrade(&mut t, ws::PATH)).await else {
+                        return;
+                    };
+                    let (r, w) = tokio::io::split(t);
+                    let ctl = ws::new_ctl();
+                    let (r, w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, false, ctl.clone()));
+                    // offsets are socket bytes: the CountIo counter covers the TLS handshake, the upgrade and every record
+                    serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, from.to_string(), Some(WsHooks { wire: n, ctl }), 0).await;
                 });
             }
         });
@@ -2971,9 +3078,18 @@ async fn real_main() {
         std::process::exit(2);
     }
     if args[1] == "client" {
-        if cfg.connect.is_empty() && cfg.connect_ws.is_empty() {
-            eprintln!("client needs -connect (or -connect-ws)");
+        if cfg.connect.is_empty() && cfg.connect_ws.is_empty() && cfg.connect_wss.is_empty() {
+            eprintln!("client needs -connect (or -connect-ws, -connect-wss)");
             std::process::exit(2);
+        }
+        if !cfg.connect_wss.is_empty() {
+            match tls::client_config(cfg.tls_pin.as_deref(), cfg.tls_ca.as_deref()) {
+                Ok(t) => cfg.tls_client = Some(t),
+                Err(e) => {
+                    eprintln!("-connect-wss: {e}");
+                    std::process::exit(2);
+                }
+            }
         }
         if let Some(addr) = cfg.metrics.clone() {
             tokio::spawn(metrics::serve(addr, || Box::pin(async { (metrics::CLIENT_SESSIONS.lock().unwrap().iter().map(|s| ("session=\"client\"".to_string(), s.clone())).collect(), None) })));
