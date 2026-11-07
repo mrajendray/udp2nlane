@@ -308,24 +308,29 @@ fn auto_next(cur: u64, share: f64, target: f64, binding: f64, min: u64, max: u64
     next.clamp(min * 1000, max * 1000)
 }
 
-/// one estimator for -lane-redial and -lane-weight: a lane's retransmitted share (%) over the last 3 s (4 one-second samples of
-/// (bytes_retrans, bytes_sent)); None until 4 samples and 500 KB were sent; a restarted connection clears the history
-fn window_share(hist: &mut VecDeque<(u64, u64)>, cur: (u64, u64)) -> Option<f64> {
+/// one estimator for -lane-redial and -lane-weight: a lane's retransmitted share (%) and retransmitted bytes over a window of 1-second samples of
+/// (bytes_retrans, bytes_sent). The window is 3 s, stretched (up to 15 s) until at least 2 MB were sent, so a low rate still gives a meaningful share;
+/// None while that is not reached; a restarted connection clears the history. Callers also require MIN_RETX_BYTES retransmitted (30 segments) before they
+/// call a lane weak.
+const MIN_RETX_BYTES: u64 = 43_400;
+fn window_share(hist: &mut VecDeque<(u64, u64)>, cur: (u64, u64)) -> Option<(f64, u64)> {
     if let Some(&(_, sb)) = hist.back() {
         if cur.1 < sb {
             hist.clear();
         }
     }
     hist.push_back(cur);
-    while hist.len() > 4 {
+    while hist.len() > 16 {
         hist.pop_front();
     }
-    if hist.len() < 4 {
-        return None;
+    for span in 3..hist.len() {
+        let (r0, s0) = hist[hist.len() - 1 - span];
+        let (ds, dr) = (cur.1.saturating_sub(s0), cur.0.saturating_sub(r0));
+        if ds >= 2_000_000 {
+            return Some((dr as f64 / ds as f64 * 100.0, dr));
+        }
     }
-    let (r0, s0) = hist[0];
-    let (ds, dr) = (cur.1.saturating_sub(s0), cur.0.saturating_sub(r0));
-    if ds >= 500_000 { Some(dr as f64 / ds as f64 * 100.0) } else { None }
+    None
 }
 
 // ------------------------------------------------------------------ CoDel (RFC 8289), one decision per dequeued packet
@@ -516,17 +521,21 @@ impl Session {
         loop {
             sleep(Duration::from_secs(1)).await;
             let mut share: Vec<Option<f64>> = vec![None; n];
+            let mut retxb = vec![0u64; n];
             for (i, l) in self.lanes.iter().enumerate() {
                 if !l.alive.load(Relaxed) {
                     hist[i].clear();
                     l.penalty.store(0, Relaxed);
                     continue;
                 }
-                share[i] = window_share(&mut hist[i], (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed)));
+                if let Some((sh, rb)) = window_share(&mut hist[i], (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed))) {
+                    share[i] = Some(sh);
+                    retxb[i] = rb;
+                }
             }
             for i in 0..n {
                 let pen = match share[i] {
-                    Some(sh) if sh > 0.3 => {
+                    Some(sh) if sh > 0.3 && retxb[i] >= MIN_RETX_BYTES => {
                         let mut others: Vec<f64> = (0..n).filter(|&j| j != i).filter_map(|j| share[j]).collect();
                         others.sort_by(|a, b| a.partial_cmp(b).unwrap());
                         let med = if others.is_empty() { 0.0 } else { others[others.len() / 2] };
@@ -549,12 +558,16 @@ impl Session {
             sleep(Duration::from_secs(1)).await;
             let now = now_ns();
             let mut share: Vec<Option<f64>> = vec![None; n];
+            let mut retxb = vec![0u64; n];
             for (i, l) in self.lanes.iter().enumerate() {
                 if !l.alive.load(Relaxed) {
                     hist[i].clear();
                     continue;
                 }
-                share[i] = window_share(&mut hist[i], (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed)));
+                if let Some((sh, rb)) = window_share(&mut hist[i], (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed))) {
+                    share[i] = Some(sh);
+                    retxb[i] = rb;
+                }
             }
             let mut weak: Option<(usize, f64, f64)> = None;
             for i in 0..n {
@@ -562,7 +575,7 @@ impl Session {
                 let mut others: Vec<f64> = (0..n).filter(|&j| j != i).filter_map(|j| share[j]).collect();
                 others.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let med = if others.is_empty() { 0.0 } else { others[others.len() / 2] };
-                if sh > 1.0 && sh > 3.0 * med {
+                if sh > 1.0 && sh > 3.0 * med && retxb[i] >= MIN_RETX_BYTES {
                     strikes[i] += 1;
                     if strikes[i] >= 2 && weak.map(|w| sh > w.1).unwrap_or(true) {
                         weak = Some((i, sh, med));
@@ -2098,6 +2111,25 @@ mod tests {
         }
         assert!(s.iq_cap.load(Relaxed) > 0);
         assert!(s.iq_bytes.load(Relaxed) <= 250_000);
+    }
+
+    #[test]
+    fn the_loss_share_window_needs_volume() {
+        let mut h = VecDeque::new();
+        // 100 KB per second sent, 50 KB retransmitted in total: below 2 MB sent for 15 s -> no verdict
+        for i in 0..16u64 {
+            assert!(window_share(&mut h, (i * 3_000, i * 100_000)).is_none());
+        }
+        // 1 MB/s: the window stretches to 2 s... but is never shorter than 3 s
+        let mut h = VecDeque::new();
+        let mut got = None;
+        for i in 0..8u64 {
+            got = window_share(&mut h, (i * 20_000, i * 1_000_000));
+        }
+        let (sh, rb) = got.unwrap();
+        assert!((sh - 2.0).abs() < 1e-9 && rb == 60_000, "{sh} {rb}");
+        // a restarted connection clears the history
+        assert!(window_share(&mut h, (0, 10)).is_none());
     }
 
     #[test]
