@@ -134,12 +134,122 @@ fn parse_peers(text: &str) -> Result<RelayTable, String> {
     Ok(t)
 }
 
+/// the first channel number of the dynamic range (away devices); 1..63 are static routes
+const DYN_FIRST: u8 = 64;
+const DEV_IDLE: Duration = Duration::from_secs(180);   // a device channel idle this long is freed
+const DEV_REUSE_IDLE: Duration = Duration::from_secs(30); // a full pool reuses the least recently used channel only if it was idle this long
+
+/// a public UDP port on the relay where the away devices of one site connect (dual-stack)
+struct DevPort {
+    port: u16,
+    site: PubKey,
+    site_name: String,
+    sock: Arc<UdpSocket>,
+    chan_new: AtomicU64,
+    chan_expired: AtomicU64,
+    chan_full: AtomicU64,   // a new source found no free channel
+    rate_drop: AtomicU64,   // dropped by the per-source bucket or the allocation limiter
+    no_site: AtomicU64,     // the site is not connected
+    rx_pk: AtomicU64,
+    rx_bytes: AtomicU64,
+    tx_pk: AtomicU64,
+    tx_bytes: AtomicU64,
+}
+
+struct DevEntry {
+    chan: u8,
+    last: Instant,
+    tokens: f64, // per-source bucket: 5,000 packets/s, burst 2,000
+    t: Instant,
+}
+
+#[derive(Default)]
+struct DevState {
+    by_addr: HashMap<(PubKey, SocketAddr), DevEntry>,
+    by_chan: HashMap<(PubKey, u8), (SocketAddr, Arc<DevPort>)>,
+    alloc_tokens: HashMap<PubKey, (f64, Instant)>, // new channels per site: 20 per second, burst 40
+}
+
+/// the channel of a device source, allocated on first sight; Err(true) = rate limited, Err(false) = no free channel
+fn dev_channel(st: &mut DevState, dp: &Arc<DevPort>, from: SocketAddr, now: Instant) -> Result<u8, bool> {
+    let key = (dp.site, from);
+    if let Some(e) = st.by_addr.get_mut(&key) {
+        e.tokens = (e.tokens + now.duration_since(e.t).as_secs_f64() * 5000.0).min(2000.0);
+        e.t = now;
+        if e.tokens < 1.0 {
+            return Err(true);
+        }
+        e.tokens -= 1.0;
+        e.last = now;
+        return Ok(e.chan);
+    }
+    let a = st.alloc_tokens.entry(dp.site).or_insert((40.0, now));
+    a.0 = (a.0 + now.duration_since(a.1).as_secs_f64() * 20.0).min(40.0);
+    a.1 = now;
+    if a.0 < 1.0 {
+        return Err(true);
+    }
+    // the lowest free dynamic channel of this site, else the least recently used one if it has been idle long enough
+    let used: std::collections::HashSet<u8> = st.by_chan.keys().filter(|(k, _)| *k == dp.site).map(|(_, c)| *c).collect();
+    let chan = match (DYN_FIRST..=255u8).find(|c| !used.contains(c)) {
+        Some(c) => c,
+        None => {
+            let lru = st.by_addr.iter().filter(|((k, _), _)| *k == dp.site).min_by_key(|(_, e)| e.last).map(|((_, a), e)| (*a, e.chan, e.last));
+            match lru {
+                Some((addr, c, last)) if now.duration_since(last) > DEV_REUSE_IDLE => {
+                    st.by_addr.remove(&(dp.site, addr));
+                    st.by_chan.remove(&(dp.site, c));
+                    dp.chan_expired.fetch_add(1, Relaxed);
+                    c
+                }
+                _ => return Err(false),
+            }
+        }
+    };
+    st.alloc_tokens.get_mut(&dp.site).unwrap().0 -= 1.0;
+    st.by_addr.insert(key, DevEntry { chan, last: now, tokens: 2000.0, t: now });
+    st.by_chan.insert((dp.site, chan), (from, dp.clone()));
+    dp.chan_new.fetch_add(1, Relaxed);
+    Ok(chan)
+}
+
+/// free the channels of devices that have been quiet for DEV_IDLE
+fn dev_expire(st: &mut DevState, now: Instant) {
+    let dead: Vec<(PubKey, SocketAddr, u8)> = st.by_addr.iter().filter(|(_, e)| now.duration_since(e.last) > DEV_IDLE).map(|((k, a), e)| (*k, *a, e.chan)).collect();
+    for (k, a, c) in dead {
+        st.by_addr.remove(&(k, a));
+        if let Some((_, dp)) = st.by_chan.remove(&(k, c)) {
+            dp.chan_expired.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn bind_dual(port: u16) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+    let sock = match Socket::new(Domain::IPV6, Type::DGRAM, None) {
+        Ok(s) if s.set_only_v6(false).is_ok() => {
+            s.bind(&SocketAddr::from(([0u16; 8], port)).into())?;
+            s
+        }
+        _ => {
+            // no IPv6 on this host: IPv4 only
+            let s = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+            s.bind(&SocketAddr::from(([0u8; 4], port)).into())?;
+            s
+        }
+    };
+    sock.set_nonblocking(true)?;
+    UdpSocket::from_std(sock.into())
+}
+
 /// the relay's live state: which session currently serves which site, and its counters
 struct Relay {
     path: String,
     mtime: Mutex<Option<std::time::SystemTime>>,
     cur_table: Mutex<Arc<RelayTable>>, // the peers file, re-read when it changes (add or revoke a site without a restart)
     current: Mutex<HashMap<PubKey, Arc<Session>>>,
+    devs: Mutex<DevState>,
+    devports: std::sync::OnceLock<Vec<Arc<DevPort>>>,
     sites_pub: Mutex<HashMap<PubKey, String>>, // site -> the public address of its newest lane connection (for the metrics and, later, hole punching)
     fwd: AtomicU64,        // frames re-framed to another session
     no_route: AtomicU64,   // frames on a (site, channel) with no route
@@ -170,6 +280,12 @@ impl Relay {
     }
 }
 
+/// a client-side dynamic channel: the local socket of one away device (closed when idle)
+struct DynSock {
+    sock: Arc<UdpSocket>,
+    last: AtomicI64,
+}
+
 /// a client-side channel: a local UDP port that stands for the far side of a route
 struct ChanSock {
     sock: Arc<UdpSocket>,
@@ -189,6 +305,7 @@ struct Cfg {
     peers: Option<String>,             // server: -peers FILE: the allowed clients (public keys) and, in relay mode, the routes
     ident: Option<Arc<SigningKey>>,    // loaded from key_file at start
     server_pub: Option<PubKey>,
+    device_forward: Option<String>,    // client: -device-forward ADDR: where the frames of dynamic channels go (the site's WireGuard)
     listen_chans: Vec<(u8, u16)>,      // client: -listen-chan K:PORT (repeatable): channel K on local UDP port PORT
     cc: String,
     lowat: i32,
@@ -240,7 +357,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), forward: String::new(), lanes: 4, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -254,6 +371,8 @@ fn parse(args: &[String]) -> Cfg {
             "forward" => c.forward = v,
             "lanes" => c.lanes = v.parse().unwrap_or(8),
             "metrics" => c.metrics = Some(v),
+            "threads" => {} // read before the runtime starts (main)
+            "device-forward" => c.device_forward = Some(v),
             "key-file" => c.key_file = Some(v),
             "server-key" => c.server_key = Some(v),
             "peers" => c.peers = Some(v),
@@ -635,6 +754,8 @@ struct Session {
     wait_ns: AtomicU64,
     relay: std::sync::OnceLock<Arc<Relay>>, // server in relay mode
     chan_socks: Mutex<HashMap<u8, Arc<ChanSock>>>, // client: the local ports of -listen-chan
+    dyn_socks: Mutex<HashMap<u8, Arc<DynSock>>>,   // client: one socket per dynamic channel (-device-forward)
+    me: std::sync::OnceLock<std::sync::Weak<Session>>,
     src: Mutex<String>,  // server: the TCP source address of the first lane (for the takeover log)
     site: std::sync::OnceLock<PubKey>, // server: the public key this session's first lane authenticated with
     chan_drop: AtomicU64, // frames for a channel this build does not serve (channel != 0)
@@ -667,7 +788,7 @@ impl Session {
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
             cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
-            seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
+            seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
             last_rx: AtomicI64::new(now_ns()),
@@ -1418,6 +1539,23 @@ impl Session {
             let Some(&me) = self.site.get() else {
                 return;
             };
+            if chan >= DYN_FIRST {
+                // an away device of this site: out of the device port it came in on, to its address
+                let ent = relay.devs.lock().unwrap().by_chan.get(&(me, chan)).map(|(a, dp)| (*a, dp.clone()));
+                match ent {
+                    Some((addr, dp)) => {
+                        if dp.sock.try_send_to(body, addr).is_ok() {
+                            dp.tx_pk.fetch_add(1, Relaxed);
+                            dp.tx_bytes.fetch_add(body.len() as u64, Relaxed);
+                        }
+                    }
+                    None => {
+                        relay.no_route.fetch_add(1, Relaxed);
+                    }
+                }
+                self.delivered.fetch_add(1, Relaxed);
+                return;
+            }
             let Some(&(to_site, to_chan)) = relay.snapshot().routes.get(&(me, chan)) else {
                 relay.no_route.fetch_add(1, Relaxed);
                 return;
@@ -1433,6 +1571,10 @@ impl Session {
                 }
             }
             self.delivered.fetch_add(1, Relaxed);
+            return;
+        }
+        if chan >= DYN_FIRST {
+            self.deliver_device(chan, body);
             return;
         }
         let cs = self.chan_socks.lock().unwrap().get(&chan).cloned();
@@ -1451,6 +1593,55 @@ impl Session {
                 self.chan_drop.fetch_add(1, Relaxed);
             }
         }
+    }
+
+    /// client side, dynamic channel (an away device behind the relay): one local UDP socket per channel, created on first use, connected to
+    /// `-device-forward` (the site's WireGuard); to WireGuard every device is a different source port, so its own roaming handles a device that moves
+    fn deliver_device(&self, chan: u8, body: &[u8]) {
+        let Some(fwd) = self.cfg.device_forward.clone() else {
+            self.chan_drop.fetch_add(1, Relaxed);
+            return;
+        };
+        let now = now_ns();
+        let existing = self.dyn_socks.lock().unwrap().get(&chan).cloned();
+        let ds = match existing {
+            Some(d) => d,
+            None => {
+                let Some(me) = self.me.get().and_then(|w| w.upgrade()) else {
+                    return;
+                };
+                let std_sock = match std::net::UdpSocket::bind("127.0.0.1:0").and_then(|x| x.connect(fwd.as_str()).map(|_| x)).and_then(|x| x.set_nonblocking(true).map(|_| x)) {
+                    Ok(x) => x,
+                    Err(_) => {
+                        self.chan_drop.fetch_add(1, Relaxed);
+                        return;
+                    }
+                };
+                let Ok(sock) = UdpSocket::from_std(std_sock) else {
+                    return;
+                };
+                let sock = Arc::new(sock);
+                let ds = Arc::new(DynSock { sock: sock.clone(), last: AtomicI64::new(now) });
+                self.dyn_socks.lock().unwrap().insert(chan, ds.clone());
+                let (ds2, me2) = (ds.clone(), me.clone());
+                let h = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    while let Ok(n) = ds2.sock.recv(&mut buf).await {
+                        ds2.last.store(now_ns(), Relaxed);
+                        me2.intake(&buf[..n], chan).await;
+                    }
+                });
+                me.tasks.lock().unwrap().push(h.abort_handle());
+                ds
+            }
+        };
+        ds.last.store(now, Relaxed);
+        // straight on the descriptor: a socket created a moment ago is not yet marked writable by the runtime, and try_send would refuse the first datagrams
+        let r = unsafe { libc::send(ds.sock.as_raw_fd(), body.as_ptr() as *const libc::c_void, body.len(), libc::MSG_DONTWAIT) };
+        if r < 0 {
+            self.udp_out_drop.fetch_add(1, Relaxed);
+        }
+        self.delivered.fetch_add(1, Relaxed);
     }
 
     fn emit(&self, pool: &mut Vec<Vec<u8>>, out: &mut Vec<Vec<u8>>, p: Vec<u8>) {
@@ -2025,6 +2216,19 @@ async fn run_client_session(cfg: Cfg) {
     getrandom::getrandom(&mut sid).unwrap();
     let s = Session::new(&cfg, cfg.lanes, udp.clone(), false);
     metrics::CLIENT_SESSIONS.lock().unwrap().push(s.clone());
+    let _ = s.me.set(Arc::downgrade(&s));
+    {
+        // close the sockets of devices that have been quiet for DEV_IDLE
+        let s2 = s.clone();
+        let h = tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(10)).await;
+                let now = now_ns();
+                s2.dyn_socks.lock().unwrap().retain(|_, d| now - d.last.load(Relaxed) < DEV_IDLE.as_nanos() as i64);
+            }
+        });
+        s.tasks.lock().unwrap().push(h.abort_handle());
+    }
     for &(k, port) in &cfg.listen_chans {
         // one local UDP port per far side (relay mode): what arrives there is sent as channel k, frames of channel k go back out of it
         let host = cfg.listen.rsplit_once(':').map(|x| x.0).unwrap_or("127.0.0.1");
@@ -2124,8 +2328,64 @@ async fn run_server(cfg: Cfg) {
             std::process::exit(2);
         });
         eprintln!("[peers] {} sites, {} route ends, {} device ports (device ports are served from a later version)", table.sites.len(), table.routes.len(), table.device_ports.len());
-        Arc::new(Relay { path: path.clone(), mtime: Mutex::new(std::fs::metadata(path).and_then(|m| m.modified()).ok()), cur_table: Mutex::new(Arc::new(table)), current: Mutex::new(HashMap::new()), sites_pub: Mutex::new(HashMap::new()), fwd: AtomicU64::new(0), no_route: AtomicU64::new(0), route_down: AtomicU64::new(0), takeover: AtomicU64::new(0) })
+        Arc::new(Relay { path: path.clone(), mtime: Mutex::new(std::fs::metadata(path).and_then(|m| m.modified()).ok()), cur_table: Mutex::new(Arc::new(table)), current: Mutex::new(HashMap::new()), devs: Mutex::new(DevState::default()), devports: std::sync::OnceLock::new(), sites_pub: Mutex::new(HashMap::new()), fwd: AtomicU64::new(0), no_route: AtomicU64::new(0), route_down: AtomicU64::new(0), takeover: AtomicU64::new(0) })
     });
+    if let Some(r) = &relay {
+        let mut dps = Vec::new();
+        for (port, site_name) in r.snapshot().device_ports.clone() {
+            let Some((&pk, _)) = r.snapshot().sites.iter().find(|(_, v)| v.name == site_name) else {
+                continue;
+            };
+            let port: u16 = port.parse().unwrap_or_else(|_| {
+                eprintln!("device-port {port}: not a port number");
+                std::process::exit(2);
+            });
+            let sock = bind_dual(port).unwrap_or_else(|e| {
+                eprintln!("device-port {port}: {e}");
+                std::process::exit(2);
+            });
+            dps.push(Arc::new(DevPort { port, site: pk, site_name, sock: Arc::new(sock), chan_new: AtomicU64::new(0), chan_expired: AtomicU64::new(0), chan_full: AtomicU64::new(0), rate_drop: AtomicU64::new(0), no_site: AtomicU64::new(0), rx_pk: AtomicU64::new(0), rx_bytes: AtomicU64::new(0), tx_pk: AtomicU64::new(0), tx_bytes: AtomicU64::new(0) }));
+        }
+        for dp in &dps {
+            eprintln!("[relay] device port {} (dual-stack) -> site {}", dp.port, dp.site_name);
+            let (r2, dp2) = (r.clone(), dp.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let Ok((n, from)) = dp2.sock.recv_from(&mut buf).await else { continue };
+                    let from = SocketAddr::new(from.ip().to_canonical(), from.port());
+                    dp2.rx_pk.fetch_add(1, Relaxed);
+                    dp2.rx_bytes.fetch_add(n as u64, Relaxed);
+                    let chan = dev_channel(&mut r2.devs.lock().unwrap(), &dp2, from, Instant::now());
+                    match chan {
+                        Ok(c) => {
+                            let dest = r2.current.lock().unwrap().get(&dp2.site).cloned();
+                            match dest {
+                                Some(d) => d.intake_nowait(&buf[..n], c),
+                                None => {
+                                    dp2.no_site.fetch_add(1, Relaxed);
+                                }
+                            }
+                        }
+                        Err(true) => {
+                            dp2.rate_drop.fetch_add(1, Relaxed);
+                        }
+                        Err(false) => {
+                            dp2.chan_full.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        let _ = r.devports.set(dps);
+        let r3 = r.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(10)).await;
+                dev_expire(&mut r3.devs.lock().unwrap(), Instant::now());
+            }
+        });
+    }
     if let Some(addr) = cfg.metrics.clone() {
         let (ss, rl) = (sessions.clone(), relay.clone());
         tokio::spawn(metrics::serve(addr, move || {
@@ -2383,7 +2643,12 @@ fn main() {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 65536);
     }
-    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime").block_on(real_main());
+    // worker threads: -threads N, else TOKIO_WORKER_THREADS, else 2 (one worker per core cost 3x the CPU per packet in the lab and fights WireGuard on small routers)
+    let args: Vec<String> = std::env::args().collect();
+    let from_flag = args.iter().position(|a| a == "-threads").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
+    let from_env = std::env::var("TOKIO_WORKER_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
+    let threads = from_flag.or(from_env).unwrap_or(2).max(1);
+    tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().expect("runtime").block_on(real_main());
 }
 
 async fn real_main() {

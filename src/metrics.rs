@@ -156,6 +156,29 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
             o.head(name, "counter", help);
             let _ = writeln!(o.s, "{name} {v}");
         }
+        if let Some(dps) = r.devports.get() {
+            for (name, typ, help, f) in [
+                ("udp2nlane_device_port_rx_packets_total", "counter", "datagrams received from away devices", (|d: &DevPort| d.rx_pk.load(Relaxed) as f64) as fn(&DevPort) -> f64),
+                ("udp2nlane_device_port_rx_bytes_total", "counter", "bytes received from away devices", |d| d.rx_bytes.load(Relaxed) as f64),
+                ("udp2nlane_device_port_tx_packets_total", "counter", "datagrams sent to away devices", |d| d.tx_pk.load(Relaxed) as f64),
+                ("udp2nlane_device_port_tx_bytes_total", "counter", "bytes sent to away devices", |d| d.tx_bytes.load(Relaxed) as f64),
+                ("udp2nlane_device_port_channels_new_total", "counter", "dynamic channels allocated (new device sources, including roams)", |d| d.chan_new.load(Relaxed) as f64),
+                ("udp2nlane_device_port_channels_expired_total", "counter", "dynamic channels freed after 180 s idle or reused", |d| d.chan_expired.load(Relaxed) as f64),
+                ("udp2nlane_device_port_channels_full_total", "counter", "new sources dropped: no free channel", |d| d.chan_full.load(Relaxed) as f64),
+                ("udp2nlane_device_port_rate_drop_total", "counter", "datagrams dropped by the per-source bucket or the allocation limiter", |d| d.rate_drop.load(Relaxed) as f64),
+                ("udp2nlane_device_port_site_down_total", "counter", "datagrams dropped because the site is not connected", |d| d.no_site.load(Relaxed) as f64),
+            ] {
+                o.head(name, typ, help);
+                for d in dps {
+                    let _ = writeln!(o.s, "{name}{{port=\"{}\",site=\"{}\"}} {}", d.port, esc(&d.site_name), num(f(d)));
+                }
+            }
+            o.head("udp2nlane_device_channels", "gauge", "dynamic channels in use now");
+            let st = r.devs.lock().unwrap();
+            for d in dps {
+                let _ = writeln!(o.s, "udp2nlane_device_channels{{port=\"{}\",site=\"{}\"}} {}", d.port, esc(&d.site_name), st.by_chan.keys().filter(|(k, _)| *k == d.site).count());
+            }
+        }
         o.head("udp2nlane_site_info", "gauge", "configured sites; addr = the public address:port of the newest lane connection (empty if never connected)");
         let table = r.snapshot();
         let addrs = r.sites_pub.lock().unwrap().clone();

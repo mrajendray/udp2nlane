@@ -32,4 +32,6 @@ o=$(timeout 60 python3 $W/relay_test.py $BIN 2>&1 | tail -2 | tr '\n' ' ')
 chk "7 relay static routes" $(echo "$o" | grep -q PASS && echo 1 || echo 0) "$(echo "$o" | cut -c1-110)"
 o=$(timeout 60 python3 $W/metrics_test.py $BIN 2>&1 | tail -2 | tr '\n' ' ')
 chk "8 metrics endpoint" $(echo "$o" | grep -q PASS && echo 1 || echo 0) "$(echo "$o" | cut -c1-110)"
+o=$(timeout 90 python3 $W/devport_test.py $BIN 2>&1 | tail -3 | tr '\n' ' ')
+chk "9 device ports and roaming" $(echo "$o" | grep -q '^PASS\|PASS |' && echo 1 || echo 0) "$(echo "$o" | cut -c1-120)"
 exit $fail
