@@ -91,6 +91,20 @@ Topology: namespaces `relay` (public 198.18.1.1), `siteA`, `siteB`, `dev` (an aw
 8. Faults on the relay: kill and restart the relay (epoch reset of both sites, routes come back, devices re-handshake), kill a site client (route_down, then recovery), black-hole one lane of a site.
 9. 24 h soak with two sites and one device at 20 Mbit each, as the current soak.
 
+## 6a. Measured so far (netns, 10 ms one-way delay per veth hop, per-site bucket 300 Mbit, WireGuard + iperf3, full-size 1200 B ping; v0.0.29/0.0.30)
+**Second-hop cost** (`relay_hop.sh`; 1 hop = site a to the relay's own WireGuard, RTT 20 ms; 2 hops = site a to site b through the relay, RTT 40 ms):
+
+| streams, direction | 1 hop Mbit | 2 hops Mbit | 1 hop p50 / p95 ms | 2 hops p50 / p95 ms |
+|---|---|---|---|---|
+| 1, up | 277 | 270 | 24.9 / 28.6 | 42.0 / 48.7 |
+| 1, down | 281 | 275 | 23.4 / 43.4 | 42.7 / 49.2 |
+| 8, up | 277 | 277 | 28.5 / 68.3 | 50.7 / 98.6 |
+| 8, down | 277 | 273 | 28.3 / 77.6 | 49.5 / 117.0 |
+
+Goodput is within 2.5% of the single hop (the bucket binds both). The p50 of the relayed path is the single-hop value plus the second path delay (+20 ms RTT): the queueing excess over the idle RTT is 2-10 ms at both, i.e. the second re-framing hop adds about 2 ms to the median. The tails add up: p95 at 8 streams is 68-78 ms for one hop and 99-117 ms for two (two independent hops' tails).
+
+**Relay faults** (`relay_faults.sh`, 5,000 pkt/s of 1,000 B from site a to site b through the route for 26 s): relay killed at 8 s and restarted 1 s later: 98.1-98.7% delivered, 1-2 s without delivery, both sites reconnect by themselves (epoch reset); client b killed at 8 s and restarted at 11 s: 88.0% (the 3 s outage plus 1 s), relay counted 15,232 `route_down` frames while b was away and forwarded again 1 s after b came back; one lane of site a black-holed t=8..20 s with the route up: 99.9% delivered, no outage second.
+
 ## 7. Work packages (each a version on the 0.0.N line, behind flags)
 - 0.0.27: `-relay` table parser (unit tests; per-site rate/intake), `-listen-chan`, channel demux in the client and the relay's re-framer for static routes through the destination session's bucket, session takeover log + `site_takeover`; tests 1, 2 (incl. the second-hop measurement), 6, 8.
 - 0.0.28: **`-metrics 127.0.0.1:PORT`**: Prometheus text over HTTP, off the packet path (a separate task reading atomics): everything the stats line has (session counters, hold-time and intake histograms as histogram metrics, rate_now, redials/rests/resets) and per-lane values labelled by lane index and local port (bytes sent, retransmitted, rtt, cwnd, ca state, queue depth, resting). The lab then reads the endpoint instead of parsing the stats line (which broke twice on 2026-11-07).

@@ -1562,11 +1562,12 @@ impl Session {
             };
             let dest = relay.current.lock().unwrap().get(&to_site).cloned();
             match dest {
-                Some(d) => {
+                // a destination session whose lanes are all down is a site that is not connected (its old session lingers until it idles out)
+                Some(d) if d.lanes.iter().any(|l| l.alive.load(Relaxed)) => {
                     relay.fwd.fetch_add(1, Relaxed);
                     d.intake_nowait(body, to_chan);
                 }
-                None => {
+                _ => {
                     relay.route_down.fetch_add(1, Relaxed);
                 }
             }
