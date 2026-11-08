@@ -1,23 +1,21 @@
-# udp2nlane (formerly udp2ntcp): one UDP flow over N outbound TCP lanes
+# udp2nlane (formerly udp2ntcp): one UDP flow over N outbound lanes (UDP first, TCP / ws / wss behind it)
 
-Status: lab-proven, **not in production**. Code `udp2nlane` (Rust, tokio; `udp2ntcp-rs` is a symlink for old paths), binary `bin/udp2nlane-0.0.28` (this page describes
-v0.0.28; lab kind `u2n`, alias `u2l`, old binary names `udp2ntcp-rs-*` still work in the lab). Relay mode: `.agent/kb/RELAY.md` (design). Versions: one 0.0.N line, everything behind flags; v0.1 is tagged after a week of use. Development history, every rejected idea and the older measurements: `.agent/history/versions.md`. Lab: `lab/bufexp2.py`
-(matrices `m1`..`m5`, `s9`..`s12`), analysis `lab/analyze_peak.py`, fault-test scripts in `tests/netns/` (copies of the
-`/tmp/u2nbench` scripts listed below).
+Status: lab-proven, **not in production**. Code `udp2nlane` (Rust, tokio; `udp2ntcp-rs` is a symlink for old paths), tagged binary `bin/udp2nlane-0.0.55` (this page describes 0.0.55; 0.0.56 is in test, its items are named as such; lab kind `u2n`, alias `u2l`, old binary names `udp2ntcp-rs-*` still work in the lab). Relay mode and its runbook: `.agent/kb/RELAY.md`. UDP lane design and measurements: `.agent/kb/UDPLANE.md` (and -REPAIR / -HOTPATH / -STEP4 / -FEC design pages). Versions: one 0.0.N line, everything behind flags; v0.1 is tagged after a week of use. Development history, every rejected idea and the older measurements: `.agent/history/versions.md`. Lab: `lab/bufexp2.py` (matrices `q1`, `q2`, `u2n`, ...), fault-test scripts in `tests/netns/`, job queue `lab/jobq.sh`, hand-over `docs/LAB-HANDOVER.md`.
 
 ## 1. What it is, and why
 ```
-WireGuard -UDP-> client == N outbound TCP lanes ==> server -UDP-> WireGuard
+WireGuard -UDP-> client == N outbound lanes ==> server -UDP-> WireGuard      lane = UDP datagrams (first choice), or TCP, ws, wss
 ```
 Goal: one unconfigured CUBIC device (one TCP stream, no tuning) gets the full line (>= 450 Mbit up and down on a ~520 Mbit fibre
 with a lossy uplink) with low latency under load, with **no port opened at site-a** (all lanes are outbound) and **no TCP split proxy**
 (WireGuard stays end to end). Per-flow lanes pin a stream to one lane (single stream 275-340 Mbit); plain per-packet striping reorders;
-MPTCP did not reach the speed. udp2ntcp stripes every datagram over all lanes **and** restores the order before WireGuard sees it.
+MPTCP did not reach the speed. udp2nlane stripes every datagram over all lanes **and** restores the order before WireGuard sees it.
+**Lane tiers (0.0.55).** A client starts on the best tier it has an address for: **udp** (`-connect-udp`, own loss repair, pacing and lane cap, less CPU on small routers), then **tcp** (`-connect`), **ws** (`-connect-ws`), **wss** (`-connect-wss`, TLS in the tool, port 8443 by convention); `-transport udp|tcp|ws|wss|auto` forces or ranks them (`auto` falls back after two failed connects and probes back, section 5b). A session can mix UDP and TCP lanes (`-lanes-udp K`). The server listens on any of them at once (`-listen`, `-listen-udp`, `-listen-ws`, `-listen-wss`). Relay mode (channels, `-peers`) is in UDP2NLANE-RELAY.md.
 
 ## 2. Wire format and handshake
 - Frame: `len u16` (bits 0-13 length, **bit 15 = fast path**, **bit 14 = a channel byte follows**) + `seq u32` (fast-path frames carry no sequence
   number: they have no reorder wait) + [channel u8] + payload. Channel 0 (absent) = the local WireGuard, today's behaviour; channels 1..255 are
-  reserved for relay mode (this build counts and drops them: `chan_drop`). Datagrams over 16,383 bytes are refused (`oversize` counter). Overhead 6 bytes per datagram (~0.4%).
+  relay mode (static routes 1..63 from the `-peers` table, dynamic device channels 64..255; a channel with no route is dropped and counted). Datagrams over 16,383 bytes are refused (`oversize` counter). Overhead 6 bytes per datagram (~0.4%).
 - Handshake **U2N4** (identities like WireGuard keys; no pre-shared secret, `-psk` is gone). Every end has an Ed25519 key pair: `udp2nlane genkey > private`,
   `udp2nlane pubkey < private`. Per lane: the server sends magic + a fresh 32-byte challenge; the client answers with its public key, session id,
   lane index/count, a nonce and a signature over (challenge, its public key, session id, lane, count, nonce); the server looks the public key up in
@@ -27,7 +25,8 @@ MPTCP did not reach the speed. udp2ntcp stripes every datagram over all lanes **
   ciphertext untouched: there is no data-plane crypto in the tool, the handshake only decides who may open lanes.
   Client: `-key-file PRIVATE -server-key SERVER_PUBLIC`; server: `-key-file PRIVATE -peers FILE`.
 - Sessions expire after `-session-idle` (24 h) with no live lane. Keys: `-key-file`, `-server-key`, `-peers` (section 2).
-- Per lane: `TCP_CONGESTION bbr`, `TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, `TCP_USER_TIMEOUT 5 s`, keepalive. Options are per socket, not system-wide.
+- **UDP lanes** use their own handshake (stateless cookie, ephemeral X25519, SipHash tag per datagram, 0.0.52: UDPLANE section 21) inside the same identities; the TCP-lane wire is unchanged.
+- Per TCP lane: `TCP_CONGESTION bbr`, `TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, `TCP_USER_TIMEOUT 5 s`, keepalive. Options are per socket, not system-wide.
 
 ## 3. How a datagram travels
 1. **Intake** (UDP reader, `recvmmsg` batch 32). Datagrams <= 150 bytes (WireGuard keepalives, small interactive) take the **fast path**: sent
@@ -42,7 +41,7 @@ MPTCP did not reach the speed. udp2ntcp stripes every datagram over all lanes **
    dropped (the inner TCP never sees reordering or duplicates, a late frame counts as the loss it was).
 
 ## 4. The recipe and what each flag adapts
-Defaults are the reference recipe; **`-rate-total MBIT` is the only line-specific setting** (default 0 = no bucket). `1`/`0` switch a piece on/off.
+Defaults are the reference recipe (values in **bold** are the defaults of 0.0.55 read from `main.rs`: `-lanes 4`, `-stats 10s`, `-wait 500ms` before the RTT rule, `-threads 1`); **`-rate-total MBIT` is the only line-specific setting** (default 0 = no bucket). `1`/`0` switch a piece on/off.
 
 | Flag (default) | What it adapts to | Measured effect |
 |---|---|---|
@@ -59,17 +58,25 @@ Defaults are the reference recipe; **`-rate-total MBIT` is the only line-specifi
 | `-rate-auto MIN:MAX` (off) | the bucket follows the lanes' retransmitted share (500 ms steps, +2%/+5% of MAX, x0.85/x0.95) with `-loss-target` | a **limiter**, not a tuner: use MAX = the known-good rate; on a lossy line below the loss floor it keeps cutting (S12: upload 261-273). Redesign (v4, delay signal) is open |
 | `-pacing-total MBIT` (off) | SO_MAX_PACING_RATE per lane = total/lanes | the old way to cap; hurts with the bucket (S10: dropped) |
 | `-threads N` (**1**) | tokio worker threads. On the real link one worker cost 15-17 us per received packet (S17) against 20-33 with two and 25-45 with one per core, and it holds 470+ Mbit with ~30% headroom (470 Mbit = 41,000 pkt/s = ~0.7 of one core on the receiving end). Use 2 above about 500 Mbit or on a relay that serves several sites at once | -30..-60% CPU |
+| `-connect-udp H:P` / `-listen-udp A` (off) | UDP lanes (section 5d); `-lanes-udp K` mixes K UDP lanes with TCP ones | no kernel TCP per lane, own repair: 5d |
+| `-cap-rule 4` (**4**), `-lane-cap 1` | the per-lane send-rate cap of UDP lanes: delay cut only when the lane is the bottleneck, floor = max(5 Mbit, 0.5 x best delivery rate), floor rises only through an unlimited slot or a drain probe (0.0.55) | cap OFF gave 257 against 373 Mbit on the 5G router; keep ON |
+| `-lane-gather-us 1000` (**1000**), `-lane-gro 1`, `-udp-gso 1` | gather window of the UDP sender, GRO on the lane socket, GSO towards WireGuard | gather: p95 +2.4 ms against +4.0 without (5d-i); GRO/GSO halve the router CPU |
+| `-metrics 127.0.0.1:P`, `-device-forward`, `-listen-chan K:PORT[:HOST:WGPORT]` | metrics endpoint; relay-mode client options (RELAY.md) | |
+| `-transport`, `-probe-s 60`, `-behind-proxy 1`, `-tls-cert/-key/-pin/-ca` | transport choice, fallback probe, reverse-proxy mode, TLS (5b) | |
 | `-udpbuf-ms`, `-udpbuf`, `-hold`, `-wait`, `-queue`, `-lowat`, `-fast 150`, `-hedge`, `-batch 32`, `-lanes 4`, `-cc bbr`, `-user-timeout 5000`, `-session-idle`, `-poll`, `-stats` | plain settings; `-udpbuf-ms` only with the intake queue off | |
 
 Not adaptive on purpose: lane count, fast threshold, hedge, batch, user timeout (protocol/host properties); the intake target (policy).
 
-## 5. Limits (known, v0.1)
+## 5. Limits (known, 0.0.55)
 - No flow fairness (traffic is encrypted): shape inside WireGuard (CAKE/fq_codel before encryption) if needed.
-- A black-holed lane costs its in-flight bytes (~1.5 MB, 0.2% of a 12 s black hole at 20k pps): they are replayed after the 5 s detection,
-  later than the reorder wait, so they arrive late and are dropped. A re-dial costs a few hundred packets (0.015%) despite `-lossless` (open).
-- `-rate-auto` is a limiter only (above). Rate must be set per line.
-- Fast-path frames bypass CoDel and the bucket (counted); a lane queue of >= 2048 frames drops further fast frames (`fast_drop`).
-- Full-size p95 at 8 streams download is the one open number (58-82 ms off-peak against the 60 ms bar). Peak-hour results of the final recipe are not in yet (evening 19:00-21:30 plan).
+- A black-holed TCP lane costs its in-flight bytes (~1.5 MB): they are replayed after the 5 s detection, later than the reorder wait, so they arrive late and are dropped. A re-dial costs a few hundred packets (0.015 %) despite `-lossless` (open). UDP lanes repair instead (5d).
+- `-rate-auto` is a limiter only. Rate must be set per line (`-rate-total`).
+- Fast-path frames bypass CoDel and the bucket (counted); a TCP lane queue of >= 2048 frames drops further fast frames (`fast_drop`).
+- **The p95 "open number" of 8-stream download is closed:** TCP and UDP lanes hold p95 within the maintainer's bar in the neighbouring controls (loaded p50 within 5 ms of plain WireGuard, p95 not more than 10 ms worse; UDPLANE 22). Peak-hour verification of 0.0.55 is still a test (test 2 at peak, job 81).
+- **Standing queue shared with other flows (known, 0.0.55 / 0.0.56 items):** with cross traffic through the same bottleneck the UDP lanes get little (job 82: 33 Mbit at p50 274 ms against 154 Mbit for TCP lanes). 0.0.55 removed the stale-floor blind spot of the cap; the shared-cut and the restore/loss-only cap mask (`U2N_CAPX`, 0.0.56 default 464) are the open levers, judged by the 0.0.56 final tests.
+- **Reordering above ~5 %** is read as loss (5d-ii: 10 % reorder 58 Mbit, 25 % 17 Mbit); the packet threshold does not adapt to late arrivals yet.
+- **UDP-policed paths:** the site-a-to-site-c link polices UDP upload to ~58 Mbit (5d-iii); UDP lanes cannot carry it and the policer is not detected: use TCP lanes there (section 9). A rate-flat-upstream detector is a later item.
+- Router CPU: on the MT7981B the lane costs 1.7x plain WireGuard per Mbit (duplex ceiling ~250-265 Mbit); user space is at its limit, eBPF is the post-v0.1 item (5c).
 - Linux only (TCP_INFO offsets are hard-coded for kernel 6.x/7.0: unacked 24, rtt 68, cwnd 80, total_retrans 100, pacing 104, bytes_acked 120, notsent 144, delivery 160, bytes_sent 200, bytes_retrans 208).
 
 ## 5c. v0.1 improvement list (decided, not started)
@@ -213,7 +220,7 @@ wss holds the tcp numbers; TLS costs about 10-15% CPU per packet on the download
 ## 9. Deployment recipe for v0.1 (decided 2026-11-09)
 **Site-a to site-c (or any path with a UDP upload police): TCP lanes.** `client -listen 127.0.0.1:PORT -connect HOST:PORT -lanes 4 -key-file K -server-key PUB -lowat 65536 -fast 150 -batch 32 -hedge 1 -rate-total 520`, the server with the same flags and `-listen`. Measured on the real link (5d-iii): 457-475 Mbit up and down, 1 and 8 streams, loaded p50 ~20 ms against an idle 21-22 ms. UDP lanes there are held to ~58 Mbit upstream and lose 25-30 % downstream, so they are not used on that link. UDP lanes stay an option for paths without a UDP police (the router and the netns results in UDPLANE.md); a detector for a rate-flat upstream (delivery rate pinned while loss stays high) is a later item. Behind a reverse proxy use ws / wss with `-behind-proxy 1` (5b).
 
-**Site-a (fibre ~520 Mbit) to the relay: 4 UDP lanes, TCP lanes as the fallback. PENDING THE MAINTAINER'S LANE-TYPE CALL (UDP lanes or TCP lanes at site-a); nothing here is deployed.** UDP: `client -listen 127.0.0.1:PORT -connect-udp RELAY:8312 -lanes 4 -key-file K -server-key PUB -lowat 65536 -fast 150 -batch 32 -hedge 1 -rate-total 520`, server `-listen-udp 0.0.0.0:8312` (+ `-listen` for the TCP fallback), lane cap rule 4 (the default of 0.0.55), intake queue at its default (`-intake-delay 5`, CoDel target 5 ms). Reference rate `-rate-total 520` is specific to this line and must be re-derived on any other. Expected (U1b, 0.0.51, 2026-11-08, 15 s cells, medians, off-peak): up 412-434 / down 484-487 Mbit on 1 stream, 442-450 / 440-486 on 8 streams, loaded p50 within 1-2 ms of TCP lanes; UDP uploads beat TCP lanes by 5-14 % (the ISP line loses 1.2-1.6 % per lane). Known weak cases: a standing queue shared with other flows (job 82: 33 Mbit, p50 274 ms, TCP lanes 154) and reorder above 5 % (5d-ii). **Fallback:** the same command with `-connect HOST:8311` (TCP lanes, 4 lanes, same flags) takes over by restarting the client; there is no automatic UDP-to-TCP switch (`-transport auto` ranks tcp / ws / wss only), so the fallback is an operator or watchdog action, triggered by the alerts of the monitoring plan (section 10).
+**Site-a (fibre ~520 Mbit) to the relay: 4 UDP lanes, TCP lanes as the fallback. PENDING THE MAINTAINER'S LANE-TYPE CALL (UDP lanes or TCP lanes at site-a); nothing here is deployed.** UDP: `client -listen 127.0.0.1:PORT -connect-udp RELAY:8312 -lanes 4 -key-file K -server-key PUB -lowat 65536 -fast 150 -batch 32 -hedge 1 -rate-total 520`, server `-listen-udp 0.0.0.0:8312` (+ `-listen` for the TCP fallback), lane cap rule 4 (the default of 0.0.55), intake queue at its default (`-intake-delay 5`, CoDel target 5 ms). Reference rate `-rate-total 520` is specific to this line and must be re-derived on any other. Expected (U1b, 0.0.51, 2026-11-08, 15 s cells, medians, off-peak): up 412-434 / down 484-487 Mbit on 1 stream, 442-450 / 440-486 on 8 streams, loaded p50 within 1-2 ms of TCP lanes; UDP uploads beat TCP lanes by 5-14 % (the ISP line loses 1.2-1.6 % per lane). Known weak cases: a standing queue shared with other flows (job 82: 33 Mbit, p50 274 ms, TCP lanes 154) and reorder above 5 % (5d-ii). **Fallback:** the same command with `-connect HOST:8311` (TCP lanes, 4 lanes, same flags) takes over by restarting the client; `-transport auto` with both `-connect-udp` and `-connect` starts on UDP and falls back to TCP after two failed connects (and probes back), but a UDP path that connects and then underperforms (a police, a standing queue) is not a failed connect, so the switch for degradation is an operator or watchdog action, triggered by the alerts of the monitoring plan (section 10).
 **site-b (MT7981B router on the maintainer's 5G): 2 UDP lanes, cap ON, data budget.** Router: `udp2nlane client -listen 127.0.0.1:3411 -connect-udp RELAY:8312 -lanes 2 -threads 1 -hedge 0 -metrics 127.0.0.1:9100 -key-file /etc/udp2nlane/router.key -server-key PUB` (aarch64 static build, 2 lanes cost the same per Mbit as 4), server side with its cap on (rule 4, never `-cap-rule 0`: cap off gave 257 against 373 Mbit). Expected (acceptance round 2026-11-08 16:05, 0.0.53): 8-stream down 373 Mbit against plain WireGuard 368-378 in the same minutes, loaded p50 49 ms against ~50 plain, 1-stream down 89 (plain median 87), duplex 186 down / 25 up; CPU 0.34 net %/Mbit = 1.7x plain WireGuard, duplex ceiling ~250-265 Mbit on this SoC. **Caveat:** the later formal round 80 (0.0.55) read 1-stream down 50 / 66 against plain 129 and is suspect (the server it started did not carry the session), so the 0.0.53 numbers stand until a repeat with the server trace. Data budget: 200 GB total, 20 GB/day on the 5G; the UDP lane adds ~1.5 % per datagram of header and retransmits plus the repair traffic, so budget a test day at the full line rate at ~15 GB per 10 minutes of 200 Mbit (the daily ledger guard of `dataledger.sh` stays at 17 GB). The bar for site-b: p50 within 5 ms of plain WireGuard in the neighbouring controls, p95 at most 10 ms worse (UDPLANE 22).
 
 ## 10. Monitoring plan (draft 2026-11-09, NOT installed; replaces the retired wglane1-4 monitors, which the maintainer said to rebuild only once satisfied with udp2nlane)
