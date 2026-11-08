@@ -37,7 +37,7 @@ Channel ranges: 0 local WireGuard, 1..63 **static** (site-to-site routes, set in
   the source of the last authenticated packet. Idle channel sockets are closed after 180 s (the relay uses the same timer).
 
 ## 4. The relay side
-### 4.1 Table file (`-relay FILE`, read at start and on SIGHUP; keys stay in `-keys FILE`)
+### 4.1 Table file (`-peers FILE`, read at start and on SIGHUP; the server key stays in `-key-file FILE`; the one file holds the sites, the routes and the device-ports)
 ```
 # sites are public keys (the peers file, `-peers`); rate = the bucket toward that site (Mbit/s), intake = its CoDel target (ms)
 site site-a    <PUBLIC KEY of site-a>    rate 520  intake 5
