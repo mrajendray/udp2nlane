@@ -1039,6 +1039,7 @@ impl Session {
         let mut last_trace = Instant::now();
         let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
         let mut last_probe = Instant::now() - Duration::from_secs(60);
+        let mut last_shared = Instant::now() - Duration::from_secs(60); // the last session-wide cut: the next one waits for the effect (2 x the largest srtt, at least 400 ms)
         loop {
             sleep(Duration::from_millis(10)).await;
             let up = self.lanes.iter().filter(|l| l.alive.load(Relaxed)).count();
@@ -1181,12 +1182,17 @@ impl Session {
                 }
                 let by_delay = if self.cfg.cap_rule == 4 { w[i].q_run >= 3 && limited && now >= w[i].mute } else if self.cfg.cap_rule == 3 { delay > 5.0 } else { delay > 10.0f64.max(0.5 * if floor.is_finite() { floor } else { 0.0 }) };
                 // rule 4, correlated queue: when EVERY live lane shows the queue (q above its threshold), the bottleneck is shared and cutting the lane that happens to qualify (then the next, then the next) starves the lane that is cut again while the lanes causing the queue barely notice; cut the session total by 20 % instead, distributed in proportion to each lane's delivered rate. A lone lane with a queue (its own path) is cut alone as before.
-                let shared = self.cfg.cap_rule == 4 && by_delay && !by_loss && {
+                let smax_ms = self.lanes.iter().map(|l| l.rtt_us.load(Relaxed) as u64).max().unwrap_or(0);
+                let hold_ok = now.duration_since(last_shared) >= Duration::from_micros((2 * smax_ms).max(400_000));
+                let shared_cond = self.cfg.cap_rule == 4 && by_delay && !by_loss && {
                     let alive: Vec<usize> = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).collect();
                     alive.len() >= 2 && alive.iter().all(|&j| { let (q, t) = (self.lanes[j].cap_q_us.load(Relaxed), self.lanes[j].cap_thr_us.load(Relaxed)); t > 0 && q > t })
                         && alive.iter().map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum::<f64>() > 1000.0
                 };
-                if shared {
+                let shared = shared_cond && hold_ok;
+                if shared_cond && !hold_ok {
+                    // a session-wide cut was made less than 2 srtt ago: wait for its effect, and do not cut one lane alone either
+                } else if shared {
                     let alive: Vec<usize> = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).collect();
                     let newsum = 0.8 * alive.iter().map(|&j| cap[j]).sum::<f64>();
                     let sbw: f64 = alive.iter().map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum();
@@ -1198,6 +1204,7 @@ impl Session {
                         peak[j] = 0.0;
                     }
                     clean[i] = 0;
+                    last_shared = now;
                     self.cap_shared.fetch_add(1, Relaxed);
                     self.cap_cuts_delay.fetch_add(1, Relaxed);
                     self.cap_cuts.fetch_add(1, Relaxed);
@@ -1255,7 +1262,10 @@ impl Session {
                     }
                     .min(ceiling);
                     if self.cfg.cap_rule == 4 && bwmax > 1000.0 {
-                        cap[i] = cap[i].min((1.1 * bwmax).max(prev_cap)); // the cap stays within 10 % of what the lane has delivered: no overshoot into a queue
+                        let alive_n = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).count().max(1) as f64;
+                        let mean = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).map(|j| cap[j]).sum::<f64>() / alive_n;
+                        // the cap stays within 10 % of what the lane has delivered (no overshoot into a queue); a lane BELOW the session mean may rise to the mean: lanes of one bottleneck can level up without adding queue (the total is what the shared cut controls), otherwise a lane cut small delivers little, its ceiling stays small and it never recovers
+                        cap[i] = cap[i].min((1.1 * bwmax).max(prev_cap).max(if prev_cap < mean && self.cfg.cap_rule == 4 { mean } else { 0.0 }));
                     }
                     self.cap_grows.fetch_add(1, Relaxed);
                 }

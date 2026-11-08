@@ -8,8 +8,8 @@ ulimit -u 3000
 BN=$(readlink -f "$1"); BR=$(readlink -f "$2"); SECS=${3:-20}; STREAMS=${4:-1}
 W=/tmp/u2nbench; LOCK=${U2N_LOCK:-$W/lock}; HERE=$(cd "$(dirname "$0")" && pwd)
 . $W/keys.env || { echo "run keys_setup.sh first"; exit 2; }
+touch /tmp/soak.pause   # BEFORE the lock: the soaks hold shared locks while their load runs and starve an exclusive request unless they see the pause file first
 exec 9> $LOCK; flock 9
-touch /tmp/soak.pause
 cleanup() { for n in u2na u2nb u2nc; do sudo ip netns pids $n 2>/dev/null | xargs -r sudo kill 2>/dev/null; done; sleep 0.3; for n in u2na u2nb u2nc; do sudo ip netns del $n 2>/dev/null; done; }
 trap 'cleanup; rm -f /tmp/soak.pause' EXIT
 echo "soaks paused; waiting ${SOAKWAIT:-10} s"; sleep ${SOAKWAIT:-10}   # was 75 s for every call; the soak loads are 20 Mbit and run on other hosts now
@@ -19,7 +19,7 @@ run_arm() { # loss arm
   # UDPBLOCK=N: all UDP datagrams of the lanes (to the server port 18390) are dropped from the start until N seconds into the iperf run; UDPLOSS=03: that percent of the lane UDP datagrams is dropped (TCP lanes untouched)
   [ -n "$UDPBLOCK" ] && sudo ip netns exec u2na iptables -A OUTPUT -o vA -p udp --dport 18390 -j DROP
   [ -n "$UDPLOSS" ] && sudo ip netns exec u2na iptables -A OUTPUT -o vA -p udp -m statistic --mode random --probability 0.$UDPLOSS -j DROP
-  local KA KB PA PB; KA=$(wg genkey); KB=$(wg genkey); PA=$(echo $KA | wg pubkey); PB=$(echo $KB | wg pubkey); echo $KA > $W/ka; echo $KB > $W/kb
+  local KA KB PA PB; KA=$(wg genkey); KB=$(wg genkey); PA=$(echo $KA | wg pubkey); PB=$(echo $KB | wg pubkey); sudo mkdir -p /etc/wireguard; echo $KA | sudo tee /etc/wireguard/u2nrt-ka > /dev/null; echo $KB | sudo tee /etc/wireguard/u2nrt-kb > /dev/null; sudo chmod 600 /etc/wireguard/u2nrt-ka /etc/wireguard/u2nrt-kb   # /etc/wireguard: Ubuntu 26.04's AppArmor profile lets wg read key files only there
   if [ $arm = P ]; then EA=198.18.0.2:51820; LB=51820
   else
     BIN=$BN; [ $arm = R -o $arm = D ] && BIN=$BR; LB=19600; EA=127.0.0.1:18460
@@ -30,8 +30,8 @@ run_arm() { # loss arm
     sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes ${LANES:-4} $XF -metrics 127.0.0.1:19101 $CK 2>${CLILOG:-/dev/null} & CP=$!
     sleep 1.5
   fi
-  sudo ip netns exec u2nb bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/kb listen-port $LB peer $PA allowed-ips 198.18.50.1/32; ip addr add 198.18.50.2/24 dev wg0; ip link set wg0 mtu 1380 up"
-  sudo ip netns exec u2na bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/ka peer $PB allowed-ips 198.18.50.2/32 endpoint $EA persistent-keepalive 25; ip addr add 198.18.50.1/24 dev wg0; ip link set wg0 mtu 1380 up"
+  sudo ip netns exec u2nb bash -c "ip link add wg0 type wireguard; wg set wg0 private-key /etc/wireguard/u2nrt-kb listen-port $LB peer $PA allowed-ips 198.18.50.1/32; ip addr add 198.18.50.2/24 dev wg0; ip link set wg0 mtu 1380 up"
+  sudo ip netns exec u2na bash -c "ip link add wg0 type wireguard; wg set wg0 private-key /etc/wireguard/u2nrt-ka peer $PB allowed-ips 198.18.50.2/32 endpoint $EA persistent-keepalive 25; ip addr add 198.18.50.1/24 dev wg0; ip link set wg0 mtu 1380 up"
   sleep 1
   up=0; for t in 1 2 3 4 5 6 7 8; do sudo ip netns exec u2na ping -c 2 -W 2 198.18.50.2 > /dev/null 2>&1 && { up=1; break; }; [ -z "$UDPBLOCK" ] && break; done
   [ $up = 1 ] || { echo "$loss $arm: tunnel did not come up"; return; }
@@ -114,7 +114,7 @@ except Exception as e: print(-1, e)")
     for role in client server; do echo "   perf $role (top symbols, self time):"; sudo perf report -i /tmp/perf_$role.data --stdio --no-children 2>/dev/null | grep -v '^#' | grep -v '^$' | head -${PERF:-12} | sed 's/^/     /'; done
   fi
   local ctr=""
-  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(redials_total|redial_parked_total|lane_cap_(kbit|cuts_total|cuts_loss_total|cuts_delay_total|grows_total)|lane_udp_(retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|retx_hedged_total|inflight_evicted_total|pto_total|handed_over_total))[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); sub(/udp2nlane_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
+  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(redials_total|redial_parked_total|lane_cap_(kbit|cuts_total|cuts_loss_total|cuts_delay_total|grows_total)|lane_udp_(spurious_total|spurious_bytes_total|retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|retx_hedged_total|inflight_evicted_total|pto_total|handed_over_total))[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); sub(/udp2nlane_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
   local rx=""
   [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(udp_bad_tag_total|udp_bad_cookie_total|udp_hello_total|skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
   local trn=""
