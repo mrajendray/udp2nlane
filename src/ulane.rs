@@ -239,7 +239,9 @@ pub struct UState {
     pub retx_giveup: AtomicU64,   // lost frames not retransmitted: two attempts used
     pub retx_capped: AtomicU64,   // lost frames not retransmitted: the 10 % storm bound of this lane
     pub retx_hedged: AtomicU64,   // lost fast-path frames not retransmitted: -hedge 1 sent a twin
-    pub retx_spurious_judged: AtomicU64,
+    pub retx_spurious_judged: AtomicU64, // datagrams judged lost whose ORIGINAL was acked afterwards (the retransmit was spurious): counted from the ack window
+    pub spur_bytes: AtomicU64,
+    lostpn: Mutex<VecDeque<(u32, u32)>>, // (pn, frame bytes) of datagrams judged lost, until their pn shows up acked (spurious) or leaves the ack window
     pub ack_rx: AtomicU64,        // acks that advanced the largest pn
     pub ack_jump: [AtomicU64; 5], // by how many pn they advanced: <= 8, <= 16, <= 32, <= 64, > 64
     pub pto_count: AtomicU32,     // probe timeouts fired since the last ack that advanced
@@ -298,7 +300,7 @@ impl UState {
         for (a, b) in [
             (&self.dg_tx, &p.dg_tx), (&self.dg_rx, &p.dg_rx), (&self.acks_tx, &p.acks_tx), (&self.acked, &p.acked), (&self.lost, &p.lost), (&self.inflight_evicted, &p.inflight_evicted),
             (&self.retx_frames, &p.retx_frames), (&self.retx_bytes, &p.retx_bytes), (&self.retx_aged, &p.retx_aged), (&self.retx_giveup, &p.retx_giveup), (&self.retx_capped, &p.retx_capped),
-            (&self.retx_hedged, &p.retx_hedged), (&self.retx_spurious_judged, &p.retx_spurious_judged), (&self.slid, &p.slid), (&self.ack_rx, &p.ack_rx), (&self.pto_total, &p.pto_total),
+            (&self.retx_hedged, &p.retx_hedged), (&self.retx_spurious_judged, &p.retx_spurious_judged), (&self.spur_bytes, &p.spur_bytes), (&self.slid, &p.slid), (&self.ack_rx, &p.ack_rx), (&self.pto_total, &p.pto_total),
             (&self.handed_over, &p.handed_over),
         ] {
             a.store(b.load(Relaxed), Relaxed);
@@ -351,7 +353,7 @@ impl UState {
             lost: AtomicU64::new(0),
             srtt_us_pub: AtomicU32::new(0),
             inflight: Mutex::new(InFl { ents: VecDeque::with_capacity(RING), frames: VecDeque::with_capacity(RING), tmp_e: Vec::new(), tmp_f: Vec::new() }),
-            retx_frames: AtomicU64::new(0), retx_bytes: AtomicU64::new(0), retx_aged: AtomicU64::new(0), retx_giveup: AtomicU64::new(0), retx_capped: AtomicU64::new(0), retx_hedged: AtomicU64::new(0), retx_spurious_judged: AtomicU64::new(0), slid: AtomicU64::new(0), pto_count: AtomicU32::new(0), pto_total: AtomicU64::new(0), handed_over: AtomicU64::new(0), ack_rx: AtomicU64::new(0), ack_jump: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            retx_frames: AtomicU64::new(0), retx_bytes: AtomicU64::new(0), retx_aged: AtomicU64::new(0), retx_giveup: AtomicU64::new(0), retx_capped: AtomicU64::new(0), retx_hedged: AtomicU64::new(0), retx_spurious_judged: AtomicU64::new(0), spur_bytes: AtomicU64::new(0), lostpn: Mutex::new(VecDeque::new()), slid: AtomicU64::new(0), pto_count: AtomicU32::new(0), pto_total: AtomicU64::new(0), handed_over: AtomicU64::new(0), ack_rx: AtomicU64::new(0), ack_jump: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             cap_t0: AtomicI64::new(0), cap_wb0: AtomicU64::new(0), cap_prev: AtomicU64::new(0), cap_retx: AtomicU64::new(0),
             k0: 0,
             k1: 0,
@@ -457,6 +459,7 @@ impl UState {
             let rtt = ((now - sent) / 1000 - delay_us).max(1) as u32;
             l.rtt_min_slot.fetch_min(rtt, Relaxed);
             l.rtt_raw.store(rtt, Relaxed);
+            l.probe_min.fetch_min(rtt, Relaxed);
             let old = self.srtt_us.load(Relaxed);
             let srtt = if old == 0 { rtt } else { old - old / 8 + rtt / 8 };
             self.srtt_us.store(srtt, Relaxed);
@@ -499,6 +502,33 @@ impl UState {
                 }
             }
         }
+        // spurious retransmits: a datagram judged lost earlier whose pn is acked now (it arrived, only late: a standing queue, reordering) cost a retransmit for nothing
+        {
+            let mut lp = self.lostpn.lock().unwrap();
+            if !lp.is_empty() {
+                let (mut n_sp, mut b_sp) = (0u64, 0u64);
+                lp.retain(|&(pn, bytes)| {
+                    let dd = largest.wrapping_sub(pn);
+                    if (dd as i32) < 0 {
+                        return true; // newer than this ack
+                    }
+                    if (dd as u64) >= WINBITS as u64 {
+                        return false; // left the window unseen: never counted
+                    }
+                    if win_bit(&win, dd) {
+                        n_sp += 1;
+                        b_sp += bytes as u64;
+                        return false;
+                    }
+                    true
+                });
+                if n_sp > 0 {
+                    self.retx_spurious_judged.fetch_add(n_sp, Relaxed);
+                    self.spur_bytes.fetch_add(b_sp, Relaxed);
+                    l.d_bspur.fetch_add(b_sp, Relaxed);
+                }
+            }
+        }
         if !lost.is_empty() {
             self.repair(s, l, lost, now);
         }
@@ -519,13 +549,20 @@ impl UState {
         let mut lost: Vec<(Vec<u8>, i64)> = Vec::new();
         {
             let mut g = self.inflight.lock().unwrap();
+            let mut lp = self.lostpn.lock().unwrap();
             for _ in 0..2 {
                 let Some(e) = g.ents.pop_front() else { break };
+                let mut eb = 0u32;
                 for _ in 0..e.n {
                     if let Some(f) = g.frames.pop_front() {
+                        eb += f.len() as u32;
                         lost.push((f, e.sent_ns));
                     }
                 }
+                lp.push_back((e.pn, eb));
+            }
+            while lp.len() > 4096 {
+                lp.pop_front();
             }
             self.inflight_n.store(g.ents.len() as u32, Relaxed);
         }
@@ -573,13 +610,16 @@ impl UState {
             tmp_e.push(e);
         }
         let (mut freed, mut lost) = (Vec::new(), Vec::new());
+        let mut lost_pn: Vec<(u32, u32)> = Vec::new();
         let (mut keep_e, mut keep_f): (Vec<Ent>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
         let mut it = tmp_f.drain(..);
         for e in tmp_e.iter() {
             let dd = largest.wrapping_sub(e.pn);
             let v = judge_one(dd, win_bit(win, dd), e.sent_ns, largest_sent, thr_ns).unwrap_or(Verdict::Keep);
+            let mut eb = 0u32;
             for _ in 0..e.n {
                 let Some(f) = it.next() else { break };
+                eb += f.len() as u32;
                 match v {
                     Verdict::Acked => freed.push(f),
                     Verdict::Slid => {
@@ -593,6 +633,9 @@ impl UState {
             if v == Verdict::Keep {
                 keep_e.push(*e);
             }
+            if v == Verdict::Lost {
+                lost_pn.push((e.pn, eb));
+            }
         }
         drop(it);
         for e in keep_e.into_iter().rev() {
@@ -600,6 +643,13 @@ impl UState {
         }
         for f in keep_f.into_iter().rev() {
             g.frames.push_front(f);
+        }
+        if !lost_pn.is_empty() {
+            let mut lp = self.lostpn.lock().unwrap();
+            lp.extend(lost_pn);
+            while lp.len() > 4096 {
+                lp.pop_front();
+            }
         }
         tmp_e.clear();
         g.tmp_e = tmp_e;

@@ -662,6 +662,7 @@ struct Lane {
     rest_ep: AtomicU64,  // collapse episodes at release
     lport: AtomicU64, // local TCP port of the current connection
     d_ua: AtomicU64, d_ca: AtomicU64, d_ns: AtomicU64, // tcp_info snapshots: unacked packets, congestion-avoidance state, unsent bytes
+    d_bspur: AtomicU64, // UDP lane: bytes of retransmits whose original was acked afterwards (spurious): the re-dial share counts d_bretx - d_bspur
     d_bsent: AtomicU64, d_bretx: AtomicU64, // tcp_info bytes_sent / bytes_retrans (cumulative per socket)
     d_back: AtomicU64, // tcp_info bytes_acked (law 4 goodput)
     d_busy: AtomicU64, d_rwnd: AtomicU64, d_sndl: AtomicU64, d_dr: AtomicU64, d_pr: AtomicU64, d_cw: AtomicU64, // tcp_info snapshots: busy / rwnd-limited / sndbuf-limited ms, delivery and pacing rate (B/s), cwnd
@@ -676,6 +677,8 @@ struct Lane {
     parked_until: AtomicI64, // re-dial rule: after 3 re-dials within 5 min without cure the lane is parked (no more re-dials) until this now_ns() (10 min)
     rtt_min_slot: AtomicU32, // minimum raw ack rtt (us) in the current 5 s slot (the cap rule's floor)
     cap_kbit: AtomicU64, // UDP lane send-rate cap (kbit/s), moved by lane_cap_loop
+    probe_min: AtomicU32, // min raw ack rtt (us) since the last reset by the drain probe (cap rule 4 floor)
+    cap_floor_us: AtomicU64, cap_cand_us: AtomicU64, // cap rule 4: the floor in use and the last drain-probe candidate
     rtt_raw: AtomicU32,  // latest raw ack rtt (us), for the cap rule's jitter estimate
     cap_q_us: AtomicU64, cap_jit_us: AtomicU64, cap_thr_us: AtomicU64, cap_bw_kbit: AtomicU64, // cap rule 4 signals, for metrics and the trace
     cap_w: AtomicUsize,  // pick() weight x256 from the caps (0 = rule off, neutral)
@@ -690,7 +693,7 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), transport: AtomicU8::new(0), wsx: AtomicU64::new(0), ustate: Mutex::new(None), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), parked_until: AtomicI64::new(0), rtt_min_slot: AtomicU32::new(u32::MAX), cap_kbit: AtomicU64::new(0), rtt_raw: AtomicU32::new(0), cap_q_us: AtomicU64::new(0), cap_jit_us: AtomicU64::new(0), cap_thr_us: AtomicU64::new(0), cap_bw_kbit: AtomicU64::new(0), cap_w: AtomicUsize::new(0), cap_allow: AtomicU64::new(0), cap_base: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_bspur: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), transport: AtomicU8::new(0), wsx: AtomicU64::new(0), ustate: Mutex::new(None), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), parked_until: AtomicI64::new(0), rtt_min_slot: AtomicU32::new(u32::MAX), cap_kbit: AtomicU64::new(0), rtt_raw: AtomicU32::new(0), probe_min: AtomicU32::new(u32::MAX), cap_floor_us: AtomicU64::new(0), cap_cand_us: AtomicU64::new(0), cap_q_us: AtomicU64::new(0), cap_jit_us: AtomicU64::new(0), cap_thr_us: AtomicU64::new(0), cap_bw_kbit: AtomicU64::new(0), cap_w: AtomicUsize::new(0), cap_allow: AtomicU64::new(0), cap_base: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
     }
 }
 
@@ -818,6 +821,8 @@ struct Session {
     cap_cuts_delay: AtomicU64, // ... of which because of the queueing delay
     cap_cuts: AtomicU64,   // lane cap cuts (loss > 2 % or queueing delay)
     cap_grows: AtomicU64,
+    cap_shared: AtomicU64, // cap rule 4: session cuts because every lane showed the same queue (a shared bottleneck)
+    cap_drains: AtomicU64, // cap rule 4: drain probes run (bucket at half the delivered rate for 2 x queue + 2 x srtt)
     late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
     skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
     skip_sent: AtomicU64,    // sequence numbers announced to the peer
@@ -896,7 +901,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), parked_total: AtomicU64::new(0), cap_on: AtomicBool::new(false), cap_cuts_loss: AtomicU64::new(0), cap_cuts_delay: AtomicU64::new(0), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), late_skip: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)], skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), parked_total: AtomicU64::new(0), cap_on: AtomicBool::new(false), cap_cuts_loss: AtomicU64::new(0), cap_cuts_delay: AtomicU64::new(0), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), cap_drains: AtomicU64::new(0), cap_shared: AtomicU64::new(0), late_skip: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)], skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), gso_off: AtomicBool::new(false), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -956,7 +961,7 @@ impl Session {
                     l.penalty.store(0, Relaxed);
                     continue;
                 }
-                if let Some((sh, rb)) = window_share(&mut hist[i], (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed))) {
+                if let Some((sh, rb)) = window_share(&mut hist[i], (l.d_bretx.load(Relaxed).saturating_sub(l.d_bspur.load(Relaxed)), l.d_bsent.load(Relaxed))) {
                     share[i] = Some(sh);
                     retxb[i] = rb;
                 }
@@ -1011,6 +1016,9 @@ impl Session {
             bw_i: usize,
             qh: [f64; 4],      // -cap-rule 4: queue estimate (srtt - base) of the last 4 windows
             qi: usize,
+            fkeep_t: Instant,  // when the floor last saw a sample at or near it (its youngest evidence)
+            fkeep: f64,        // -cap-rule 4: the floor (path RTT without our queue): falls at any time, rises only through an unlimited slot or a drain probe
+            slot_unlim: bool,  // no window of the current slot was cap-limited
             eff_left: u32,     // -cap-rule 4: windows until a delay cut is checked for effect
             eff_q: f64,
             mute: Instant,     // delay cuts are off until then: the last cut did not lower the delay, so the delay is the path's, not our queue
@@ -1024,11 +1032,13 @@ impl Session {
             slot_i: usize,
         }
         let now0 = Instant::now();
-        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, loss_run: 0, cong_run: 0, pol_run: 0, delay_hi: false, back0: 0, bw: [0.0; 8], bw_i: 0, qh: [0.0; 4], qi: 0, eff_left: 0, eff_q: 0.0, mute: now0, q_run: 0, jit: [0.0; 20], ji: 0, prev_raw: 0.0, hold: 0, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0 }).collect();
+        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, loss_run: 0, cong_run: 0, pol_run: 0, delay_hi: false, back0: 0, bw: [0.0; 8], bw_i: 0, qh: [0.0; 4], qi: 0, fkeep: f64::INFINITY, fkeep_t: now0, slot_unlim: true, eff_left: 0, eff_q: 0.0, mute: now0, q_run: 0, jit: [0.0; 20], ji: 0, prev_raw: 0.0, hold: 0, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0 }).collect();
         for (i, l) in self.lanes.iter().enumerate() {
             l.cap_kbit.store(cap[i] as u64, Relaxed);
         }
         let mut last_trace = Instant::now();
+        let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
+        let mut last_probe = Instant::now() - Duration::from_secs(60);
         loop {
             sleep(Duration::from_millis(10)).await;
             let up = self.lanes.iter().filter(|l| l.alive.load(Relaxed)).count();
@@ -1068,8 +1078,16 @@ impl Session {
                 let raw = l.rtt_min_slot.load(Relaxed);
                 if raw != u32::MAX {
                     w[i].slots[si] = w[i].slots[si].min(raw as f64 / 1000.0);
+                    if (raw as f64 / 1000.0) <= w[i].fkeep + 1.0 {
+                        w[i].fkeep_t = now; // a sample at or near the floor: fresh evidence
+                    }
+                    w[i].fkeep = w[i].fkeep.min(raw as f64 / 1000.0); // the floor may fall at any time
                 }
                 if now.duration_since(w[i].slot_t0) >= Duration::from_secs(5) {
+                    if self.cfg.cap_rule == 4 && w[i].slot_unlim && w[i].slots[si].is_finite() {
+                        w[i].fkeep = w[i].slots[si]; // a slot in which the lane was not limited has no queue of ours: its minimum is the path RTT (may rise)
+                    }
+                    w[i].slot_unlim = true;
                     w[i].slot_i = (si + 1) % 12;
                     let ni = w[i].slot_i;
                     w[i].slots[ni] = f64::INFINITY;
@@ -1086,7 +1104,10 @@ impl Session {
                 w[i].t0 = now;
                 w[i].sent0 = sent;
                 w[i].lost0 = lost;
-                let floor = w[i].slots.iter().cloned().fold(f64::INFINITY, f64::min);
+                let floor = if self.cfg.cap_rule == 4 { w[i].fkeep } else { w[i].slots.iter().cloned().fold(f64::INFINITY, f64::min) };
+                if floor.is_finite() {
+                    l.cap_floor_us.store((floor * 1000.0) as u64, Relaxed);
+                }
                 let delay = if srtt > 0.0 && floor.is_finite() { (srtt - floor).max(0.0) } else { 0.0 };
                 // loss is judged over at least 300 kB of sent data (about 200 datagrams): a 50 ms window of a slow lane holds a handful of datagrams and a random 2 % of noise would cut the cap
                 w[i].acc_sent += ds;
@@ -1120,6 +1141,9 @@ impl Session {
                 let binding = blocked.saturating_sub(w[i].blocked0) >= 2_000_000;
                 w[i].blocked0 = blocked;
                 let limited = used_kbit >= 0.8 * cap[i] || l.qlen.load(Relaxed) > 0 || binding;
+                if limited {
+                    w[i].slot_unlim = false;
+                }
                 let prev_cap = cap[i];
                 let by_loss = loss_eval && if self.cfg.cap_rule == 0 { w[i].loss_run >= 2 } else { w[i].cong_run >= 2 || w[i].pol_run >= 2 }; // 0.0.50: two judgements of 1 MB above 2 %; rule 1: the same with a delay rise, or above 10 % (random burst loss with flat delay is left to repair and the weight rule)
                 // rule 4: jitter-robust queue signal. q = srtt - base per window; threshold = max(5 ms, 2 x median jitter); a cut needs the minimum of the last 4 q above the threshold for 3 consecutive windows AND the lane cap-limited; the floor is half of the best delivery rate of the last 8 windows
@@ -1156,7 +1180,32 @@ impl Session {
                     }
                 }
                 let by_delay = if self.cfg.cap_rule == 4 { w[i].q_run >= 3 && limited && now >= w[i].mute } else if self.cfg.cap_rule == 3 { delay > 5.0 } else { delay > 10.0f64.max(0.5 * if floor.is_finite() { floor } else { 0.0 }) };
-                if self.cfg.cap_rule == 3 && by_delay && !by_loss && bwmax > 1000.0 {
+                // rule 4, correlated queue: when EVERY live lane shows the queue (q above its threshold), the bottleneck is shared and cutting the lane that happens to qualify (then the next, then the next) starves the lane that is cut again while the lanes causing the queue barely notice; cut the session total by 20 % instead, distributed in proportion to each lane's delivered rate. A lone lane with a queue (its own path) is cut alone as before.
+                let shared = self.cfg.cap_rule == 4 && by_delay && !by_loss && {
+                    let alive: Vec<usize> = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).collect();
+                    alive.len() >= 2 && alive.iter().all(|&j| { let (q, t) = (self.lanes[j].cap_q_us.load(Relaxed), self.lanes[j].cap_thr_us.load(Relaxed)); t > 0 && q > t })
+                        && alive.iter().map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum::<f64>() > 1000.0
+                };
+                if shared {
+                    let alive: Vec<usize> = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).collect();
+                    let newsum = 0.8 * alive.iter().map(|&j| cap[j]).sum::<f64>();
+                    let sbw: f64 = alive.iter().map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum();
+                    for &j in &alive {
+                        let bwj = w[j].bw.iter().cloned().fold(0.0f64, f64::max);
+                        cap[j] = (newsum * (0.5 / alive.len() as f64 + 0.5 * bwj / sbw)).max(floor_kbit.max(0.5 * bwj)).min(cap[j]); // half equal, half in proportion to the delivered rate: a pure proportional split starves the lane that was cut first (its delivered rate shrinks with its cap and it never recovers: lanes 10-20 M against 200-400 M in the 180 s run)
+                        self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed);
+                        w[j].q_run = 0;
+                        peak[j] = 0.0;
+                    }
+                    clean[i] = 0;
+                    self.cap_shared.fetch_add(1, Relaxed);
+                    self.cap_cuts_delay.fetch_add(1, Relaxed);
+                    self.cap_cuts.fetch_add(1, Relaxed);
+                    if w[i].eff_left == 0 {
+                        w[i].eff_left = 10;
+                        w[i].eff_q = w[i].qh.iter().sum::<f64>() / 4.0;
+                    }
+                } else if self.cfg.cap_rule == 3 && by_delay && !by_loss && bwmax > 1000.0 {
                     // rule 3: a queue is building (delay above the floor + 5 ms): anchor the cap on what the lane actually delivers (0.95 x the best of the last 8 windows), so the queue drains, and hold the growth for 2 windows
                     self.cap_cuts_delay.fetch_add(1, Relaxed);
                     self.cap_cuts.fetch_add(1, Relaxed);
@@ -1212,11 +1261,68 @@ impl Session {
                 }
                 l.cap_kbit.store(cap[i] as u64, Relaxed);
             }
+            if self.cfg.cap_rule == 4 {
+                // drain probe (BBR's min_rtt idea scaled to our window): a standing queue that outlives the 60 s slots must not become the floor. While some lane has had its queue estimate above the threshold for 3 windows, at most every 10 s the bucket is paced at half the delivered rate for 2 x queue + 2 x srtt (half rate drains a queue of q in 2 q); the minimum ack rtt of the last srtt of the probe is the candidate: near the floor = the queue was ours (the cuts go on), well above = the path rtt moved and the candidate becomes the floor
+                match probe {
+                    None => {
+                        let by_q = (0..n).any(|i| self.lanes[i].alive.load(Relaxed) && w[i].q_run >= 3);
+                        // BBR's PROBE_RTT: also unconditionally while a lane is limited and its floor has had no sample at or near it for 10 s (an inflated floor hides the queue, so q stays near 0 and the first trigger never fires)
+                        let by_age = (0..n).any(|i| self.lanes[i].alive.load(Relaxed) && !w[i].slot_unlim && now.duration_since(w[i].fkeep_t) >= Duration::from_secs(10));
+                        if now.duration_since(last_probe) >= Duration::from_secs(10) && (by_q || by_age) {
+                            let (mut qmax, mut smax) = (0.0f64, 0.0f64);
+                            for i in 0..n {
+                                if self.lanes[i].alive.load(Relaxed) {
+                                    let s = self.lanes[i].rtt_us.load(Relaxed) as f64 / 1000.0;
+                                    smax = smax.max(s);
+                                    if w[i].fkeep.is_finite() {
+                                        qmax = qmax.max((s - w[i].fkeep).max(0.0));
+                                    }
+                                }
+                            }
+                            let d_drain = Duration::from_micros((2.0 * qmax.max(if by_q { 0.0 } else { 200.0 }) * 1000.0) as u64); // by age the queue is unknown: drain for 400 ms at half rate (a queue of up to 200 ms)
+                            let sm = Duration::from_micros((smax.max(20.0) * 1000.0) as u64);
+                            probe = Some((now, now + d_drain + sm, now + d_drain + sm + sm, false));
+                            last_probe = now;
+                            self.cap_drains.fetch_add(1, Relaxed);
+                        }
+                    }
+                    Some((st, from, end, reset)) => {
+                        let _ = st;
+                        if now >= from && !reset {
+                            for l in &self.lanes {
+                                l.probe_min.store(u32::MAX, Relaxed);
+                            }
+                            probe = Some((st, from, end, true));
+                        }
+                        if now >= end {
+                            for i in 0..n {
+                                let pm = self.lanes[i].probe_min.load(Relaxed);
+                                if self.lanes[i].alive.load(Relaxed) && pm != u32::MAX {
+                                    let cand = pm as f64 / 1000.0;
+                                    self.lanes[i].cap_cand_us.store(pm as u64, Relaxed);
+                                    if cand > w[i].fkeep + 5.0 {
+                                        w[i].fkeep = cand; // it did not come back down: the path moved, not a queue of ours
+                                    }
+                                    w[i].q_run = 0;
+                                }
+                                w[i].fkeep_t = now;
+                            }
+                            probe = None;
+                        }
+                    }
+                }
+            }
             let sum: f64 = cap.iter().sum();
             for (i, l) in self.lanes.iter().enumerate() {
                 l.cap_w.store(((sum * 256.0 / (n as f64 * cap[i])) as usize).clamp(64, 4096), Relaxed);
             }
-            let want = (sum.min(ceiling) as u64).max(floor_kbit as u64);
+            let mut want = (sum.min(ceiling) as u64).max(floor_kbit as u64);
+            if probe.is_some() {
+                let dsum: f64 = (0..n).map(|i| w[i].bw.iter().cloned().fold(0.0f64, f64::max)).sum();
+                if dsum > 1000.0 {
+                    want = ((0.5 * dsum) as u64).max(floor_kbit as u64).min(want); // the drain: half of what was delivered
+                }
+            }
             if want != self.rate_kbit.load(Relaxed) {
                 self.rate_kbit.store(want, Relaxed);
             }
@@ -1224,7 +1330,7 @@ impl Session {
             if last_trace.elapsed() >= Duration::from_secs(1) {
                 last_trace = Instant::now();
                 if std::path::Path::new("/tmp/u2n-trace-cap").exists() {
-                eprintln!("lane_cap {} q/jit/thr/bw {} bucket={}Mbit cuts={} grows={}", (0..n).map(|i| format!("L{}={:.0}M", i, cap[i] / 1000.0)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}/{:.1}/{}", l.cap_q_us.load(Relaxed) as f64 / 1000.0, l.cap_jit_us.load(Relaxed) as f64 / 1000.0, l.cap_thr_us.load(Relaxed) as f64 / 1000.0, l.cap_bw_kbit.load(Relaxed) / 1000)).collect::<Vec<_>>().join(" "), want / 1000, self.cap_cuts.load(Relaxed), self.cap_grows.load(Relaxed));
+                eprintln!("lane_cap {} q/jit/thr/bw {} floor/cand {} drains={} shared={} bucket={}Mbit cuts={} grows={}", (0..n).map(|i| format!("L{}={:.0}M", i, cap[i] / 1000.0)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}/{:.1}/{}", l.cap_q_us.load(Relaxed) as f64 / 1000.0, l.cap_jit_us.load(Relaxed) as f64 / 1000.0, l.cap_thr_us.load(Relaxed) as f64 / 1000.0, l.cap_bw_kbit.load(Relaxed) / 1000)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}", l.cap_floor_us.load(Relaxed) as f64 / 1000.0, l.cap_cand_us.load(Relaxed) as f64 / 1000.0)).collect::<Vec<_>>().join(" "), self.cap_drains.load(Relaxed), self.cap_shared.load(Relaxed), want / 1000, self.cap_cuts.load(Relaxed), self.cap_grows.load(Relaxed));
                 }
             }
         }
@@ -1258,7 +1364,9 @@ impl Session {
                 let mut others: Vec<f64> = (0..n).filter(|&j| j != i).filter_map(|j| share[j]).collect();
                 others.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let med = if others.is_empty() { 0.0 } else { others[others.len() / 2] };
-                if sh > 1.0 && sh > 3.0 * med && retxb[i] >= MIN_RETX_BYTES {
+                // a standing queue (the cap rule's queue estimate above its threshold) is the cap's to cure, not a reason to throw the lane away; spurious retransmits are already out of the share
+                let queued = { let l = &self.lanes[i]; let (q, t) = (l.cap_q_us.load(Relaxed), l.cap_thr_us.load(Relaxed)); t > 0 && q > t };
+                if sh > 1.0 && sh > 3.0 * med && retxb[i] >= MIN_RETX_BYTES && !queued {
                     strikes[i] += 1;
                     if strikes[i] >= 2 && weak.map(|w| sh > w.1).unwrap_or(true) {
                         weak = Some((i, sh, med));
