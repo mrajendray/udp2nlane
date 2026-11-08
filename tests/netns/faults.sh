@@ -11,6 +11,11 @@ if [ "$FAULT_TRANSPORT" = ws ]; then
   # all nine tests over WebSocket lanes: the plain -listen / -connect flags of the scripts speak ws when U2N_TEST_WS is set (sudo drops env, so a wrapper sets it)
   printf '#!/bin/sh\nU2N_TEST_WS=1 exec %s "$@"\n' "$BIN" > $W/ws-wrap.sh; chmod +x $W/ws-wrap.sh; WRAP=$W/ws-wrap.sh
 fi
+if [ "$FAULT_TRANSPORT" = wss ]; then
+  # all nine tests over wss lanes (TLS in the tool): wss-wrap.sh turns -listen / -connect into -listen-wss / -connect-wss (port + 1000) with a lab certificate and its pin
+  export PORT_OFF=1000
+  printf '#!/bin/sh\nexec /tmp/u2nbench/wss-wrap.sh %s "$@"\n' "$BIN" > $W/ws-wrap.sh; chmod +x $W/ws-wrap.sh; WRAP=$W/ws-wrap.sh
+fi
 cp -f $HERE/*.sh $HERE/*.py $W/ 2>/dev/null; chmod +x $W/*.sh
 $HERE/keys_setup.sh $BIN || { echo "FAIL key setup"; exit 2; }
 [ -x $W/blast ] || gcc -O2 -o $W/blast $HERE/blast.c || { echo "FAIL build blast"; exit 2; }

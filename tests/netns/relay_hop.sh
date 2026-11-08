@@ -1,7 +1,8 @@
 #!/bin/bash
 # the cost of the second hop: three namespaces (relay, a, b), 10 ms one-way delay on each veth, WireGuard + iperf3 + full-size ping.
 # control = site a talking to the relay's own WireGuard (channel 0, ONE hop); relay path = a -> relay -> b over a static route (TWO hops).
-# CT=udp: both sites attach with UDP lanes (-connect-udp, relay -listen-udp 8301).
+# CT=udp: both sites attach with UDP lanes (-connect-udp, relay -listen-udp 8301). CT=wss: both over wss (relay -listen-wss 8383, client -connect-wss with the pin the relay printed).
+# CT_A / CT_B (tcp|udp|wss) set one site each (default: CT, else tcp): mixed run = CT_A=udp CT_B=wss. KA_A / KA_B = WireGuard PersistentKeepalive of the a<->b pair (default 5 on both; cold-start rule: set KA_B=0).
 # usage: [RELAY_FLAGS='-threads 2'] relay_hop.sh BIN [RATE_MBIT=300] [SECS=15]   (prints the relay process CPU seconds over the whole run)
 BIN=$(readlink -f "$1"); RATE=${2:-300}; SECS=${3:-15}; W=/tmp/u2nbench; mkdir -p $W; . $W/keys.env 2>/dev/null
 [ -s $W/srv.key ] || $(dirname $0)/keys_setup.sh $BIN; . $W/keys.env
@@ -20,10 +21,13 @@ done
 # identities: relay = srv, site a = cli, site b = cli2
 printf 'site a %s rate %s intake 5\nsite b %s rate %s intake 5\nroute a:10 b:10\n' "$(cat $W/cli.pub)" $RATE "$(cat $W/cli2.pub)" $RATE > $W/hop_peers.txt
 SPUB=$(cat $W/srv.pub)
-X relay $BIN server -listen 0.0.0.0:8300 -forward 127.0.0.1:51900 -key-file $W/srv.key -peers $W/hop_peers.txt -rate-total $RATE -stats 5s ${CT:+-listen-udp 0.0.0.0:8301} $RELAY_FLAGS 2>$W/hop_relay.err &
-sleep 0.5
-X a $BIN client -listen 127.0.0.1:3400 -listen-chan 10:3410 $([ "$CT" = udp ] && echo -connect-udp 198.18.1.1:8301 || echo -connect 198.18.1.1:8300) -lanes 4 -key-file $W/cli.key -server-key $SPUB -rate-total $RATE -stats 5s $SITE_FLAGS 2>$W/hop_a.err &
-X b $BIN client -listen 127.0.0.1:3400 -listen-chan 10:3410 $([ "$CT" = udp ] && echo -connect-udp 198.18.2.1:8301 || echo -connect 198.18.2.1:8300) -lanes 4 -key-file $W/cli2.key -server-key $SPUB -rate-total $RATE -stats 5s $SITE_FLAGS 2>$W/hop_b.err &
+X relay $BIN server -listen 0.0.0.0:8300 -forward 127.0.0.1:51900 -key-file $W/srv.key -peers $W/hop_peers.txt -rate-total $RATE -stats 5s -listen-udp 0.0.0.0:8301 -listen-wss 0.0.0.0:8383 $RELAY_FLAGS 2>$W/hop_relay.err &
+sleep 0.8
+PIN=$(grep -o '[0-9a-f]\{64\}' $W/hop_relay.err | head -1)
+CTA=${CT_A:-${CT:-tcp}}; CTB=${CT_B:-${CT:-tcp}}
+conn() { case $1 in udp) echo "-connect-udp $2:8301";; wss) echo "-connect-wss $2:8383 -tls-pin $PIN";; *) echo "-connect $2:8300";; esac; }
+X a $BIN client -listen 127.0.0.1:3400 -listen-chan 10:3410 $(conn $CTA 198.18.1.1) -lanes 4 -key-file $W/cli.key -server-key $SPUB -rate-total $RATE -stats 5s $SITE_FLAGS 2>$W/hop_a.err &
+X b $BIN client -listen 127.0.0.1:3400 -listen-chan 10:3410 $(conn $CTB 198.18.2.1) -lanes 4 -key-file $W/cli2.key -server-key $SPUB -rate-total $RATE -stats 5s $SITE_FLAGS 2>$W/hop_b.err &
 sleep 1.5
 # WireGuard: wgR0 (relay) <-> wgA0 (a) through channel 0; wgA1 (a) <-> wgB1 (b) through channel 10
 K() { wg genkey; }

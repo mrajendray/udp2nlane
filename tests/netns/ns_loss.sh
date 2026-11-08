@@ -17,7 +17,7 @@ sudo ip netns exec u2nb /tmp/u2nbench/blast sink 19600 $SECS > /tmp/u2nbench/sin
 sleep 0.3
 sudo ip netns exec u2na /tmp/u2nbench/blast blast 18460 $RATE $SECS 1380 > /tmp/u2nbench/blast.out & BP=$!
 sleep ${T0:-8}
-PORT=$(sudo ip netns exec u2na ss -tnH dst 198.18.0.2:18360 | awk '{print $4}' | sed -n 2p | sed 's/.*://')
+PORT=$(sudo ip netns exec u2na ss -tnH dst 198.18.0.2:$((18360+${PORT_OFF:-0})) | awk '{print $4}' | sed -n 2p | sed 's/.*://')
 echo "t=8s: throttling the lane with client port $PORT to 60 Mbit"
 N="sudo ip netns exec u2na tc"
 $N qdisc replace dev vA root handle 1: htb default 10
