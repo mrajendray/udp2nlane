@@ -358,6 +358,7 @@ struct Cfg {
     queue_ms: Duration, // -queue-ms MS (v0.0.17): per-lane queue limit = lane rate x MS / 1400 frames, floor 16, ceiling 1024 (0 = off)
     lowat_ms: Duration, // -lowat-ms MS: TCP_NOTSENT_LOWAT = lane rate x MS, 16 KB..256 KB, re-applied when the rate moves > 25% (0 = off)
     udpbuf_ms: Duration, // -udpbuf-ms MS: kernel UDP buffer = sum of lane rates x MS, 256 KB..16 MB; only with the intake queue off (0 = off)
+    udp_wait_auto: bool, // -udp-wait-auto 1 (default 0): when every live lane is UDP the reorder wait is clamp(6 x largest lane RTT, 120..500 ms) instead of the 500 ms floor that covers TCP lanes' ProbeRTT stalls; UDP lanes have none, and repair needs only ~2.5 RTT
     rtt_auto: bool,     // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 500..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
     wait_set: bool,
     weight: usize,      // -lane-weight K (v0.0.21): pick() adds K x (lane retransmitted share over 3 s relative to the median of the others, capped at 20) frames to a lane's queue depth; 0 = off
@@ -389,7 +390,7 @@ fn dur(s: &str) -> Duration {
 fn parse(args: &[String]) -> Cfg {
     let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, cap_rule: 4, lanes_udp: usize::MAX, lane_cap: true, retx_cap: 0, gather_us: 1000, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: true, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
+        fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, udp_wait_auto: false, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
     let mut udp_set = false;
     while i < args.len() {
@@ -462,6 +463,7 @@ fn parse(args: &[String]) -> Cfg {
             "lane-weight" => c.weight = v.parse().unwrap_or(0),
             "hold" => c.hold = v.parse().unwrap_or(0),
             "rtt-auto" => c.rtt_auto = v == "1",
+            "udp-wait-auto" => c.udp_wait_auto = v == "1",
             "stats" => c.stats = dur(&v),
             "fast" => c.fast = v.parse().unwrap_or(0),
             "hedge" => c.hedge = v == "1",
@@ -1693,7 +1695,12 @@ impl Session {
                 if self.cfg.rtt_auto && mx > 0 {
                     self.max_rtt_us.store(mx, Relaxed);
                     if !self.cfg.wait_set {
-                        self.wait_ns.store((8 * mx * 1000).clamp(500_000_000, 1_000_000_000), Relaxed); // floor above the 200-290 ms ProbeRTT stalls
+                        let all_udp = self.lanes.iter().filter(|l| l.alive.load(Relaxed)).all(|l| l.transport.load(Relaxed) == 3);
+                        if self.cfg.udp_wait_auto && all_udp {
+                            self.wait_ns.store((6 * mx * 1000).clamp(120_000_000, 500_000_000), Relaxed);
+                        } else {
+                            self.wait_ns.store((8 * mx * 1000).clamp(500_000_000, 1_000_000_000), Relaxed); // floor above the 200-290 ms ProbeRTT stalls
+                        }
                     }
                 }
                 if !self.cfg.udpbuf_ms.is_zero() && self.cfg.intake.is_zero() && sum > 0 {

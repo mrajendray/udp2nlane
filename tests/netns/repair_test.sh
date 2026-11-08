@@ -25,7 +25,7 @@ run_arm() { # loss arm
     BIN=$BN; [ $arm = R -o $arm = D ] && BIN=$BR; LB=19600; EA=127.0.0.1:18460
     local SF="-listen-udp 198.18.0.2:18390" CF="-connect-udp 198.18.0.2:18390"
     [ $arm = D ] && { SF=""; CF="-connect 198.18.0.2:18360"; }
-    sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 $SF -forward 127.0.0.1:19600 -metrics 127.0.0.1:19102 $SK 2>/dev/null & SP=$!
+    sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 $SF $SXF -forward 127.0.0.1:19600 -metrics 127.0.0.1:19102 $SK 2>/dev/null & SP=$!
     sleep 0.5
     sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes ${LANES:-4} $XF -metrics 127.0.0.1:19101 $CK 2>${CLILOG:-/dev/null} & CP=$!
     sleep 1.5
