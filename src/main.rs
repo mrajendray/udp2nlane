@@ -798,6 +798,8 @@ struct Session {
     lanes: Vec<Arc<Lane>>,
     fpool: FramePool,
     cap_on: AtomicBool,    // the UDP lane caps are in force (the bucket is the sum of the caps)
+    cap_cuts_loss: AtomicU64,  // ... of which because the loss share exceeded 2 %
+    cap_cuts_delay: AtomicU64, // ... of which because of the queueing delay
     cap_cuts: AtomicU64,   // lane cap cuts (loss > 2 % or queueing delay)
     cap_grows: AtomicU64,
     skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
@@ -877,7 +879,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), cap_on: AtomicBool::new(false), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), cap_on: AtomicBool::new(false), cap_cuts_loss: AtomicU64::new(0), cap_cuts_delay: AtomicU64::new(0), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), gso_off: AtomicBool::new(false), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -981,12 +983,13 @@ impl Session {
             acc_sent: u64,
             acc_lost: u64,
             last_loss: f64,
+            loss_run: u32,
             slots: [f64; 12],
             slot_t0: Instant,
             slot_i: usize,
         }
         let now0 = Instant::now();
-        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0 }).collect();
+        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, loss_run: 0, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0 }).collect();
         for (i, l) in self.lanes.iter().enumerate() {
             l.cap_kbit.store(cap[i] as u64, Relaxed);
         }
@@ -1054,11 +1057,12 @@ impl Session {
                 w[i].acc_sent += ds;
                 w[i].acc_lost += dl;
                 let mut loss_eval = false;
-                if w[i].acc_sent >= 300_000 {
+                if w[i].acc_sent >= 1_000_000 {
                     w[i].last_loss = w[i].acc_lost as f64 / w[i].acc_sent as f64 * 100.0;
                     w[i].acc_sent = 0;
                     w[i].acc_lost = 0;
                     loss_eval = true;
+                    w[i].loss_run = if w[i].last_loss > 2.0 { w[i].loss_run + 1 } else { 0 };
                 }
                 let loss = w[i].last_loss;
                 let used_kbit = ds as f64 * 8.0 / 1000.0 / secs;
@@ -1067,7 +1071,15 @@ impl Session {
                 let binding = blocked.saturating_sub(w[i].blocked0) >= 2_000_000;
                 w[i].blocked0 = blocked;
                 let limited = used_kbit >= 0.8 * cap[i] || l.qlen.load(Relaxed) > 0 || binding;
-                if (loss_eval && loss > 2.0) || delay > 10.0f64.max(0.5 * if floor.is_finite() { floor } else { 0.0 }) {
+                let by_loss = loss_eval && w[i].loss_run >= 2; // two judgements of 1 MB in a row above 2 %: one random excursion of a 1 % line does not cut
+                let by_delay = delay > 10.0f64.max(0.5 * if floor.is_finite() { floor } else { 0.0 });
+                if by_loss || by_delay {
+                    if by_loss {
+                        self.cap_cuts_loss.fetch_add(1, Relaxed);
+                    }
+                    if by_delay {
+                        self.cap_cuts_delay.fetch_add(1, Relaxed);
+                    }
                     cap[i] = (cap[i] * 0.8).max(floor_kbit);
                     clean[i] = 0;
                     self.cap_cuts.fetch_add(1, Relaxed);

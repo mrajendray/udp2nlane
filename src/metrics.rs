@@ -94,6 +94,8 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_skip_notices_applied_total", "sequence numbers skipped at once because the sender announced them as given up", |s| s.skip_applied.load(Relaxed) as f64),
         ("udp2nlane_skip_notices_sent_total", "sequence numbers announced to the peer as given up", |s| s.skip_sent.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_cuts_total", "UDP lane cap cuts (loss > 2 % or queueing delay)", |s| s.cap_cuts.load(Relaxed) as f64),
+        ("udp2nlane_lane_cap_cuts_loss_total", "UDP lane cap cuts caused by the loss share", |s| s.cap_cuts_loss.load(Relaxed) as f64),
+        ("udp2nlane_lane_cap_cuts_delay_total", "UDP lane cap cuts caused by queueing delay", |s| s.cap_cuts_delay.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_grows_total", "UDP lane cap increases", |s| s.cap_grows.load(Relaxed) as f64),
         ("udp2nlane_skipped_total", "sequence numbers skipped after the reorder wait", |s| s.skipped.load(Relaxed) as f64),
         ("udp2nlane_dropped_total", "datagrams dropped on the send side (all lanes full / no lane)", |s| s.drops.load(Relaxed) as f64),
