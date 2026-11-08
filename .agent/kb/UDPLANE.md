@@ -378,3 +378,18 @@ The 2026-11-09 router round showed 1-stream down 50 / 66 Mbit against plain 129;
 - A result line must name its binary: job 89 ran a /tmp binary built before the spurious fix and read 23 Mbit where the fixed build holds 104. Every arm now prints `--version` (with the git short hash) and the first 8 hex of the sha256; lab rows carry bin_site_a / bin_far.
 - A restore or a mute that looks fine under cross traffic can reopen the standing queue in the guard: both shapes are gates for every cap change.
 - Lab masks of 0.0.56: 128 = restore + loss-only + spurious-free loss judgement (default), 256 = without the synchronised cut, 512 = floor falls only while the lane is unlimited, 1024 = floor from the last 1-2 s, 2048 = effect judged on all lanes with drain-time wait (worse in the guard and under cross traffic), 4096 = no loss-only mode, 8192 = no restore.
+
+### 23f. The five-gate repeat on one build (udp2nlane 0.0.56, e23cb563, sha 5b5c779e; jobs 100-106, 2026-11-09)
+
+| gate | result | bar |
+|---|---|---|
+| 1 guard 180 s, 450 Mbit, 8 streams | 388 Mbit, p50 31.1 / p95 38.6 (39.1, 38.3, 38.3 by minute), cuts 683 | >= 370 Mbit, p95 <= 41 every minute, cuts within 15 % of 0.0.55's 610: PASS |
+| 2 cross traffic, order swapped, two runs each | UDP 203 / 181 Mbit vs TCP lanes 110 / 133 (mean 122); p95 419 / 512 vs 941 / 975 | UDP >= 0.95x TCP lanes: PASS |
+| 3 upload 30 s then download 60 s | 388 Mbit, p50 31.6 / p95 40.4 | PASS |
+| 4 wander 15 ms, one stream | UDP 109 / TCP 114 / plain 112 Mbit; p50 186 vs plain 172 | goodput PASS, p50 +14 ms |
+| 4 wander 40 ms, one stream | gate run 85 / 110 / 97 Mbit, p50 160 vs plain 90; job 105 default x3: 106, 106, 108 Mbit, p50 140 / 224 / 160 | relaxed bar: median UDP >= 0.85x median TCP lanes: 106 vs 110 = 0.96, PASS |
+| 5 fault suites | 9/9 on UDP lanes, 9/9 on TCP lanes | PASS |
+
+Floor bits on wander 40 (job 105, three runs each, Mbit): default 106 / 106 / 108, bit 512 94 / 105 / 97, bit 1024 106 / 107 / 93: no variant is better than the default, the 85 of the gate run is spread, not a regression. The default stays.
+
+OPEN POINT (23e): under a wandering path delay 0.0.55 gave 21-23 Mbit, 0.0.56 gives 85-109, but the delay is NOT held down (p50 140-224 ms at wander 40 against a 190 ms buffer; plain WireGuard moves between 90 and 172 ms from run to run). A delay threshold that follows the delay variance over seconds is a post-v0.1 cap item; the router round with the fixed script is the real judge.
