@@ -224,3 +224,16 @@ Results (x86 netns, 20 ms RTT, one CUBIC stream unless noted; N = lane without r
 | faults.sh over UDP lanes | 9 / 9 PASS (hard kill 120000/120000 skipped 0, black hole 520000/520000, seq wrap 30016/30016) |
 
 Bugs found on the way (all fixed): out-of-window entries retransmitted as lost (241k spurious retransmits at 0 % loss); 40-byte ack + full frame over the lane MTU dropped as oversize; the 64-bit window. Not done in this step: the router gate (next slot, with plain-WG duplex and up-only controls taken when the line gives >= 150 Mbit down), a sender-side "skip seq" message for given-up frames, step 4 items (congestion rule, per-lane loss weighting, rest, re-dial for UDP lanes).
+
+### 19b. Router repair gate, 0.0.44 on site-b (2026-11-08 07:29, router_gate5.sh)
+
+15 s per arm, router profile (2 lanes, `-threads 1`, `-hedge 0`), server on vps-a; Z idle 10.2 % and 6.8 % (mean 8.5 %), net = busy - 8.5. The plain-WG duplex control was accepted on the first try (the line gave 183 Mbit down; the rule was >= 150).
+
+| arm | delivered down / up Mbit | router busy % | net busy % | net %/Mbit | tool share of a core | tool us per datagram |
+|---|---|---|---|---|---|---|
+| plain WG duplex | 183 / 12 | 47.9 | 39.4 | 0.20 | - | - |
+| plain WG up-only 30 | 0 / 30 | 14.8 | 6.3 | 0.21 | - | - |
+| lane duplex | 183 / 30 | 80.3 | 71.8 | 0.34 | 39.6 % | **16.2** (415,613 datagrams) |
+| lane up-only 30 | 0 / 30 | 25.8 | 17.3 | 0.58 | 17.4 % | 27.9 (109,714 datagrams) |
+
+Reading: (1) duplex, same 183 Mbit down on both: lane 0.34 vs plain 0.20 net %/Mbit = **1.7x** (the first-night controls gave 1.75-2.5; the idle share varies from 6 to 10 % between runs, so the ratio is good to about +-0.2). (2) Tool cost per datagram with repair on: 16.2 us in duplex against 21 us for 0.0.42 (bar 23): the repair bookkeeping is invisible next to the gather, the fpool and the 256-bit window; up-only is 27.9 us (30 Mbit, small batches, per-datagram fixed costs; the up-only arm was 27 us for 0.0.40 as well, no repair penalty visible). (3) Repair on the real 5G line (this slot's loss was small): 39 datagrams judged lost, 174 frames retransmitted (the judge also retransmits datagrams whose ack was late: time threshold and PTO, 2 probes), **0 skipped**, 13 late (duplicates after delivery, dropped), 0 slid, 0 aged, 0 given up. Up-only: 20 lost, 20 retransmitted, 1 PTO, 0 skipped. (4) Up-only lane 2.7x plain WG per net Mbit (0.58 vs 0.21) at 30 Mbit: the small-batch cost, not repair; the hot-path rewrite is the lever. Plain WG up-only (30) is not the same as its duplex share (the up direction was only 12 Mbit in the duplex arm that minute).
