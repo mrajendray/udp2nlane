@@ -307,3 +307,26 @@ The cap's delay signal is `srtt - floor` where the floor was the minimum raw ack
 
 ### 22d. Bisect of the amended cap at 450 Mbit (2026-11-08 23:20, site-a netns, tbf 450, 14 MB buffer, 8 streams, upload 30 s then download 60 s in one session)
 Reference: rule 2 386 Mbit p50 33.8 / p95 47.7 ms; old rule 4 386 Mbit 33.2 / 49.9. Amended build (floor gates, drain probe, session cut, level-up, hold, session mute) 398 Mbit **96-135 / 195-254 ms** (a standing queue: bucket ended at 608 Mbit above the 450 line). Feature masks (lab env U2N_CAPX): per-lane mute 57.8 / 100; no level-up 49.1 / 163; no hold 57.8 / 221; **no age-triggered probe 119.5 / 261 with the bucket at 947 Mbit** (direct proof that the stale-floor probe is what keeps the cap honest after an upload; the U1b arm 4 signature, p95 229 ms, zero delay cuts, is the same blind spot); **no shared (session-wide) cut 36.7 / 213**. Conviction: the session-wide cut. Every variant with it makes 45-125 cuts against 235-282 without it (rule 2: 1014), and per-lane growth refills the caps past the line between the rare cuts. **Decision (0.0.55): shared cut OFF by default; floor gates + drain probe + re-dial gate + spurious counter shipped.** For 0.0.56 the correlated-queue cut keeps the per-lane cadence: when every live lane shows the queue, EVERY lane cuts its own 20 % in the same window (synchronised per-lane cuts, hold in floor-RTT units), and the imbalance is handled by level-up, not by the cut split.
+
+## 22. The lane cap and the standing queue: from the U1b blind spot to 0.0.55 (summary, 2026-11-08)
+Chain of findings, each with its measurement:
+1. **Blind spot (U1b arm 4, vps-a, peak):** 8-stream download continuous after the uploads: 442 Mbit against 476-487, p95 229 ms, zero delay cuts. The cap's delay signal is `srtt - floor`, the floor was the minimum raw ack RTT over twelve 5 s slots.
+2. **A queue that stands longer than 60 s becomes the floor:** the delay goes to ~0 and the cap is blind (rule 2's threshold even grows with the floor). A 60 s run from idle cannot show it; old rule 4 at 450 Mbit shows the drift: 399 Mbit, p50 50.4 / p95 68.2 over 180 s against 33 / 50 over the first 60 s.
+3. **Fix 1, the floor gates + drain probe:** the floor falls at any time, rises only through an unlimited 5 s slot or a drain probe (half the delivered rate for 2 q + 2 srtt, also unconditionally every 10 s while the lane is limited and the floor has no fresh sample). **Proof (mask 8, no age probe): bucket 947 Mbit, p50 119.5 / p95 261 ms.**
+4. **The session-wide cut was convicted by the bisect** (it cuts 45-125 times against 235-282, the per-lane growth refills the caps past the line between the rare cuts): all features 135 / 195 ms; no shared cut 36.7 / 213.
+5. **Every timing in the floor RTT** (window, hold, mute), shared cut off: best.
+| 450 Mbit tbf, 14 MB buffer, 8 streams, 30 s upload then 60 s download, same session | Mbit | p50 ms | p95 ms | cuts |
+|---|---|---|---|---|
+| rule 2 | 386 | 33.8 | 47.7 | 1014 |
+| old rule 4 | 386 | 33.2 | 49.9 | 282 |
+| amended, all features | 398 | 96.2-135 | 195-254 | 57-63 |
+| mask 1 (per-lane mute) / 2 (no level-up) / 4 (no hold) | 395-398 | 57.8 / 49.1 / 57.8 | 100 / 163 / 221 | 122 / 52 / 71 |
+| mask 8 (no age probe) | 392 | 119.5 | 261 | 45 |
+| mask 16 (no shared cut) | 391 | 36.7 | 213 | 235 |
+| mask 18 / 26 (no shared + no level-up / + no age probe) | 390 / 387 | 35.0 / 35.2 | 56.6 / 48.0 | 255 / 260 |
+| **mask 80 (no shared cut, floor-RTT timings) = the 0.0.55 default** | **388** | **30.4** | **38.6** | 316 |
+| mask 82 (80 + no level-up) | 383 | 33.3 | 41.9 | 301 |
+| 0.0.55 candidate, 180 s download | 389 | 31.4 | 39.2 | 613 |
+| 0.0.55 candidate, guard (30 s up, 60 s down) | 386 | 30.2 | 38.6 | 347 |
+**Not solved (0.0.56):** cross traffic (2 competing TCP flows at 150 Mbit, 250 ms buffer): TCP lanes 94 Mbit p50 119 / p95 257; amended 50 Mbit p50 59 / p95 171: half the latency, 53 % of the goodput. Spec: when the effect window after a delay cut shows no delay drop, RESTORE the cap to its pre-cut level and run loss-only mode for 30 s (no delay cuts, the 0.5 x bwmax floor does not apply), then re-probe; the correlated-queue cut returns as synchronised per-lane cuts (every lane cuts its own 20 % in the same window, hold in floor-RTT units), imbalance handled by level-up.
+Method lessons: UDPLANE 22c. Raw bisect arms: 22d.
