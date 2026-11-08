@@ -39,7 +39,7 @@ run_arm() { # loss arm
   # SHAPE=100 (Mbit): a token-bucket link of that rate in BOTH directions (20 ms RTT, ~1.5 MB buffer); STEP="50,200" changes it to 50 at 1/3 of the run and back to 200 at 2/3
   if [ -n "$SHAPE" ]; then
     for p in "u2na vA" "u2nb vB"; do set -- $p
-      sudo ip netns exec $1 tc qdisc replace dev $2 root handle 1: netem delay 10ms ${JITTER:+${JITTER}ms} ${SHLOSS:+loss $SHLOSS} limit 100000
+      sudo ip netns exec $1 tc qdisc replace dev $2 root handle 1: netem delay ${DLY:-10}ms ${JITTER:+${JITTER}ms} ${SHLOSS:+loss $SHLOSS} limit 100000
       sudo ip netns exec $1 tc qdisc add dev $2 parent 1:1 handle 10: tbf rate ${SHAPE}mbit burst 64kb limit ${SHBUF:-1500}kb
     done
     if [ -n "$STEP" ]; then
