@@ -330,3 +330,51 @@ Chain of findings, each with its measurement:
 | 0.0.55 candidate, guard (30 s up, 60 s down) | 386 | 30.2 | 38.6 | 347 |
 **Not solved (0.0.56):** cross traffic (2 competing TCP flows at 150 Mbit, 250 ms buffer): TCP lanes 94 Mbit p50 119 / p95 257; amended 50 Mbit p50 59 / p95 171: half the latency, 53 % of the goodput. Spec: when the effect window after a delay cut shows no delay drop, RESTORE the cap to its pre-cut level and run loss-only mode for 30 s (no delay cuts, the 0.5 x bwmax floor does not apply), then re-probe; the correlated-queue cut returns as synchronised per-lane cuts (every lane cuts its own 20 % in the same window, hold in floor-RTT units), imbalance handled by level-up.
 Method lessons: UDPLANE 22c. Raw bisect arms: 22d.
+
+## 23. Cross traffic and wandering delay: the cap against a queue that is not ours (0.0.56, 2026-11-09)
+
+All runs: site-a netns, tbf 450 Mbit with a 14 MB buffer (cross traffic: 2 competing TCP flows, 4 streams down, 60 s) or the guard shape (8 streams down, 180 s, no cross traffic); wander runs: one stream down, 130 Mbit, 40 ms RTT, path delay wandering 10..10+N ms with 6 ms jitter, 3 MB buffer.
+
+### 23a. Cross traffic: what the cap did and what it buys back (job 82, 92, 93g)
+
+| arm | cross-traffic goodput | loaded ping p50 / p95 |
+|---|---|---|
+| TCP lanes | 154 / 136 / 122 Mbit (three runs) | 270-320 / 964-1008 ms |
+| 0.0.55 (rule 4, 109-1114 cuts) | 19-49 / 35 Mbit | 276 / 429 ms |
+| 0.0.56dev restore + 30 s loss-only (a+b) | 214 Mbit | 227 / 397 ms |
+| + synchronised per-lane cut (c) | 162 | 248 / 426 |
+| restore only | 51 | 275 / 452 |
+| loss-only only | 81 | 257 / 424 |
+| 0.0.56g mask 464 (restore + gated loss-only) | 138 | 219 / 497 |
+| 0.0.56g mask 2512 (+ effect judged on all lanes) | 99 | 233 / 331 |
+
+The queue under cross traffic belongs to the line: cutting the cap gives up the share and buys no delay. Rule: a delay cut that did not lower the shared delay within its drain time is restored (a), and after two such cuts delay cuts stop for 30 s (b) if the lane saw real loss. The synchronised cut (c, every lane cuts its own 20 % in the same window) is built (mask bit 128 with 256 clear) and OFF.
+
+### 23b. The guard (no cross traffic) is what bounds (a) and (b) (job 94, 92, 93g)
+
+180 s download, 450 Mbit, 8 streams, p50 / p95 by minute:
+
+| build | goodput | ping | cuts |
+|---|---|---|---|
+| 0.0.55 | 387 | 31.0 / 39.0 flat | 610 |
+| a + b (first version) | 390 | 137 / 270 (41, 62, 163 by minute): the standing queue returns | 157 |
+| a + b + c | 397 | 166 / 266 | 42 |
+| restore only | 392 | 35.1 / 51.8 flat | 1137 |
+| loss-only only | 382 | 189 / 327 | 280 |
+| 0.0.56g, 464 | 389 | 31.4 / 40.2 flat | 664 |
+
+Loss-only mode alone reopens the standing queue (30 s without delay cuts); it needs two more conditions: entry only with real loss (retransmits minus spurious) on some lane, and an immediate exit when the shared queue exceeds twice its value at entry. With both the guard is flat again and the cross-traffic gain stays.
+
+### 23c. Wandering delay and the spurious retransmit (jobs 93, 88, 89, 91)
+
+One stream down, plain WireGuard 118 / 97 Mbit at wander 15 / 40, TCP lanes 113 / 111. UDP lanes with 0.0.53 41 / 25, 0.0.54 63 / 22, 0.0.55 with rule 2 18 / 17, 0.0.55 default 23 / 21. With the cap off (`-lane-cap 0`) 106 / 104 Mbit at ping p50 ~200 ms: the cap is the cause, recovery is not. The cap's loss judgement counted retransmits whose original arrived later (spurious: 558 of 686 and 3296 of 4014 counted losses): 0.0.56 counts retransmits minus spurious (`lane_udp_spurious_total`, verified under netem reorder 5 %: 1591 spurious at 409 Mbit). With that the same arm holds ~104 Mbit at wander 40 (job 91, mean over 49 s). The delay the cap lets through on this link (q 100-200 ms against a 190 ms buffer) is an OPEN POINT, not a 0.0.56 item: holding the delay down against a single flow under wander needs a delay threshold that follows the delay variance over seconds.
+
+### 23d. Round 80 (router) is not a lane result
+
+The 2026-11-09 router round showed 1-stream down 50 / 66 Mbit against plain 129; the server of that round held no session (another process owned UDP 8312), so the sender version is unknown. The router script now kills only an maintainer that is one of our udp2nlane binaries, aborts otherwise, and saves the server's stderr and counters per arm.
+
+### 23e. Method lessons
+
+- A result line must name its binary: job 89 ran a /tmp binary built before the spurious fix and read 23 Mbit where the fixed build holds 104. Every arm now prints `--version` (with the git short hash) and the first 8 hex of the sha256; lab rows carry bin_site_a / bin_far.
+- A restore or a mute that looks fine under cross traffic can reopen the standing queue in the guard: both shapes are gates for every cap change.
+- Lab masks of 0.0.56: 128 = restore + loss-only + spurious-free loss judgement (default), 256 = without the synchronised cut, 512 = floor falls only while the lane is unlimited, 1024 = floor from the last 1-2 s, 2048 = effect judged on all lanes with drain-time wait (worse in the guard and under cross traffic), 4096 = no loss-only mode, 8192 = no restore.
