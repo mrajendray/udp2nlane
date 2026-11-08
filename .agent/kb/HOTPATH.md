@@ -29,3 +29,11 @@ R0: stime/utime in the gate output (router, 1 arm). R1: slab + rings + batched c
 - x86 will not show the gain (user space is 1-3 % there, the kernel dominates); the router is the only judge, so steps R1-R3 cannot be accepted on x86 alone except as "no worse".
 - Ring overflow policy: a full send ring drops the oldest non-fast frame and counts it (today: bounded channels and CoDel at intake); a full receive ring drops and counts (today: bounded mpsc, awaiting the reorder task). Sizing: 4096 entries per lane.
 - Two pinned threads on a two-core router leave tokio and the kernel's WireGuard workers to share the same cores; the placement arms measure whether pinning helps or hurts.
+
+## 7. R0 measured (2026-11-08 07:47, router_gate_r0.sh, 0.0.45, router profile, 15 s arms)
+The tool has ONE busy thread (the single tokio worker); the main thread does nothing.
+| arm | delivered Mbit | router busy | tool utime / stime (ticks over 13 s) | user share | tool |
+|---|---|---|---|---|---|
+| lane duplex (200 + 30 asked) | 47 down / 31 up (the line was poor in this minute) | 51.6 % | 139 / 241 | **37 %** | 29.2 % of a core |
+| lane up-only 30 | 0 / 30 | 29.8 % | 89 / 146 | **38 %** | 18.1 % of a core |
+Reading: about **62 % of the tool's time is kernel (sendmmsg/recvmmsg: skb allocation, UDP, copies)** and 38 % is user space. By the rule of section 0 (stime > 60 %) the 8 us target is **not reachable by restructuring alone**: with the 0.0.44 figures (16.2 us duplex, 27.9 us up-only), the user part is about 6.0 us (duplex) and 10.6 us (up-only); halving it saves about 3 us and 5 us: **about 13 us duplex and 22 us up-only**. Anything beyond that must cut the kernel part: fewer, larger syscalls (the gather and GSO/GRO already do this; a larger gather target on the lane side, 16 datagrams per message), or a different data path (eBPF/AF_XDP: tier 2; hardware: tier 3). Caveat: the line gave only 47 Mbit down in this minute; per-datagram user/kernel proportions are per packet and should hold, but the figures above are for the low-rate regime (batches of ~3).
