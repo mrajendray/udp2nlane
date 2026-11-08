@@ -12,7 +12,7 @@ exec 9> $LOCK; flock 9
 touch /tmp/soak.pause
 cleanup() { for n in u2na u2nb u2nc; do sudo ip netns pids $n 2>/dev/null | xargs -r sudo kill 2>/dev/null; done; sleep 0.3; for n in u2na u2nb u2nc; do sudo ip netns del $n 2>/dev/null; done; }
 trap 'cleanup; rm -f /tmp/soak.pause' EXIT
-echo "soaks paused; waiting 75 s"; sleep 75
+echo "soaks paused; waiting ${SOAKWAIT:-10} s"; sleep ${SOAKWAIT:-10}   # was 75 s for every call; the soak loads are 20 Mbit and run on other hosts now
 run_arm() { # loss arm
   local loss=$1 arm=$2 BIN EA LB SP="" CP=""
   cleanup; $W/ns_up.sh $loss > /dev/null
@@ -88,15 +88,25 @@ run_arm() { # loss arm
     PERFPIDS=""
     for role in client server; do pid=$(pgrep -f "^$BIN $role" | head -1); [ -n "$pid" ] && { sudo perf record -F 999 -p $pid -o /tmp/perf_$role.data -- sleep 10 > /dev/null 2>&1 & PERFPIDS="$PERFPIDS $!"; }; done
   fi
-  sudo ip netns exec u2na ping -s 1200 -i 0.2 -c $((SECS*5)) 198.18.50.2 > /tmp/rt_ping.out 2>&1 &
+  sudo ip netns exec u2na ping -s 1200 -i 0.2 -c $(((SECS+${UPFIRST:-0})*5)) 198.18.50.2 > /tmp/rt_ping.out 2>&1 &
   PINGPID=$!
+  # XTRAFFIC=N: N cross-traffic TCP flows from u2nb to u2na across the same shaped link but NOT through the tunnel, for the whole run (an uncontrolled standing queue like the other flows and the ISP queue of the real link); XRATE=Mbit paces them (default unpaced)
+  if [ -n "$XTRAFFIC" ]; then
+    sudo ip netns exec u2nb iperf3 -s -B 198.18.0.2 -p 5299 -D > /dev/null 2>&1; sleep 0.5
+    sudo ip netns exec u2na iperf3 -c 198.18.0.2 -p 5299 -R -t $((SECS+12)) -P $XTRAFFIC ${XRATE:+-b ${XRATE}M} > /tmp/rt_xtraffic.out 2>&1 &
+    XPID=$!; sleep 5
+  fi
+  # UPFIRST=N: an upload of N seconds with the same streams runs first in the SAME session with no gap (the U1b cells run back to back: the upload leaves an inflated floor window behind), then the measured run; the ping stats cover the measured run only
+  [ -n "$UPFIRST" ] && sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $UPFIRST -P $STREAMS -J > /tmp/rt_iperf_up.json 2>/dev/null
   sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $SECS -O 2 -P $STREAMS ${REV:+-R} ${RATE:+-b $RATE} -J > /tmp/rt_iperf.json 2>/dev/null
   wait $PINGPID 2>/dev/null
   mb=$(python3 -c "
 import json,re,statistics as st
 try:
     d=json.load(open('/tmp/rt_iperf.json')); iv=[round(x['sum']['bits_per_second']/1e6) for x in d['intervals']]
+    import os
     p=[float(x) for x in re.findall(r'time=([0-9.]+)',open('/tmp/rt_ping.out').read())]
+    p=p[int(os.environ.get('UPFIRST') or 0)*5:]
     print('%.0f  [per second: %s]  loaded ping p50 %.1f ms p95 %.1f ms'%(d['end']['sum_received']['bits_per_second']/1e6,' '.join(map(str,iv)),st.median(p) if p else -1,sorted(p)[int(len(p)*0.95)-1] if p else -1))
 except Exception as e: print(-1, e)")
   if [ -n "$PERF" ] && [ $arm != P ] && [ $arm != D ]; then
