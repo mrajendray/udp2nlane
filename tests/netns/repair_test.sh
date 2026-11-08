@@ -39,14 +39,24 @@ run_arm() { # loss arm
   # SHAPE=100 (Mbit): a token-bucket link of that rate in BOTH directions (20 ms RTT, ~1.5 MB buffer); STEP="50,200" changes it to 50 at 1/3 of the run and back to 200 at 2/3
   if [ -n "$SHAPE" ]; then
     for p in "u2na vA" "u2nb vB"; do set -- $p
-      sudo ip netns exec $1 tc qdisc replace dev $2 root handle 1: netem delay 10ms ${SHLOSS:+loss $SHLOSS} limit 100000
-      sudo ip netns exec $1 tc qdisc add dev $2 parent 1:1 handle 10: tbf rate ${SHAPE}mbit burst 64kb limit 1500kb
+      sudo ip netns exec $1 tc qdisc replace dev $2 root handle 1: netem delay 10ms ${JITTER:+${JITTER}ms} ${SHLOSS:+loss $SHLOSS} limit 100000
+      sudo ip netns exec $1 tc qdisc add dev $2 parent 1:1 handle 10: tbf rate ${SHAPE}mbit burst 64kb limit ${SHBUF:-1500}kb
     done
     if [ -n "$STEP" ]; then
       lo=${STEP%%,*}; hi=${STEP##*,}
-      ( sleep $((SECS/3)); for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 parent 1:1 handle 10: tbf rate ${lo}mbit burst 64kb limit 1500kb; done
-        sleep $((SECS/3)); for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 parent 1:1 handle 10: tbf rate ${hi}mbit burst 64kb limit 1500kb; done ) &
+      ( sleep $((SECS/3)); for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 parent 1:1 handle 10: tbf rate ${lo}mbit burst 64kb limit ${SHBUF:-1500}kb; done
+        sleep $((SECS/3)); for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 parent 1:1 handle 10: tbf rate ${hi}mbit burst 64kb limit ${SHBUF:-1500}kb; done ) &
     fi
+  fi
+  # DSTEP=1: the path delay (each way) alternates 10 ms / 20 ms every 10 s (a +20 ms RTT step), JITTER=8: uniform-ish +-8 ms per packet
+  if [ -n "$DSTEP" ]; then
+    ( d=20; while sleep 10; do for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 root handle 1: netem delay ${d}ms ${JITTER:+${JITTER}ms} ${SHLOSS:+loss $SHLOSS} limit 100000; done; [ $d = 20 ] && d=10 || d=20; done ) > /dev/null 2>&1 &
+    DJ="$DJ $!"
+  fi
+  # JWANDER=8: the path delay (each way) wanders 10..10+N ms, a new random value every 100 ms (RTT moves like a cellular path without per-packet reordering)
+  if [ -n "$JWANDER" ]; then
+    ( while sleep 0.1; do for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 root handle 1: netem delay $((10 + RANDOM % (JWANDER+1)))ms ${SHLOSS:+loss $SHLOSS} limit 100000; done; done ) > /dev/null 2>&1 &
+    DJ="$DJ $!"
   fi
   # LOSS_BA=10%: loss on the server->client direction only (the ack direction of an upload); LANE_LOSS=30: that percent of ONE lane's datagrams (by its source port) is dropped by the client's firewall
   [ -n "$LOSS_BA" ] && sudo ip netns exec u2nb tc qdisc change dev vB root netem delay 10ms loss $LOSS_BA limit 100000
@@ -101,7 +111,9 @@ except Exception as e: print(-1, e)")
   [ $arm != P ] && trn=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | awk '/^udp2nlane_lane_transport\{/{ if ($NF==1) { match($0,/lane="[0-9]+"/); l=substr($0,RSTART+6,RLENGTH-7); match($0,/transport="[a-z]+"/); t=substr($0,RSTART+11,RLENGTH-12); printf "L%s=%s ",l,t } }')
   echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  lane transports at the end: $trn $ctr"
   [ -n "$rx" ] && echo "   receiver: $rx"
+  [ -n "$CLILOG" ] && [ -s "$CLILOG" ] && echo "   cap trace (session bucket Mbit per second): $(grep -a "^lane_cap" $CLILOG | sed "s/.*bucket=\([0-9]*\)Mbit.*/\1/" | tr "\n" " ")"
   [ -n "$ATTACK" ] && [ -f /tmp/attack.out ] && { sleep 1; sed "s/^/   /" /tmp/attack.out; rm -f /tmp/attack.out; }
+  [ -n "$DJ" ] && kill $DJ 2>/dev/null; DJ=
   [ -n "$SP" ] && sudo kill $SP $CP 2>/dev/null
 }
 for L in ${LOSSES:-0% 1%}; do for a in ${ARMS:-P N R D}; do run_arm $L $a; done; done
