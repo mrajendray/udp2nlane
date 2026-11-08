@@ -305,6 +305,7 @@ struct Cfg {
     transport: String,   // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
     probe_s: u64,        // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
     behind_proxy: bool,  // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
+    cap_rule: u8,        // -cap-rule 0|1|2 (default 2): 1 = the cap cuts on loss only with a delay rise (> 2 % and delay > floor + 5 ms over two 1 MB judgements) or on loss > 10 % (policer), and climbs back to the pre-cut level at x1.1 per window after ANY cut (memory 60 s); 2 = the same signal, the fast climb only after a loss cut (a delay cut means the queue was real: no fast climb); 0 = the 0.0.50 rule (> 2 % twice)
     lanes_udp: usize,    // -lanes-udp K: with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP (default: all lanes UDP while the session is on UDP)
     lane_cap: bool,      // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     retx_cap: u64,       // -lane-retx-cap PERCENT (default 0 = no cap; 10 or 30 collapsed a stream with one bad lane because every capped frame stalls the reorder buffer, see UDPLANE 19): retransmit bytes per lane-second are capped at this share of what the lane sent in the previous second (at least 30 kB)
@@ -383,7 +384,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, lanes_udp: usize::MAX, lane_cap: true, retx_cap: 0, gather_us: 1000, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: true, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, cap_rule: 2, lanes_udp: usize::MAX, lane_cap: true, retx_cap: 0, gather_us: 1000, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: true, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -399,6 +400,7 @@ fn parse(args: &[String]) -> Cfg {
             "probe-s" => c.probe_s = v.parse().unwrap_or(60).max(1),
             "behind-proxy" => c.behind_proxy = v != "0",
             "lane-gso" => c.lane_gso = v != "0",
+            "cap-rule" => c.cap_rule = v.parse().unwrap_or(2),
             "lanes-udp" => c.lanes_udp = v.parse().unwrap_or(usize::MAX),
             "lane-cap" => c.lane_cap = v != "0",
             "lane-retx-cap" => c.retx_cap = v.parse().unwrap_or(0),
@@ -981,6 +983,8 @@ impl Session {
         let floor_kbit = 5_000.0f64;
         let mut cap = vec![start; n];
         let mut clean = vec![0u32; n];
+        let mut peak = vec![0.0f64; n]; // -cap-rule 1: the cap before the last cut (the level to climb back to), forgotten after 60 s
+        let mut peak_t = vec![Instant::now(); n];
         struct Win {
             t0: Instant,
             sent0: u64,
@@ -990,12 +994,15 @@ impl Session {
             acc_lost: u64,
             last_loss: f64,
             loss_run: u32,
+            cong_run: u32,
+            pol_run: u32,
+            delay_hi: bool,
             slots: [f64; 12],
             slot_t0: Instant,
             slot_i: usize,
         }
         let now0 = Instant::now();
-        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, loss_run: 0, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0 }).collect();
+        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, loss_run: 0, cong_run: 0, pol_run: 0, delay_hi: false, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0 }).collect();
         for (i, l) in self.lanes.iter().enumerate() {
             l.cap_kbit.store(cap[i] as u64, Relaxed);
         }
@@ -1069,15 +1076,22 @@ impl Session {
                     w[i].acc_lost = 0;
                     loss_eval = true;
                     w[i].loss_run = if w[i].last_loss > 2.0 { w[i].loss_run + 1 } else { 0 };
+                    // congestion signature: loss above 2 % together with a delay rise (> floor + 5 ms in some window since the last judgement); policer: loss above 10 %
+                    w[i].cong_run = if w[i].last_loss > 2.0 && w[i].delay_hi { w[i].cong_run + 1 } else { 0 };
+                    w[i].pol_run = if w[i].last_loss > 10.0 { w[i].pol_run + 1 } else { 0 };
+                    w[i].delay_hi = false;
                 }
                 let loss = w[i].last_loss;
+                if delay > 5.0 {
+                    w[i].delay_hi = true;
+                }
                 let used_kbit = ds as f64 * 8.0 / 1000.0 / secs;
                 // cap-limited: the lane used 80 % of its cap, or frames waited in its queue, or the bucket blocked senders during the window (a flow held down by its cap does not fill the cap)
                 let blocked = self.bucket_blocked_ns.load(Relaxed);
                 let binding = blocked.saturating_sub(w[i].blocked0) >= 2_000_000;
                 w[i].blocked0 = blocked;
                 let limited = used_kbit >= 0.8 * cap[i] || l.qlen.load(Relaxed) > 0 || binding;
-                let by_loss = loss_eval && w[i].loss_run >= 2; // two judgements of 1 MB in a row above 2 %: one random excursion of a 1 % line does not cut
+                let by_loss = loss_eval && if self.cfg.cap_rule == 0 { w[i].loss_run >= 2 } else { w[i].cong_run >= 2 || w[i].pol_run >= 2 }; // 0.0.50: two judgements of 1 MB above 2 %; rule 1: the same with a delay rise, or above 10 % (random burst loss with flat delay is left to repair and the weight rule)
                 let by_delay = delay > 10.0f64.max(0.5 * if floor.is_finite() { floor } else { 0.0 });
                 if by_loss || by_delay {
                     if by_loss {
@@ -1086,12 +1100,33 @@ impl Session {
                     if by_delay {
                         self.cap_cuts_delay.fetch_add(1, Relaxed);
                     }
+                    if self.cfg.cap_rule == 1 || (self.cfg.cap_rule == 2 && by_loss) {
+                        // remember the level to climb back to (any cut; rule 2: loss cuts only); a cut while still recovering lets the remembered level fade
+                        if now.duration_since(peak_t[i]) > Duration::from_secs(60) {
+                            peak[i] = 0.0;
+                        }
+                        if cap[i] > 0.95 * peak[i] {
+                            peak[i] = cap[i];
+                        } else {
+                            peak[i] *= 0.98;
+                        }
+                        peak_t[i] = now;
+                    } else {
+                        peak[i] = 0.0;
+                    }
                     cap[i] = (cap[i] * 0.8).max(floor_kbit);
                     clean[i] = 0;
                     self.cap_cuts.fetch_add(1, Relaxed);
                 } else if loss < 0.5 && delay < 5.0 && limited {
                     clean[i] += 1;
-                    cap[i] = if clean[i] > 10 { cap[i] * 1.2 } else { cap[i] + (0.02 * cap[i]).max(1000.0) }.min(ceiling);
+                    cap[i] = if self.cfg.cap_rule != 0 && peak[i] > 0.0 && now.duration_since(peak_t[i]) <= Duration::from_secs(60) && cap[i] < 0.95 * peak[i] {
+                        (cap[i] * 1.1).min(peak[i])
+                    } else if clean[i] > 10 {
+                        cap[i] * 1.2
+                    } else {
+                        cap[i] + (0.02 * cap[i]).max(1000.0)
+                    }
+                    .min(ceiling);
                     self.cap_grows.fetch_add(1, Relaxed);
                 }
                 l.cap_kbit.store(cap[i] as u64, Relaxed);
