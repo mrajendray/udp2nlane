@@ -450,7 +450,7 @@ impl UState {
                 self.retx_aged.fetch_add(1, Relaxed);
             } else if attempts >= 2 {
                 self.retx_giveup.fetch_add(1, Relaxed);
-            } else if self.cap_retx.load(Relaxed) + fr.len() as u64 > allowed {
+            } else if s.cfg.retx_cap > 0 && self.cap_retx.load(Relaxed) + fr.len() as u64 > allowed {
                 self.retx_capped.fetch_add(1, Relaxed);
             } else {
                 self.cap_retx.fetch_add(fr.len() as u64, Relaxed);
