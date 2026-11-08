@@ -65,7 +65,7 @@ run_arm() { # loss arm
     echo "   dropping $LANE_LOSS % of the lane with source port $lp"
     sudo ip netns exec u2na iptables -A OUTPUT -p udp --sport $lp -m statistic --mode random --probability 0.$LANE_LOSS -j DROP
   fi
-  sudo ip netns exec u2nb iperf3 -s -1 -B 198.18.50.2 > /dev/null 2>&1 &
+  sudo ip netns exec u2nb iperf3 -s ${UPFIRST:+} $([ -z "$UPFIRST" ] && echo -1) -B 198.18.50.2 > /dev/null 2>&1 &   # one-off server (-1) unless an UPFIRST phase needs two tests in a row
   sleep 0.5
   local mb
   # ATTACK=hello|auth|data|mix, ARATE (pps, default 50000), ASECS (default 12): an attacker in its own namespace (198.18.8.2) floods the server's UDP lane port 6 s into the run; the server's CPU over the attack window is reported
@@ -97,7 +97,7 @@ run_arm() { # loss arm
     XPID=$!; sleep 5
   fi
   # UPFIRST=N: an upload of N seconds with the same streams runs first in the SAME session with no gap (the U1b cells run back to back: the upload leaves an inflated floor window behind), then the measured run; the ping stats cover the measured run only
-  [ -n "$UPFIRST" ] && sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $UPFIRST -P $STREAMS -J > /tmp/rt_iperf_up.json 2>/dev/null
+  [ -n "$UPFIRST" ] && sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $UPFIRST -P $STREAMS -J > /tmp/rt_iperf_up.json 2>/dev/null; [ -n "$UPFIRST" ] && sleep 3   # the iperf3 server must finish the first test before it accepts the second
   sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $SECS -O 2 -P $STREAMS ${REV:+-R} ${RATE:+-b $RATE} -J > /tmp/rt_iperf.json 2>/dev/null
   wait $PINGPID 2>/dev/null
   mb=$(python3 -c "
