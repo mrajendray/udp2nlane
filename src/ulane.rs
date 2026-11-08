@@ -296,6 +296,12 @@ impl UState {
         let thr_ns = (self.srtt_us.load(Relaxed) as i64).max(latest_rtt_us) * 1000 * 9 / 8;
         let (freed, lost) = self.sweep(largest, &win, sent, thr_ns);
         if !freed.is_empty() {
+            l.d_back.fetch_add(freed.iter().map(|f| f.len() as u64).sum::<u64>(), Relaxed);
+        }
+        if !lost.is_empty() {
+            l.d_bretx.fetch_add(lost.iter().map(|f| f.0.len() as u64).sum::<u64>(), Relaxed); // lost bytes = the 'retransmitted share' of a TCP lane
+        }
+        if !freed.is_empty() {
             let mut pool = l.fpool.lock().unwrap();
             for fr in freed {
                 if pool.len() < 8192 {
@@ -335,6 +341,7 @@ impl UState {
         }
         self.pto_count.fetch_add(1, Relaxed);
         self.pto_total.fetch_add(1, Relaxed);
+        l.d_bretx.fetch_add(lost.iter().map(|f| f.0.len() as u64).sum::<u64>(), Relaxed);
         self.repair(s, l, lost, now);
     }
 
@@ -877,6 +884,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         l.tx_pk.fetch_add(count as u64, Relaxed);
         l.wr.fetch_add(1, Relaxed);
         l.wb.fetch_add(big.len() as u64, Relaxed);
+        l.d_bsent.fetch_add(big.len() as u64, Relaxed); // the counters the TCP-lane controllers read (weight, re-dial, rate law): see UDP2NLANE-STEP4-DESIGN.md
         l.room.notify_waiters();
     }
 }
