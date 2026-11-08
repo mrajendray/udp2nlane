@@ -129,3 +129,16 @@ Symptom: after a cold start of both sites the site-to-site WireGuard path (a <->
 **Deployment rule:** give `PersistentKeepalive` to ONE side of each site pair (the side that should reach out, usually the one behind NAT), not both; if both need it, start them at different times (more than one RTT apart) or accept the retry delay at cold start.
 **Mechanism, precisely:** each side receives the other's initiation, answers it (92 B response) and in doing so drops its own pending-initiation state, so when the peer's response to ITS initiation arrives there is nothing left to complete: both responses are refused, and the keepalive timers on both sides re-fire together about every 5 s, so the collision repeats.
 **Operator check:** `wg show <iface> transfer` and `wg show <iface> latest-handshakes` on both sites: both show received bytes growing in steps of 148 (initiations) with no 92-byte response ever received, and latest handshake 0 on both. Fix: keepalive on one side only, then `wg-quick down/up` that side.
+
+## Relay over WSS and mixed lanes (2026-11-09, 0.0.55dev, relay_hop.sh `CT=wss` / `CT_A`, `CT_B`; netns, 10 ms per veth hop, bucket 300 Mbit, 15 s cells)
+Both sites on WSS (TLS in the tool, `-listen-wss` on the relay, pinned certificate), PersistentKeepalive on site b only (job 53):
+
+| streams, direction | 1 hop Mbit | 2 hops Mbit | 1 hop p50 / p95 ms | 2 hops p50 / p95 ms |
+|---|---|---|---|---|
+| 1, up | 277 | 271 | 25.1 / 29.6 | 44.9 / 53.4 |
+| 1, down | 281 | 264 | 27.2 / 29.9 | 41.8 / 49.6 |
+| 8, up | 278 | 277 | 29.0 / 82.5 | 48.6 / 119.0 |
+| 8, down | 281 | 277 | 28.3 / 62.8 | 48.3 / 105.0 |
+
+Bar (two hops >= 235 Mbit, 0.9 x the WS result of 262-272): **met, 264-277 Mbit**, equal to the single hop within 6 %. Cold start: relay path up after **0.1 s** (bar < 2 s). A 60 s run (job 55, 1 stream up): 1 hop 279, 2 hops 269 Mbit, p50 / p95 27.2 / 34.9 and 50.2 / 68.4 ms; **skipped 0** on the relay and both sites at the end of the run. With NO keepalive on either site and `-listen-chan 10:3410:127.0.0.1:WGPORT` (the client knows its WireGuard's address, job 59): path up after 0.1 s, 2 hops 270 Mbit, skipped 0.
+**Keepalive side matters in channel mode.** With keepalive on site a only (jobs 50, 51) the pair never came up (`relay path up after 30.2 s, first reply none`, every 2-hop iperf failed): a site client has no local destination for its channel until its own WireGuard has sent one datagram to the `-listen-chan` port, so a site whose WireGuard never sends first drops the other's initiation. Rule: either give the client the WireGuard address (`-listen-chan K:PORT:HOST:WGPORT`, then no keepalive is needed on either site and the 5 s both-ends problem of 6b cannot occur), or put the keepalive on the site that would otherwise not send first.
