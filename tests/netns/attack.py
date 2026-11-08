@@ -4,6 +4,8 @@ MODE hello: HELLO datagrams (random, >= 40 bytes) | auth: AUTH-sized datagrams w
 Prints what was sent and how many replies (CHAL / RESET) came back."""
 import os, random, select, socket, struct, sys, time
 mode, rate, secs = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+if mode == "none":     # the baseline: no attack, the same window
+    time.sleep(secs); print("attack none: nothing sent"); sys.exit(0)
 dst = ("198.18.0.2", 18390)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("198.18.8.2", 0)); s.setblocking(False)

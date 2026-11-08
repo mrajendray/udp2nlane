@@ -8,13 +8,148 @@
 //! Handshake (UDP, the U2N4 messages): HELLO (client, >= 40 bytes so the answer is never bigger than the question) -> CHAL (server: magic + challenge, kept per source address
 //! for 10 s) -> AUTH (client: the 122-byte signed message) -> ACCEPT (server: the lane token + the 73-byte signed answer). Both client messages are retransmitted by a timer.
 use super::*;
+use curve25519_dalek::{constants::X25519_BASEPOINT, montgomery::MontgomeryPoint};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::net::IpAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const TAGL: usize = 8; // SipHash-2-4 tag over the datagram header (type, token, pn, flags, ack block), after the ack block
+const COOKIE: usize = 16;
+
+fn hmac256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+    for p in parts {
+        m.update(p);
+    }
+    m.finalize().into_bytes().into()
+}
+
+/// SipHash-2-4 (Aumasson, Bernstein): a 64-bit keyed tag; the datagram header is authenticated with it (the payload is WireGuard ciphertext under its own AEAD)
+pub fn siphash24(k0: u64, k1: u64, data: &[u8]) -> u64 {
+    let (mut v0, mut v1, mut v2, mut v3) = (0x736f6d6570736575u64 ^ k0, 0x646f72616e646f6du64 ^ k1, 0x6c7967656e657261u64 ^ k0, 0x7465646279746573u64 ^ k1);
+    macro_rules! round {
+        () => {
+            v0 = v0.wrapping_add(v1);
+            v1 = v1.rotate_left(13);
+            v1 ^= v0;
+            v0 = v0.rotate_left(32);
+            v2 = v2.wrapping_add(v3);
+            v3 = v3.rotate_left(16);
+            v3 ^= v2;
+            v0 = v0.wrapping_add(v3);
+            v3 = v3.rotate_left(21);
+            v3 ^= v0;
+            v2 = v2.wrapping_add(v1);
+            v1 = v1.rotate_left(17);
+            v1 ^= v2;
+            v2 = v2.rotate_left(32);
+        };
+    }
+    let len = data.len();
+    let mut i = 0;
+    while i + 8 <= len {
+        let m = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        v3 ^= m;
+        round!();
+        round!();
+        v0 ^= m;
+        i += 8;
+    }
+    let mut b: u64 = (len as u64) << 56;
+    for (j, &x) in data[i..].iter().enumerate() {
+        b |= (x as u64) << (8 * j);
+    }
+    v3 ^= b;
+    round!();
+    round!();
+    v0 ^= b;
+    v2 ^= 0xff;
+    round!();
+    round!();
+    round!();
+    round!();
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn x25519_pub(sk: &[u8; 32]) -> [u8; 32] {
+    X25519_BASEPOINT.mul_clamped(*sk).to_bytes()
+}
+
+/// the X25519 shared secret; None for a low-order peer key (all-zero result)
+fn x25519_shared(sk: &[u8; 32], peer: &[u8; 32]) -> Option<[u8; 32]> {
+    let s = MontgomeryPoint(*peer).mul_clamped(*sk).to_bytes();
+    if s.iter().all(|&b| b == 0) {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// the lane's tag key (two SipHash words) from the ephemeral shared secret and the whole exchange
+fn lane_key(shared: &[u8; 32], token: u64, challenge: &[u8; 32], cpk: &[u8; 32], spk: &[u8; 32]) -> (u64, u64) {
+    let k = hmac256(shared, &[b"u2nl-tag-v1", &token.to_le_bytes(), challenge, cpk, spk]);
+    (u64::from_le_bytes(k[..8].try_into().unwrap()), u64::from_le_bytes(k[8..16].try_into().unwrap()))
+}
+
+/// the stateless challenge (the cookie): bound to the source address and a 10 s slot, recomputed at AUTH instead of stored at HELLO. SipHash-2-4 under a 128-bit process secret
+/// (a PRF for short inputs, ~0.2 us for the 32 bytes against ~1.2 us for HMAC-SHA256: a flood of AUTH guesses must stay cheap to drop); four 64-bit words, the first two are the cookie.
+fn cookie_words(secret: &[u8; 32], from: &SocketAddr, slot: u64, words: usize) -> [u8; 32] {
+    let (k0, k1) = (u64::from_le_bytes(secret[..8].try_into().unwrap()), u64::from_le_bytes(secret[8..16].try_into().unwrap()));
+    let mut m = [0u8; 28];
+    let n = match from.ip() {
+        IpAddr::V4(v) => {
+            m[1..5].copy_from_slice(&v.octets());
+            5
+        }
+        IpAddr::V6(v) => {
+            // a v6 source: fold the 16 bytes into the key stream by a first hash (lanes are IPv4 in this version)
+            let h = siphash24(k0, k1, &v.octets());
+            m[1..9].copy_from_slice(&h.to_le_bytes());
+            9
+        }
+    };
+    m[n..n + 2].copy_from_slice(&from.port().to_le_bytes());
+    m[n + 2..n + 10].copy_from_slice(&slot.to_le_bytes());
+    let len = n + 10;
+    let mut out = [0u8; 32];
+    for w in 0..words {
+        m[0] = w as u8;
+        out[8 * w..8 * w + 8].copy_from_slice(&siphash24(k0, k1, &m[..len]).to_le_bytes());
+    }
+    out
+}
+
+fn cookie_challenge(secret: &[u8; 32], from: &SocketAddr, slot: u64) -> [u8; 32] {
+    cookie_words(secret, from, slot, 4)
+}
+
+/// the cookie check at AUTH: only the two cookie words are computed, and the previous slot only if the current one does not match
+fn cookie_ok(secret: &[u8; 32], from: &SocketAddr, slot: u64, cookie: &[u8]) -> Option<[u8; 32]> {
+    for sl in [slot, slot.wrapping_sub(1)] {
+        let c = cookie_words(secret, from, sl, 2);
+        if ct_eq(cookie, &c[..COOKIE]) {
+            return Some(cookie_challenge(secret, from, sl));
+        }
+    }
+    None
+}
+
+fn slot_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() / 10).unwrap_or(0)
+}
+
 
 pub const T_HELLO: u8 = 1;
 pub const T_CHAL: u8 = 2;
 pub const T_AUTH: u8 = 3;
 pub const T_ACCEPT: u8 = 4;
 pub const T_DATA: u8 = 5;
-pub const T_RESET: u8 = 6; // server -> client: data for a token the server does not know (it restarted): re-dial now. Unauthenticated in step 2 (the header tag is a later step).
+pub const T_RESET: u8 = 6; // server -> client: data for a token the server does not know (it restarted): re-dial now. Unauthenticated in step 2 (the server has lost the lane key by then: the token, a secret 64-bit value, is its only check).
 const DHDR: usize = 14;
 const WINBITS: u32 = 256;
 const ACKB: usize = 8 + 32; // largest pn (4) | ack delay us (4) | 256-bit window (32)
@@ -93,6 +228,9 @@ pub struct UState {
     pub lost: AtomicU64,  // datagrams that were not in the peer's window when judged
     pub srtt_us_pub: AtomicU32,
     inflight: Mutex<InFl>,        // step 3 (a): frames of the datagrams that are not yet judged, until the ack frees them
+    k0: u64, // lane tag key (SipHash-2-4), from the ephemeral X25519 exchange of the handshake
+    k1: u64,
+    tx_dir: u8, // 0 = client -> server, 1 = server -> client: the direction is part of every tag (no reflection)
     pub inflight_n: AtomicU32,    // datagrams in the store (gauge)
     pub inflight_evicted: AtomicU64, // datagrams pushed out of a full store (never judged)
     pub retx_frames: AtomicU64,   // frames retransmitted after a loss judgement
@@ -170,6 +308,27 @@ impl UState {
         }
     }
 
+    pub fn keyed(mut self, k: (u64, u64), client: bool) -> UState {
+        self.k0 = k.0;
+        self.k1 = k.1;
+        self.tx_dir = if client { 0 } else { 1 };
+        self
+    }
+
+    fn tag(&self, dir: u8, covered: &[u8]) -> [u8; TAGL] {
+        let mut b = [0u8; 64];
+        b[0] = dir;
+        let n = covered.len().min(63);
+        b[1..1 + n].copy_from_slice(&covered[..n]);
+        siphash24(self.k0, self.k1, &b[..1 + n]).to_le_bytes()
+    }
+
+    /// append the tag of buf[start..] (header + ack block) in the sending direction
+    fn seal(&self, buf: &mut Vec<u8>, start: usize) {
+        let t = self.tag(self.tx_dir, &buf[start..]);
+        buf.extend_from_slice(&t);
+    }
+
     pub fn new(token: u64) -> UState {
         let now = now_ns();
         UState {
@@ -194,6 +353,9 @@ impl UState {
             inflight: Mutex::new(InFl { ents: VecDeque::with_capacity(RING), frames: VecDeque::with_capacity(RING), tmp_e: Vec::new(), tmp_f: Vec::new() }),
             retx_frames: AtomicU64::new(0), retx_bytes: AtomicU64::new(0), retx_aged: AtomicU64::new(0), retx_giveup: AtomicU64::new(0), retx_capped: AtomicU64::new(0), retx_hedged: AtomicU64::new(0), retx_spurious_judged: AtomicU64::new(0), slid: AtomicU64::new(0), pto_count: AtomicU32::new(0), pto_total: AtomicU64::new(0), handed_over: AtomicU64::new(0), ack_rx: AtomicU64::new(0), ack_jump: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             cap_t0: AtomicI64::new(0), cap_wb0: AtomicU64::new(0), cap_prev: AtomicU64::new(0), cap_retx: AtomicU64::new(0),
+            k0: 0,
+            k1: 0,
+            tx_dir: 0,
             inflight_n: AtomicU32::new(0),
             inflight_evicted: AtomicU64::new(0),
         }
@@ -631,21 +793,22 @@ fn header(buf: &mut Vec<u8>, token: u64, pn: u32, flags: u8) {
 
 /// a received data datagram: the ack block, then the frames. false = the session is gone
 pub async fn on_data(s: &Session, l: &Lane, u: &UState, d: &[u8]) -> bool {
-    if d.len() < DHDR {
+    if d.len() < DHDR + TAGL {
+        return true;
+    }
+    let flags = d[13];
+    let hl = DHDR + if flags & 1 != 0 { ACKB } else { 0 };
+    if d.len() < hl + TAGL || !ct_eq(&u.tag(1 - u.tx_dir, &d[..hl]), &d[hl..hl + TAGL]) {
+        crate::BAD_TAG.fetch_add(1, Relaxed); // forged or damaged: dropped before anything is parsed or any liveness / ack state is touched
         return true;
     }
     let now = now_ns();
     u.last_rx_ns.store(now, Relaxed);
     let pn = u32::from_le_bytes(d[9..13].try_into().unwrap());
-    let flags = d[13];
-    let mut off = DHDR;
     if flags & 1 != 0 {
-        if d.len() < DHDR + ACKB {
-            return true;
-        }
         u.on_ack(s, l, &d[DHDR..DHDR + ACKB], now);
-        off += ACKB;
     }
+    let off = hl + TAGL;
     u.dg_rx.fetch_add(1, Relaxed);
     u.rx_note(pn, off < d.len() || flags & 2 != 0, now);
     if off < d.len() && consume_frames(s, l, d, off, d.len()).await.is_none() {
@@ -717,6 +880,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                     u.sent_ns[pn as usize % RING].store(now, Relaxed);
                     header(&mut buf, u.token, pn, 1);
                     buf.extend_from_slice(&a);
+                    u.seal(&mut buf, 0);
                     let _ = tx.send(&buf).await;
                     u.dg_tx.fetch_add(1, Relaxed);
                     u.acks_tx.fetch_add(1, Relaxed);
@@ -730,6 +894,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 if let Some(a) = ack {
                     buf.extend_from_slice(&a);
                 }
+                u.seal(&mut buf, 0);
                 u.eliciting_out.fetch_add(1, Relaxed);
                 let _ = tx.send(&buf).await;
                 u.dg_tx.fetch_add(1, Relaxed);
@@ -792,7 +957,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                     }
                 }
             };
-            if DHDR + f0.len() > MTU {
+            if DHDR + TAGL + f0.len() > MTU {
                 // cannot ever fit (the lane MTU is below the frame): count and drop
                 s.oversize.fetch_add(1, Relaxed);
                 let _ = l.qlen.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
@@ -800,7 +965,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             }
             let start = big.len();
             let pn = u.pn_tx.fetch_add(1, Relaxed);
-            let with_ack = if sizes.is_empty() && ack_pending && DHDR + ACKB + f0.len() <= MTU {
+            let with_ack = if sizes.is_empty() && ack_pending && DHDR + ACKB + TAGL + f0.len() <= MTU {
                 ack_pending = false;
                 u.take_ack(now)
             } else {
@@ -810,6 +975,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             if let Some(a) = with_ack {
                 big.extend_from_slice(&a);
             }
+            u.seal(&mut big, start);
             let nb = done.len();
             big.extend_from_slice(&f0);
             done.push(f0);
@@ -842,6 +1008,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 u.sent_ns[pn as usize % RING].store(now, Relaxed);
                 header_into(&mut big, u.token, pn, 1);
                 big.extend_from_slice(&a);
+                u.seal(&mut big, start);
                 sizes.push(big.len() - start);
                 u.acks_tx.fetch_add(1, Relaxed);
             }
@@ -1018,47 +1185,57 @@ pub async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &
         return Err(std::io::Error::other("no answer to HELLO (udp blocked, or not a udp2nlane server)"));
     }
     let n_lanes = s.lanes.len();
-    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, l.idx, n_lanes)?;
-    let mut auth = Vec::with_capacity(1 + CLI_HS);
+    let mut csk = [0u8; 32];
+    getrandom::getrandom(&mut csk).unwrap();
+    let cpk = x25519_pub(&csk);
+    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, l.idx, n_lanes, &cpk)?;
+    // AUTH = the cookie (the first 16 bytes of the challenge: the server checks it before any signature work) | our ephemeral key | the signed message
+    let mut auth = Vec::with_capacity(1 + COOKIE + 32 + CLI_HS);
     auth.push(T_AUTH);
+    auth.extend_from_slice(&challenge[..COOKIE]);
+    auth.extend_from_slice(&cpk);
     auth.extend_from_slice(&hs);
-    let mut accepted: Option<(u64, [u8; SRV_ACK])> = None;
+    let mut accepted: Option<(u64, [u8; 32], [u8; SRV_ACK])> = None;
     for _ in 0..3 {
         sock.send(&auth).await?;
         if let Ok(Ok(n)) = timeout(Duration::from_secs(1), sock.recv(&mut buf)).await {
-            if n == 1 + 8 + SRV_ACK && buf[0] == T_ACCEPT {
+            if n == 1 + 8 + 32 + SRV_ACK && buf[0] == T_ACCEPT {
                 let token = u64::from_le_bytes(buf[1..9].try_into().unwrap());
+                let mut spk = [0u8; 32];
+                spk.copy_from_slice(&buf[9..41]);
                 let mut ack = [0u8; SRV_ACK];
-                ack.copy_from_slice(&buf[9..9 + SRV_ACK]);
-                accepted = Some((token, ack));
+                ack.copy_from_slice(&buf[41..41 + SRV_ACK]);
+                accepted = Some((token, spk, ack));
                 break;
             }
         }
     }
-    let Some((token, ack)) = accepted else {
+    let Some((token, spk, ack)) = accepted else {
         return Err(std::io::Error::other("no ACCEPT"));
     };
-    let epoch = client_check_ack(cfg, &ack, &challenge, &cnonce, &pk, sid, l.idx, n_lanes)?;
+    let mut ext = [0u8; 64];
+    ext[..32].copy_from_slice(&cpk);
+    ext[32..].copy_from_slice(&spk);
+    let epoch = client_check_ack(cfg, &ack, &challenge, &cnonce, &pk, sid, l.idx, n_lanes, &ext)?;
+    let Some(shared) = x25519_shared(&csk, &spk) else {
+        return Err(std::io::Error::other("bad ephemeral key"));
+    };
+    let key = lane_key(&shared, token, &challenge, &cpk, &spk);
     if epoch != 0 {
         s.on_epoch(epoch).await;
     }
     l.reconnects.fetch_add(1, Relaxed);
     let sock = Arc::new(sock);
-    let u = Arc::new(UState::new(token));
+    let u = UState::new(token).keyed(key, true);
     if let Some(p) = l.ustate.lock().unwrap().clone() {
         u.inherit(&p);
     }
+    let u = Arc::new(u);
     run(s.clone(), l.clone(), u, Arc::new(USock { sock: sock.clone(), peer: None }), lport, Some(sock)).await;
     Ok(())
 }
 
 // ------------------------------------------------------------------ server
-struct Pend {
-    challenge: [u8; 32],
-    t: Instant,
-    accept: Option<Vec<u8>>,
-}
-
 pub struct ULane {
     u: Arc<UState>,
     s: Arc<Session>,
@@ -1068,7 +1245,7 @@ pub struct ULane {
 
 #[derive(Default)]
 struct Table {
-    pending: HashMap<SocketAddr, Pend>,
+    accepted: HashMap<SocketAddr, (Instant, Vec<u8>)>, // the ACCEPT of an authenticated AUTH, for 25 s (> two cookie slots): a retransmitted AUTH gets the same answer and creates nothing new
     lanes: HashMap<u64, Arc<ULane>>,
 }
 
@@ -1078,6 +1255,8 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
         return;
     };
     let table: Arc<Mutex<Table>> = Arc::new(Mutex::new(Table::default()));
+    let mut secret = [0u8; 32]; // the cookie key of this process: a HELLO allocates nothing
+    getrandom::getrandom(&mut secret).unwrap();
     let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
     let mut rb = RecvBatch::with_gro(BATCH, if cfg.lane_gro { Some(sock.as_raw_fd()) } else { None });
     let mut resets: HashMap<SocketAddr, Instant> = HashMap::new();
@@ -1122,58 +1301,68 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
                 if !accept_allowed(&limit, from.ip()) {
                     continue;
                 }
-                let mut challenge = [0u8; 32];
-                getrandom::getrandom(&mut challenge).unwrap();
-                {
-                    let mut t = table.lock().unwrap();
-                    if t.pending.len() > 4096 {
-                        t.pending.retain(|_, p| p.t.elapsed() < Duration::from_secs(10));
-                    }
-                    if t.pending.len() > 8192 {
-                        continue;
-                    }
-                    t.pending.insert(from, Pend { challenge, t: Instant::now(), accept: None });
-                }
+                crate::HELLOS.fetch_add(1, Relaxed);
+                // stateless: the challenge IS the cookie (HMAC of the source address and the 10 s slot), recomputed when the AUTH comes back
+                let challenge = cookie_challenge(&secret, &from, slot_now());
                 let mut r = [0u8; 1 + CH_LEN];
                 r[0] = T_CHAL;
                 r[1..5].copy_from_slice(MAGIC4);
                 r[5..].copy_from_slice(&challenge);
                 let _ = sock.send_to(&r, from).await;
             }
-            T_AUTH if n == 1 + CLI_HS => {
-                let (challenge, again) = {
+            T_AUTH if n == 1 + COOKIE + 32 + CLI_HS => {
+                // the cookie first: cheap, and nothing else (no signature, no table, no allocation) happens for a datagram that does not carry one we issued
+                let Some(challenge) = cookie_ok(&secret, &from, slot_now(), &buf[1..1 + COOKIE]) else {
+                    crate::BAD_COOKIE.fetch_add(1, Relaxed);
+                    continue;
+                };
+                let again = {
                     let t = table.lock().unwrap();
-                    match t.pending.get(&from) {
-                        Some(p) if p.t.elapsed() < Duration::from_secs(10) => (p.challenge, p.accept.clone()),
-                        _ => continue,
-                    }
+                    t.accepted.get(&from).filter(|(at, _)| at.elapsed() < Duration::from_secs(25)).map(|(_, a)| a.clone())
                 };
                 if let Some(acc) = again {
-                    let _ = sock.send_to(&acc, from).await; // the client did not get the first ACCEPT
+                    let _ = sock.send_to(&acc, from).await; // the client did not get the first ACCEPT (or this is a replay inside the slot: it gets the same answer, nothing new is created)
                     continue;
                 }
+                let mut cpk = [0u8; 32];
+                cpk.copy_from_slice(&buf[1 + COOKIE..1 + COOKIE + 32]);
                 let mut hs = [0u8; CLI_HS];
-                hs.copy_from_slice(&buf[1..n]);
-                let Some(a) = auth_session(&cfg, &sessions, &relay, fwd, &hs, &challenge, &from.to_string()).await else {
+                hs.copy_from_slice(&buf[1 + COOKIE + 32..n]);
+                let Some(a) = auth_session(&cfg, &sessions, &relay, fwd, &hs, &challenge, &from.to_string(), &cpk).await else {
+                    continue;
+                };
+                let mut ssk = [0u8; 32];
+                getrandom::getrandom(&mut ssk).unwrap();
+                let spk = x25519_pub(&ssk);
+                let Some(shared) = x25519_shared(&ssk, &cpk) else {
                     continue;
                 };
                 let mut token_b = [0u8; 8];
                 getrandom::getrandom(&mut token_b).unwrap();
                 let token = u64::from_le_bytes(token_b);
-                let mut acc = Vec::with_capacity(1 + 8 + SRV_ACK);
+                let key = lane_key(&shared, token, &challenge, &cpk, &spk);
+                let mut ext = [0u8; 64];
+                ext[..32].copy_from_slice(&cpk);
+                ext[32..].copy_from_slice(&spk);
+                let mut acc = Vec::with_capacity(1 + 8 + 32 + SRV_ACK);
                 acc.push(T_ACCEPT);
                 acc.extend_from_slice(&token.to_le_bytes());
-                acc.extend_from_slice(&server_ack(&sk, &a, &challenge));
+                acc.extend_from_slice(&spk);
+                acc.extend_from_slice(&server_ack(&sk, &a, &challenge, &ext));
                 let (s, l) = (a.s.clone(), a.s.lanes[a.idx].clone());
-                let u = Arc::new(UState::new(token));
+                let u = UState::new(token).keyed(key, false);
                 if let Some(p) = l.ustate.lock().unwrap().clone() {
                     u.inherit(&p);
                 }
+                let u = Arc::new(u);
                 let ul = Arc::new(ULane { u: u.clone(), s: s.clone(), l: l.clone(), peer: from });
                 {
                     let mut t = table.lock().unwrap();
-                    if let Some(p) = t.pending.get_mut(&from) {
-                        p.accept = Some(acc.clone());
+                    if t.accepted.len() > 4096 {
+                        t.accepted.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(25));
+                    }
+                    if t.accepted.len() <= 8192 {
+                        t.accepted.insert(from, (Instant::now(), acc.clone()));
                     }
                     // a re-dial of the same lane replaces the old connection
                     t.lanes.retain(|_, o| !(Arc::ptr_eq(&o.s, &s) && o.l.idx == l.idx));
@@ -1223,6 +1412,71 @@ mod tests {
         assert_eq!(judge_one(255, false, 0, 0, i64::MAX), Some(Verdict::Lost));
         assert_eq!(judge_one(256, true, 0, 0, i64::MAX), Some(Verdict::Slid));
         assert_eq!(judge_one(1000, false, 0, 0, i64::MAX), Some(Verdict::Slid));
+    }
+
+    #[test]
+    fn siphash24_reference_vector() {
+        // the SipHash paper's test: key 00 01 .. 0f, input 00 01 .. 0e (15 bytes) -> 0xa129ca6149be45e5
+        let k0 = u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
+        let k1 = u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15]);
+        let m: Vec<u8> = (0u8..15).collect();
+        assert_eq!(siphash24(k0, k1, &m), 0xa129ca6149be45e5);
+        let m0: Vec<u8> = Vec::new();
+        assert_eq!(siphash24(k0, k1, &m0), 0x726fdb47dd0e0e31); // the empty input of the same paper
+    }
+
+    #[test]
+    fn x25519_agreement_and_lane_key() {
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        getrandom::getrandom(&mut a).unwrap();
+        getrandom::getrandom(&mut b).unwrap();
+        let (pa, pb) = (x25519_pub(&a), x25519_pub(&b));
+        let (s1, s2) = (x25519_shared(&a, &pb).unwrap(), x25519_shared(&b, &pa).unwrap());
+        assert_eq!(s1, s2);
+        let ch = [7u8; 32];
+        assert_eq!(lane_key(&s1, 5, &ch, &pa, &pb), lane_key(&s2, 5, &ch, &pa, &pb));
+        assert_ne!(lane_key(&s1, 5, &ch, &pa, &pb), lane_key(&s1, 6, &ch, &pa, &pb), "the token is part of the key");
+        assert_ne!(lane_key(&s1, 5, &ch, &pa, &pb), lane_key(&s1, 5, &[8u8; 32], &pa, &pb), "so is the challenge");
+        // a low-order point gives an all-zero secret: refused
+        assert!(x25519_shared(&a, &[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn cookie_is_bound_to_address_and_slot() {
+        let secret = [3u8; 32];
+        let a: SocketAddr = "198.18.100.1:4000".parse().unwrap();
+        let b: SocketAddr = "198.18.100.1:4001".parse().unwrap();
+        let c: SocketAddr = "198.18.100.2:4000".parse().unwrap();
+        let x = cookie_challenge(&secret, &a, 100);
+        assert_eq!(x, cookie_challenge(&secret, &a, 100), "deterministic: recomputed at AUTH, nothing stored at HELLO");
+        assert_ne!(x, cookie_challenge(&secret, &b, 100), "port");
+        assert_ne!(x, cookie_challenge(&secret, &c, 100), "address");
+        assert_ne!(x, cookie_challenge(&secret, &a, 101), "slot");
+        assert_ne!(x, cookie_challenge(&[4u8; 32], &a, 100), "secret");
+    }
+
+    #[test]
+    fn tag_detects_forgery_and_reflection() {
+        let key = (0x0123456789abcdefu64, 0xfedcba9876543210u64);
+        let cli = UState::new(9).keyed(key, true);
+        let srv = UState::new(9).keyed(key, false);
+        let mut d = Vec::new();
+        header(&mut d, 9, 77, 1);
+        d.extend_from_slice(&[5u8; ACKB]);
+        let hl = d.len();
+        cli.seal(&mut d, 0);
+        // the server verifies with the client's direction (1 - its own tx_dir = 0)
+        assert!(ct_eq(&srv.tag(1 - srv.tx_dir, &d[..hl]), &d[hl..hl + TAGL]));
+        // a flipped header byte, a flipped ack byte, the wrong key: not accepted
+        for pos in [3usize, 10, 13, 20] {
+            let mut f = d.clone();
+            f[pos] ^= 1;
+            assert!(!ct_eq(&srv.tag(1 - srv.tx_dir, &f[..hl]), &f[hl..hl + TAGL]), "byte {} is covered", pos);
+        }
+        let other = UState::new(9).keyed((1, 2), false);
+        assert!(!ct_eq(&other.tag(1 - other.tx_dir, &d[..hl]), &d[hl..hl + TAGL]));
+        // reflection: the client's own datagram sent back to the client does not verify (the direction is part of the tag)
+        assert!(!ct_eq(&cli.tag(1 - cli.tx_dir, &d[..hl]), &d[hl..hl + TAGL]));
     }
 
     #[test]

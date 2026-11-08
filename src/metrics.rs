@@ -65,6 +65,9 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
     let _ = writeln!(o.s, "udp2nlane_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
     // CPU of this process (user and system, softirq work charged to it included): per-packet CPU = the delta of this over the delta of delivered_total + wg_in_total, read on any host including the router
     for (name, help, v) in [
+        ("udp2nlane_udp_bad_tag_total", "UDP lane datagrams dropped because the header tag did not verify (before any parsing)", crate::BAD_TAG.load(Relaxed)),
+        ("udp2nlane_udp_bad_cookie_total", "UDP lane AUTH datagrams dropped because the cookie was not one this server issued (before any signature work)", crate::BAD_COOKIE.load(Relaxed)),
+        ("udp2nlane_udp_hello_total", "UDP lane HELLO datagrams answered with a stateless cookie", crate::HELLOS.load(Relaxed)),
         ("udp2nlane_udp_recvmmsg_calls_total", "recvmmsg calls that returned messages (UDP lane and local UDP sockets)", crate::RX_CALLS.load(Relaxed)),
         ("udp2nlane_udp_recv_messages_total", "messages those recvmmsg calls returned (with UDP_GRO one message holds several datagrams)", crate::RX_MSGS.load(Relaxed)),
         ("udp2nlane_udp_recv_datagrams_total", "datagrams in those messages", crate::RX_SEGS.load(Relaxed)),

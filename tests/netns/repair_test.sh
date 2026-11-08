@@ -6,11 +6,11 @@
 # usage: repair_test.sh BIN_N BIN_R [SECS=20] [STREAMS=1]      needs sudo, wg, iperf3; run under bash with timeout
 ulimit -u 3000
 BN=$(readlink -f "$1"); BR=$(readlink -f "$2"); SECS=${3:-20}; STREAMS=${4:-1}
-W=/tmp/u2nbench; LOCK=${U2N_LOCK:-$W/lock}
+W=/tmp/u2nbench; LOCK=${U2N_LOCK:-$W/lock}; HERE=$(cd "$(dirname "$0")" && pwd)
 . $W/keys.env || { echo "run keys_setup.sh first"; exit 2; }
 exec 9> $LOCK; flock 9
 touch /tmp/soak.pause
-cleanup() { for n in u2na u2nb; do sudo ip netns pids $n 2>/dev/null | xargs -r sudo kill 2>/dev/null; done; sleep 0.3; for n in u2na u2nb; do sudo ip netns del $n 2>/dev/null; done; }
+cleanup() { for n in u2na u2nb u2nc; do sudo ip netns pids $n 2>/dev/null | xargs -r sudo kill 2>/dev/null; done; sleep 0.3; for n in u2na u2nb u2nc; do sudo ip netns del $n 2>/dev/null; done; }
 trap 'cleanup; rm -f /tmp/soak.pause' EXIT
 echo "soaks paused; waiting 75 s"; sleep 75
 run_arm() { # loss arm
@@ -58,13 +58,29 @@ run_arm() { # loss arm
   sudo ip netns exec u2nb iperf3 -s -1 -B 198.18.50.2 > /dev/null 2>&1 &
   sleep 0.5
   local mb
+  # ATTACK=hello|auth|data|mix, ARATE (pps, default 50000), ASECS (default 12): an attacker in its own namespace (198.18.8.2) floods the server's UDP lane port 6 s into the run; the server's CPU over the attack window is reported
+  if [ -n "$ATTACK" ] && [ $arm != P ] && [ $arm != D ]; then
+    sudo ip netns add u2nc; sudo ip link add vC type veth peer name vD; sudo ip link set vC netns u2nc; sudo ip link set vD netns u2nb
+    sudo ip -n u2nc addr add 198.18.8.2/30 dev vC; sudo ip -n u2nb addr add 198.18.8.1/30 dev vD
+    sudo ip -n u2nc link set vC up; sudo ip -n u2nb link set vD up; sudo ip -n u2nc link set lo up
+    sudo ip netns exec u2nc ip route add 198.18.0.2/32 via 198.18.8.1
+    sudo ip netns exec u2nb sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.vD.rp_filter=0 2>/dev/null
+    ( sleep 6
+      spid=$(pgrep -f "^$BIN server" | head -1)
+      tk() { awk '{print $14+$15}' /proc/$spid/stat; }
+      rss0=$(awk '/VmRSS/{print $2}' /proc/$spid/status)
+      t0=$(tk)
+      sudo ip netns exec u2nc python3 $HERE/attack.py $ATTACK ${ARATE:-50000} ${ASECS:-12} > /tmp/attack.out 2>&1
+      t1=$(tk); rss1=$(awk '/VmRSS/{print $2}' /proc/$spid/status)
+      echo "   server cpu during the attack: $((t1-t0)) ticks over ${ASECS:-12} s = $(( (t1-t0) / ${ASECS:-12} ))% of a core (ticks are 1/100 s); server RSS $rss0 -> $rss1 kB" >> /tmp/attack.out ) &
+  fi
   if [ -n "$PERF" ] && [ $arm != P ] && [ $arm != D ]; then
     PERFPIDS=""
     for role in client server; do pid=$(pgrep -f "^$BIN $role" | head -1); [ -n "$pid" ] && { sudo perf record -F 999 -p $pid -o /tmp/perf_$role.data -- sleep 10 > /dev/null 2>&1 & PERFPIDS="$PERFPIDS $!"; }; done
   fi
   sudo ip netns exec u2na ping -s 1200 -i 0.2 -c $((SECS*5)) 198.18.50.2 > /tmp/rt_ping.out 2>&1 &
   PINGPID=$!
-  sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $SECS -O 2 -P $STREAMS ${RATE:+-b $RATE} -J > /tmp/rt_iperf.json 2>/dev/null
+  sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $SECS -O 2 -P $STREAMS ${REV:+-R} ${RATE:+-b $RATE} -J > /tmp/rt_iperf.json 2>/dev/null
   wait $PINGPID 2>/dev/null
   mb=$(python3 -c "
 import json,re,statistics as st
@@ -80,11 +96,12 @@ except Exception as e: print(-1, e)")
   local ctr=""
   [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(redials_total|redial_parked_total|lane_cap_(kbit|cuts_total|cuts_loss_total|cuts_delay_total|grows_total)|lane_udp_(retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|retx_hedged_total|inflight_evicted_total|pto_total|handed_over_total))[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); sub(/udp2nlane_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
   local rx=""
-  [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
+  [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(udp_bad_tag_total|udp_bad_cookie_total|udp_hello_total|skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
   local trn=""
   [ $arm != P ] && trn=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | awk '/^udp2nlane_lane_transport\{/{ if ($NF==1) { match($0,/lane="[0-9]+"/); l=substr($0,RSTART+6,RLENGTH-7); match($0,/transport="[a-z]+"/); t=substr($0,RSTART+11,RLENGTH-12); printf "L%s=%s ",l,t } }')
   echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  lane transports at the end: $trn $ctr"
   [ -n "$rx" ] && echo "   receiver: $rx"
+  [ -n "$ATTACK" ] && [ -f /tmp/attack.out ] && { sleep 1; sed "s/^/   /" /tmp/attack.out; rm -f /tmp/attack.out; }
   [ -n "$SP" ] && sudo kill $SP $CP 2>/dev/null
 }
 for L in ${LOSSES:-0% 1%}; do for a in ${ARMS:-P N R D}; do run_arm $L $a; done; done

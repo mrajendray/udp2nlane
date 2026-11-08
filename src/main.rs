@@ -52,6 +52,9 @@ const CH_LEN: usize = 36;        // server -> client: magic 4 + challenge 32
 const CLI_HS: usize = 122;       // client -> server: public key 32 + session id 8 + lane index 1 + lane count 1 + client nonce 16 + signature 64
 const SRV_ACK: usize = 73;       // server -> client: 1 + epoch 8 + signature 64
 static LIVE_SESSIONS: AtomicI64 = AtomicI64::new(0);
+pub static BAD_TAG: AtomicU64 = AtomicU64::new(0);    // UDP lane datagrams dropped because the header tag did not verify (before any parsing)
+pub static BAD_COOKIE: AtomicU64 = AtomicU64::new(0); // AUTH datagrams dropped because the cookie was not one we issued (before any signature work)
+pub static HELLOS: AtomicU64 = AtomicU64::new(0);     // HELLO datagrams answered with a stateless cookie
 const MAX_DATAGRAM: usize = 16383; // the frame length field has 14 bits
 const HOLD_SLOTS: usize = 8192; // reorder window (power of two)
 
@@ -548,20 +551,21 @@ fn pub_b64(k: &PubKey) -> String {
 }
 
 /// what the client signs: it binds the server's fresh challenge, who the client is, which lane of which session, and its own nonce
-fn hs_msg_client(challenge: &[u8; 32], pk: &PubKey, sid: &[u8; 8], idx: u8, n: u8, cnonce: &[u8; 16]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(5 + 32 + 32 + 8 + 2 + 16);
+fn hs_msg_client(challenge: &[u8; 32], pk: &PubKey, sid: &[u8; 8], idx: u8, n: u8, cnonce: &[u8; 16], ext: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(5 + 32 + 32 + 8 + 2 + 16 + ext.len());
     m.extend_from_slice(b"U2N4c");
     m.extend_from_slice(challenge);
     m.extend_from_slice(pk);
     m.extend_from_slice(sid);
     m.extend_from_slice(&[idx, n]);
     m.extend_from_slice(cnonce);
+    m.extend_from_slice(ext); // the UDP lane binds its ephemeral X25519 public key here; the TCP lanes pass nothing
     m
 }
 
 /// what the server signs: the whole transcript plus its epoch, so the client knows it is talking to the holder of the server key it was given
-fn hs_msg_server(challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8; 8], idx: u8, n: u8, epoch: u64) -> Vec<u8> {
-    let mut m = Vec::with_capacity(5 + 32 + 16 + 32 + 8 + 2 + 8);
+fn hs_msg_server(challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8; 8], idx: u8, n: u8, epoch: u64, ext: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(5 + 32 + 16 + 32 + 8 + 2 + 8 + ext.len());
     m.extend_from_slice(b"U2N4s");
     m.extend_from_slice(challenge);
     m.extend_from_slice(cnonce);
@@ -569,6 +573,7 @@ fn hs_msg_server(challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8
     m.extend_from_slice(sid);
     m.extend_from_slice(&[idx, n]);
     m.extend_from_slice(&epoch.to_le_bytes());
+    m.extend_from_slice(ext); // UDP lane: both ephemeral public keys
     m
 }
 
@@ -2895,7 +2900,7 @@ async fn dial(cfg: &Cfg, target: &str) -> std::io::Result<TcpStream> {
 
 /// the client side of U2N4 on any byte stream; returns the server's epoch
 /// the client's signed message for `challenge`: (hs bytes, cnonce, own public key)
-fn client_auth_msg(cfg: &Cfg, challenge: &[u8; 32], sid: &[u8; 8], idx: usize, n: usize) -> std::io::Result<(Vec<u8>, [u8; 16], PubKey)> {
+fn client_auth_msg(cfg: &Cfg, challenge: &[u8; 32], sid: &[u8; 8], idx: usize, n: usize, ext: &[u8]) -> std::io::Result<(Vec<u8>, [u8; 16], PubKey)> {
     let Some(sk) = cfg.ident.as_ref() else {
         return Err(std::io::Error::other("no key"));
     };
@@ -2903,7 +2908,7 @@ fn client_auth_msg(cfg: &Cfg, challenge: &[u8; 32], sid: &[u8; 8], idx: usize, n
     getrandom::getrandom(&mut cnonce).unwrap();
     let pk: PubKey = sk.verifying_key().to_bytes();
     let (idx8, n8) = (idx as u8, n as u8);
-    let sig = sk.sign(&hs_msg_client(challenge, &pk, sid, idx8, n8, &cnonce));
+    let sig = sk.sign(&hs_msg_client(challenge, &pk, sid, idx8, n8, &cnonce, ext));
     let mut hs = Vec::with_capacity(CLI_HS);
     hs.extend_from_slice(&pk);
     hs.extend_from_slice(sid);
@@ -2916,7 +2921,7 @@ fn client_auth_msg(cfg: &Cfg, challenge: &[u8; 32], sid: &[u8; 8], idx: usize, n
 
 /// check the server's answer: ok flag, epoch, and its signature over the transcript (proves it holds the private key of -server-key); returns the epoch
 #[allow(clippy::too_many_arguments)]
-fn client_check_ack(cfg: &Cfg, ack: &[u8; SRV_ACK], challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8; 8], idx: usize, n: usize) -> std::io::Result<u64> {
+fn client_check_ack(cfg: &Cfg, ack: &[u8; SRV_ACK], challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8; 8], idx: usize, n: usize, ext: &[u8]) -> std::io::Result<u64> {
     let Some(server_pub) = cfg.server_pub.as_ref() else {
         return Err(std::io::Error::other("no key"));
     };
@@ -2926,7 +2931,7 @@ fn client_check_ack(cfg: &Cfg, ack: &[u8; SRV_ACK], challenge: &[u8; 32], cnonce
     let epoch = u64::from_le_bytes(ack[1..9].try_into().unwrap());
     let sig = Signature::from_slice(&ack[9..]).map_err(|_| std::io::Error::other("bad server signature"))?;
     let vk = VerifyingKey::from_bytes(server_pub).map_err(|_| std::io::Error::other("bad server key"))?;
-    if vk.verify(&hs_msg_server(challenge, cnonce, pk, sid, idx as u8, n as u8, epoch), &sig).is_err() {
+    if vk.verify(&hs_msg_server(challenge, cnonce, pk, sid, idx as u8, n as u8, epoch, ext), &sig).is_err() {
         return Err(std::io::Error::other("server identity does not match -server-key"));
     }
     Ok(epoch)
@@ -2941,11 +2946,11 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg
     }
     let mut challenge = [0u8; 32];
     challenge.copy_from_slice(&ch[4..]);
-    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, idx, s.lanes.len())?;
+    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, idx, s.lanes.len(), &[])?;
     timeout(step(cfg), w.write_all(&hs)).await??;
     let mut ack = [0u8; SRV_ACK];
     timeout(step(cfg), r.read_exact(&mut ack)).await??;
-    client_check_ack(cfg, &ack, &challenge, &cnonce, &pk, sid, idx, s.lanes.len())
+    client_check_ack(cfg, &ack, &challenge, &cnonce, &pk, sid, idx, s.lanes.len(), &[])
 }
 
 /// one connection of a client lane: connect (tcp or ws), handshake, run until it ends. Err = it never got to run.
@@ -3494,7 +3499,7 @@ struct Authed {
 }
 
 /// the server side of U2N4 that does not depend on the transport: parse the client message, check that its public key is listed and its signature over `challenge` verifies, find or create the session
-async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: &Option<Arc<Relay>>, fwd: SocketAddr, hs: &[u8; CLI_HS], challenge: &[u8; 32], peer_src: &str) -> Option<Authed> {
+async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: &Option<Arc<Relay>>, fwd: SocketAddr, hs: &[u8; CLI_HS], challenge: &[u8; 32], peer_src: &str, ext: &[u8]) -> Option<Authed> {
     let mut pk: PubKey = [0u8; 32];
     pk.copy_from_slice(&hs[..32]);
     let mut sid = [0u8; 8];
@@ -3520,7 +3525,7 @@ async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 
     let Ok(sig) = Signature::from_slice(&hs[58..]) else {
         return None;
     };
-    if vk.verify(&hs_msg_client(&challenge, &pk, &sid, idx as u8, n as u8, &cnonce), &sig).is_err() {
+    if vk.verify(&hs_msg_client(&challenge, &pk, &sid, idx as u8, n as u8, &cnonce, ext), &sig).is_err() {
         return None;
     }
     let key_id = pk;
@@ -3606,9 +3611,9 @@ async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 
 }
 
 /// the server's answer: ok + epoch + a signature over the transcript (proves the server key to the client)
-fn server_ack(sk: &SigningKey, a: &Authed, challenge: &[u8; 32]) -> Vec<u8> {
+fn server_ack(sk: &SigningKey, a: &Authed, challenge: &[u8; 32], ext: &[u8]) -> Vec<u8> {
     let epoch = a.s.epoch_mine;
-    let sig = sk.sign(&hs_msg_server(challenge, &a.cnonce, &a.pk, &a.sid, a.idx as u8, a.n as u8, epoch));
+    let sig = sk.sign(&hs_msg_server(challenge, &a.cnonce, &a.pk, &a.sid, a.idx as u8, a.n as u8, epoch, ext));
     let mut ack = Vec::with_capacity(SRV_ACK);
     ack.push(1);
     ack.extend_from_slice(&epoch.to_le_bytes());
@@ -3632,11 +3637,11 @@ async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessi
     if !matches!(timeout(Duration::from_secs(10), r.read_exact(&mut hs)).await, Ok(Ok(_))) {
         return;
     }
-    let Some(a) = auth_session(&cfg, &sessions, &relay, fwd, &hs, &challenge, &peer_src).await else {
+    let Some(a) = auth_session(&cfg, &sessions, &relay, fwd, &hs, &challenge, &peer_src, &[]).await else {
         return;
     };
     set_pacing(&cfg, fd, a.n);
-    let ack = server_ack(&sk, &a, &challenge);
+    let ack = server_ack(&sk, &a, &challenge, &[]);
     if w.write_all(&ack).await.is_err() {
         return;
     }
@@ -4085,16 +4090,16 @@ mod tests {
         let (ssk, _) = keypair();
         let (cpk, spk) = (csk.verifying_key().to_bytes(), ssk.verifying_key());
         let (ch, cn, sid) = ([1u8; 32], [2u8; 16], [3u8; 8]);
-        let m = hs_msg_client(&ch, &cpk, &sid, 1, 4, &cn);
+        let m = hs_msg_client(&ch, &cpk, &sid, 1, 4, &cn, &[]);
         let sig = csk.sign(&m);
         assert!(csk.verifying_key().verify(&m, &sig).is_ok());
-        for other in [hs_msg_client(&[9u8; 32], &cpk, &sid, 1, 4, &cn), hs_msg_client(&ch, &cpk, &[9u8; 8], 1, 4, &cn), hs_msg_client(&ch, &cpk, &sid, 2, 4, &cn), hs_msg_client(&ch, &cpk, &sid, 1, 4, &[9u8; 16])] {
+        for other in [hs_msg_client(&[9u8; 32], &cpk, &sid, 1, 4, &cn, &[]), hs_msg_client(&ch, &cpk, &[9u8; 8], 1, 4, &cn, &[]), hs_msg_client(&ch, &cpk, &sid, 2, 4, &cn, &[]), hs_msg_client(&ch, &cpk, &sid, 1, 4, &[9u8; 16], &[])] {
             assert!(csk.verifying_key().verify(&other, &sig).is_err(), "a signature for another challenge / session / lane / nonce must not verify");
         }
-        let ms = hs_msg_server(&ch, &cn, &cpk, &sid, 1, 4, 77);
+        let ms = hs_msg_server(&ch, &cn, &cpk, &sid, 1, 4, 77, &[]);
         let ssig = ssk.sign(&ms);
         assert!(spk.verify(&ms, &ssig).is_ok());
-        assert!(spk.verify(&hs_msg_server(&ch, &cn, &cpk, &sid, 1, 4, 78), &ssig).is_err(), "the epoch is signed");
+        assert!(spk.verify(&hs_msg_server(&ch, &cn, &cpk, &sid, 1, 4, 78, &[]), &ssig).is_err(), "the epoch is signed");
         assert!(csk.verifying_key().verify(&ms, &ssig).is_err(), "another key");
     }
 
