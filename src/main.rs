@@ -664,6 +664,7 @@ struct Lane {
     transport: AtomicU8, // 0 tcp, 1 ws, 2 wss: the transport of the lane's current connection
     dr_ewma: AtomicU64,   // smoothed tcpi_delivery_rate (bytes/s): the lane's real share, which -queue-ms / -lowat-ms size against
     fdrop: AtomicU64,     // fast-path frames dropped because the lane's queue was far over its limit
+    parked_until: AtomicI64, // re-dial rule: after 3 re-dials within 5 min without cure the lane is parked (no more re-dials) until this now_ns() (10 min)
     rtt_min_slot: AtomicU32, // minimum raw ack rtt (us) in the current 5 s slot (the cap rule's floor)
     cap_kbit: AtomicU64, // UDP lane send-rate cap (kbit/s), moved by lane_cap_loop
     cap_w: AtomicUsize,  // pick() weight x256 from the caps (0 = rule off, neutral)
@@ -678,7 +679,7 @@ impl Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
         Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), transport: AtomicU8::new(0), wsx: AtomicU64::new(0), ustate: Mutex::new(None), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), rtt_min_slot: AtomicU32::new(u32::MAX), cap_kbit: AtomicU64::new(0), cap_w: AtomicUsize::new(0), cap_allow: AtomicU64::new(0), cap_base: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
+            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), transport: AtomicU8::new(0), wsx: AtomicU64::new(0), ustate: Mutex::new(None), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), parked_until: AtomicI64::new(0), rtt_min_slot: AtomicU32::new(u32::MAX), cap_kbit: AtomicU64::new(0), cap_w: AtomicUsize::new(0), cap_allow: AtomicU64::new(0), cap_base: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
     }
 }
 
@@ -799,6 +800,7 @@ struct Session {
     cfg: Cfg,
     lanes: Vec<Arc<Lane>>,
     fpool: FramePool,
+    parked_total: AtomicU64, // lanes parked by the re-dial rule (3 re-dials within 5 min without cure)
     cap_on: AtomicBool,    // the UDP lane caps are in force (the bucket is the sum of the caps)
     cap_cuts_loss: AtomicU64,  // ... of which because the loss share exceeded 2 %
     cap_cuts_delay: AtomicU64, // ... of which because of the queueing delay
@@ -881,7 +883,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), cap_on: AtomicBool::new(false), cap_cuts_loss: AtomicU64::new(0), cap_cuts_delay: AtomicU64::new(0), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), parked_total: AtomicU64::new(0), cap_on: AtomicBool::new(false), cap_cuts_loss: AtomicU64::new(0), cap_cuts_delay: AtomicU64::new(0), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), gso_off: AtomicBool::new(false), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -1116,6 +1118,7 @@ impl Session {
         let mut strikes = vec![0u32; n];
         let mut last_redial = vec![0i64; n];
         let mut minute: VecDeque<i64> = VecDeque::new();
+        let mut hist5: Vec<VecDeque<i64>> = vec![VecDeque::new(); n]; // per lane: the times of its re-dials in the last 5 minutes
         loop {
             sleep(Duration::from_secs(1)).await;
             let now = now_ns();
@@ -1151,7 +1154,7 @@ impl Session {
                 minute.pop_front();
             }
             if let Some((i, sh, med)) = weak {
-                if now - last_redial[i] > 5_000_000_000 && minute.len() < 10 {
+                if now - last_redial[i] > 5_000_000_000 && minute.len() < 10 && self.lanes[i].parked_until.load(Relaxed) <= now {
                     let l = &self.lanes[i];
                     eprintln!("redial lane={} port={} share={:.2}% others_median={:.2}%", i, l.lport.load(Relaxed), sh, med);
                     let lg = libc::linger { l_onoff: 1, l_linger: 0 };
@@ -1167,6 +1170,17 @@ impl Session {
                     minute.push_back(now);
                     strikes[i] = 0;
                     hist[i].clear();
+                    // a lane that is re-dialed 3 times within 5 minutes and still qualifies as weak is the path, not the slot: park it for 10 minutes (the weight rule keeps working)
+                    hist5[i].push_back(now);
+                    while hist5[i].front().map(|&t| now - t > 300_000_000_000).unwrap_or(false) {
+                        hist5[i].pop_front();
+                    }
+                    if hist5[i].len() >= 3 {
+                        l.parked_until.store(now + 600_000_000_000, Relaxed);
+                        self.parked_total.fetch_add(1, Relaxed);
+                        hist5[i].clear();
+                        eprintln!("redial lane={} parked for 10 minutes: 3 re-dials in 5 minutes without cure", i);
+                    }
                 }
             }
         }
