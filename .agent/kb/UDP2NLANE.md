@@ -110,10 +110,13 @@ A lane can be carried in UDP datagrams instead of a TCP connection: no kernel TC
 | netem reorder | goodput Mbit | loaded p50 / p95 ms | spurious retransmits | loss cuts of the cap | frames given up |
 |---|---|---|---|---|---|
 | none | 100 | 21.9 / 25.6 | 0 | 0 | 0 |
+| 1 % (correlation 50 %) | 100 | 21.1 / 25.4 | 0 | 0 | 0 |
+| 3 % (correlation 50 %) | 100 | 21.1 / 25.1 | 0 | 0 | 0 |
+| 5 % (correlation 50 %) | 100 | 22.0 / 25.4 | 97 | 0 | 0 |
 | 10 % (correlation 50 %) | 58 | 34.7 / 63.7 | 3,781 | 31 | 1 |
 | 25 % (correlation 50 %) | 17 | 42.0 / 58.8 | 29,338 | 107 | 3,882 |
 
-Reordering is read as loss: the spurious retransmits are the packet-threshold judgement firing on datagrams that were only late, each one feeding the loss cut of the lane cap, so goodput falls with the reorder rate (the case the maintainer's note "reorder is a repair case, not a cap case" describes: the threshold does not adapt on late arrivals yet). A 5 % screening on lab-vps (job 91b, 4 streams, 32 s) still held 409 Mbit (p50 87 ms) and 25 % again 16 Mbit with 25,190 spurious. The 1 % / 3 % points are not measured yet.
+Reordering is read as loss: the spurious retransmits are the packet-threshold judgement firing on datagrams that were only late, each one feeding the loss cut of the lane cap, so goodput falls with the reorder rate (the case the maintainer's note "reorder is a repair case, not a cap case" describes: the threshold does not adapt on late arrivals yet). A 5 % screening on lab-vps (job 91b, 4 streams, 32 s) still held 409 Mbit (p50 87 ms) and 25 % again 16 Mbit with 25,190 spurious. The 1 / 3 / 5 % rows are job 58 (lab-vps, same setup, 2026-11-09): up to 5 % the repair does not hurt (100 Mbit, spurious 0 / 0 / 97); the cliff is between 5 and 10 %.
 
 ## 6. Counters (the `-stats` line, once per interval; per-lane block after `lanes:`)
 `delivered reordered late (dropped, dup) skipped drops held fast_tx fast_rx wait oversize hold_hist (buckets <1,2,5,10,20,50,100,200,500,>=500 ms)
