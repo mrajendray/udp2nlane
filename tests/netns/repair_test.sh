@@ -54,9 +54,9 @@ except Exception: print(-1)")
     for role in client server; do echo "   perf $role (top symbols, self time):"; sudo perf report -i /tmp/perf_$role.data --stdio --no-children 2>/dev/null | grep -v '^#' | grep -v '^$' | head -${PERF:-12} | sed 's/^/     /'; done
   fi
   local ctr=""
-  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_lane_udp_(retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|ack_jump_[0-9a-z]*_total|retx_hedged_total|inflight_evicted_total)' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
+  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_lane_udp_(retx_frames_total|skip_notices_sent_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|ack_jump_[0-9a-z]*_total|retx_hedged_total|inflight_evicted_total)' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
   local rx=""
-  [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
+  [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
   echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  $ctr"
   [ -n "$rx" ] && echo "   receiver: $rx"
   [ -n "$SP" ] && sudo kill $SP $CP 2>/dev/null

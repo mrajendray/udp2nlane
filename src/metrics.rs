@@ -91,6 +91,8 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_late_dropped_total", "late datagrams dropped instead of delivered", |s| s.late_dropped.load(Relaxed) as f64),
         ("udp2nlane_dup_dropped_total", "duplicate datagrams dropped (hedged copies, lossless replays)", |s| s.dup_dropped.load(Relaxed) as f64),
         ("udp2nlane_rate_changes_total", "changes of the bucket rate by -rate-auto", |s| s.ra_changes.load(Relaxed) as f64),
+        ("udp2nlane_skip_notices_applied_total", "sequence numbers skipped at once because the sender announced them as given up", |s| s.skip_applied.load(Relaxed) as f64),
+        ("udp2nlane_skip_notices_sent_total", "sequence numbers announced to the peer as given up", |s| s.skip_sent.load(Relaxed) as f64),
         ("udp2nlane_skipped_total", "sequence numbers skipped after the reorder wait", |s| s.skipped.load(Relaxed) as f64),
         ("udp2nlane_dropped_total", "datagrams dropped on the send side (all lanes full / no lane)", |s| s.drops.load(Relaxed) as f64),
         ("udp2nlane_fast_tx_total", "fast-path datagrams sent", |s| s.fast_tx.load(Relaxed) as f64),

@@ -427,6 +427,7 @@ impl UState {
             self.cap_retx.store(0, Relaxed);
         }
         let allowed = (self.cap_prev.load(Relaxed) / 100 * s.cfg.retx_cap).max(30_000);
+        let mut gave_up: Vec<u32> = Vec::new();
         let mut pool = l.fpool.lock().unwrap();
         for (fr, sent_ns) in lost {
             if fr.len() < HDR {
@@ -448,10 +449,19 @@ impl UState {
             }
             if now - born >= wait_ns / 2 {
                 self.retx_aged.fetch_add(1, Relaxed);
+                if !fast {
+                    gave_up.push(seq);
+                }
             } else if attempts >= 2 {
                 self.retx_giveup.fetch_add(1, Relaxed);
+                if !fast {
+                    gave_up.push(seq);
+                }
             } else if s.cfg.retx_cap > 0 && self.cap_retx.load(Relaxed) + fr.len() as u64 > allowed {
                 self.retx_capped.fetch_add(1, Relaxed);
+                if !fast {
+                    gave_up.push(seq);
+                }
             } else {
                 self.cap_retx.fetch_add(fr.len() as u64, Relaxed);
                 self.retx_frames.fetch_add(1, Relaxed);
@@ -474,6 +484,10 @@ impl UState {
             if pool.len() < 8192 {
                 pool.push(fr);
             }
+        }
+        drop(pool);
+        if !gave_up.is_empty() {
+            s.send_skip(l, &gave_up);
         }
     }
 }

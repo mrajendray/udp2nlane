@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, Mutex as TMutex, Notify};
 use tokio::time::{sleep, timeout};
 
 const HDR: usize = 6;
+const CHAN_SKIP: u8 = 255; // reserved channel id of the skip notice (fast frame, payload = u32 sequence numbers)
 const FLAG_FAST: u16 = 0x8000;
 const FLAG_CHAN: u16 = 0x4000; // v0.0.26: one channel byte follows the 6-byte header (absent = channel 0, today's behaviour: forward to the local WireGuard)
 
@@ -768,10 +769,12 @@ impl Codel {
 // ------------------------------------------------------------------ session
 enum Msg {
     Data(u32, Vec<u8>),
+    Skip(u32), // the sender gave up on this sequence number (aged, attempts used): do not wait for it
     Reset, // the peer's session is a new one (epoch changed): restart at the first sequence number with empty slots
 }
 
 struct Reorder {
+    dead: std::collections::HashSet<u32>, // sequence numbers the sender announced as given up, ahead of `next`
     next: u32,
     started: bool,
     slots: Vec<Option<Vec<u8>>>,
@@ -787,6 +790,8 @@ struct Session {
     cfg: Cfg,
     lanes: Vec<Arc<Lane>>,
     fpool: FramePool,
+    skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
+    skip_sent: AtomicU64,    // sequence numbers announced to the peer
     retx_meta: Mutex<HashMap<u32, (i64, u8)>>, // UDP lane repair: session seq -> (first send time ns, attempts) of frames that were retransmitted
     room: Arc<Notify>,
     hold_hist: Vec<AtomicU64>, // delivered packets that waited in the reorder buffer, by wait: <1,<2,<5,<10,<20,<50,<100,<200,<500 ms, >=500 ms
@@ -862,7 +867,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), gso_off: AtomicBool::new(false), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -1478,6 +1483,24 @@ impl Session {
         v
     }
 
+    /// tell the peer that these sequence numbers will never arrive (the repair gave up on them), so its reorder buffer stops waiting for them
+    fn send_skip(&self, l: &Lane, seqs: &[u32]) {
+        for chunk in seqs.chunks(256) {
+            let mut payload = Vec::with_capacity(chunk.len() * 4);
+            for q in chunk {
+                payload.extend_from_slice(&q.to_be_bytes());
+            }
+            let mut fr = self.frame();
+            build_frame(&mut fr, &payload, 0, true, CHAN_SKIP);
+            let target = match self.pick(None, true) {
+                Some(o) => o,
+                None => l,
+            };
+            self.skip_sent.fetch_add(chunk.len() as u64, Relaxed);
+            Self::enqueue(target, fr, true);
+        }
+    }
+
     fn enqueue(l: &Lane, fr: Vec<u8>, front: bool) {
         if front && l.qlen.load(Relaxed) >= 2048 {
             l.fdrop.fetch_add(1, Relaxed); // the fast path ignores the lane's limit, but not without bound (a stalled lane)
@@ -1931,6 +1954,22 @@ impl Session {
     fn handle(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, m: Msg) {
         match m {
             Msg::Data(seq, p) => self.push_owned(rb, out, seq, p),
+            Msg::Skip(seq) => {
+                let d = seq.wrapping_sub(rb.next);
+                if d == 0 {
+                    self.skipped.fetch_add(1, Relaxed);
+                    self.skip_applied.fetch_add(1, Relaxed);
+                    rb.next = rb.next.wrapping_add(1);
+                    self.flush(rb, out);
+                } else if d < 0x8000_0000 && (d as usize) < rb.slots.len() {
+                    if rb.slots[(seq as usize) & (rb.slots.len() - 1)].is_none() {
+                        if rb.dead.len() > 4096 {
+                            rb.dead.clear();
+                        }
+                        rb.dead.insert(seq);
+                    }
+                } // already past (it arrived or was skipped), or beyond the window: nothing to do
+            }
             Msg::Reset => {
                 for sl in rb.slots.iter_mut() {
                     if let Some(p) = sl.take() {
@@ -1938,6 +1977,7 @@ impl Session {
                     }
                 }
                 rb.held = 0;
+                rb.dead.clear();
                 rb.next = self.cfg.seq_start;
                 rb.started = false;
                 rb.oldest = Instant::now();
@@ -2009,7 +2049,15 @@ impl Session {
                     self.emit(&mut rb.pool, out, p);
                     rb.next = rb.next.wrapping_add(1);
                 }
-                None => break,
+                None => {
+                    if !rb.dead.is_empty() && rb.dead.remove(&rb.next) {
+                        self.skipped.fetch_add(1, Relaxed);
+                        self.skip_applied.fetch_add(1, Relaxed);
+                        rb.next = rb.next.wrapping_add(1);
+                        continue;
+                    }
+                    break;
+                }
             }
         }
         if rb.held > 0 {
@@ -2048,7 +2096,7 @@ fn new_reorder() -> Reorder {
 
 fn new_reorder_n(n: usize) -> Reorder {
     let now0 = Instant::now();
-    Reorder { next: 0, started: false, slots: (0..n).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; n], pool: Vec::new() }
+    Reorder { dead: std::collections::HashSet::new(), next: 0, started: false, slots: (0..n).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; n], pool: Vec::new() }
 }
 
 /// grow the reorder ring to `n` slots (a power of two), keeping every held packet at its place
@@ -2245,6 +2293,16 @@ async fn consume_frames(s: &Session, l: &Lane, buf: &[u8], mut start: usize, end
         let chan = if has_chan { buf[start + HDR] } else { 0 };
         let body = start + hl;
         l.rx_pk.fetch_add(1, Relaxed);
+        if fast && chan == CHAN_SKIP {
+            // control frame of the UDP lane repair: a list of sequence numbers (u32, big endian) the sender gave up on
+            for c in buf[body..body + n].chunks_exact(4) {
+                if s.rtx.send(Msg::Skip(u32::from_be_bytes([c[0], c[1], c[2], c[3]]))).await.is_err() {
+                    return None;
+                }
+            }
+            start += hl + n;
+            continue;
+        }
         if fast {
             s.fast_rx.fetch_add(1, Relaxed);
             s.last_rx.store(now_ns(), Relaxed);
@@ -3529,6 +3587,35 @@ mod tests {
         assert_eq!(s.skipped.load(Relaxed), 3);
         let mut buf = [0u8; 64];
         for want in [1u8, 3, 5] {
+            let n = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut buf)).await.unwrap().unwrap();
+            assert_eq!((n, buf[0]), (10, want));
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_notice_releases_the_head_gap_and_a_later_gap_at_once() {
+        let (s, rx) = session(2).await;
+        let mut rb = new_reorder();
+        let mut out = Vec::new();
+        for seq in [1u32, 3, 4, 6] {
+            let mut v = vec![seq as u8; 10];
+            v.push(0);
+            s.push_owned(&mut rb, &mut out, seq, v); // gaps at 0, 2, 5
+        }
+        assert_eq!((rb.next, rb.held), (0, 4));
+        s.handle(&mut rb, &mut out, Msg::Skip(2)); // a gap ahead: remembered, nothing moves
+        assert_eq!((rb.next, rb.held, rb.dead.len()), (0, 4, 1));
+        s.handle(&mut rb, &mut out, Msg::Skip(0)); // the head gap: 0 skipped, 1 delivered, 2 skipped (dead), 3 and 4 delivered, stops at 5
+        assert_eq!((rb.next, rb.held, rb.dead.len()), (5, 1, 0));
+        assert_eq!(s.skipped.load(Relaxed), 2);
+        assert_eq!(s.skip_applied.load(Relaxed), 2);
+        s.handle(&mut rb, &mut out, Msg::Skip(5));
+        assert_eq!((rb.next, rb.held), (7, 0));
+        s.handle(&mut rb, &mut out, Msg::Skip(3)); // already past: ignored
+        assert_eq!(s.skipped.load(Relaxed), 3);
+        s.drain_out(&mut out, &mut rb.pool);
+        let mut buf = [0u8; 64];
+        for want in [1u8, 3, 4, 6] {
             let n = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut buf)).await.unwrap().unwrap();
             assert_eq!((n, buf[0]), (10, want));
         }
