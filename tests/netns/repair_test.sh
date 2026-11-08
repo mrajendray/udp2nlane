@@ -120,7 +120,8 @@ except Exception as e: print(-1, e)")
   [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(udp_bad_tag_total|udp_bad_cookie_total|udp_hello_total|skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
   local trn=""
   [ $arm != P ] && trn=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | awk '/^udp2nlane_lane_transport\{/{ if ($NF==1) { match($0,/lane="[0-9]+"/); l=substr($0,RSTART+6,RLENGTH-7); match($0,/transport="[a-z]+"/); t=substr($0,RSTART+11,RLENGTH-12); printf "L%s=%s ",l,t } }')
-  echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  lane transports at the end: $trn $ctr"
+  BV=$( f=$BR; [ "$arm" = N ] && f=$BN; t=$(grep -o 'exec [^ ]*' "$f" 2>/dev/null | cut -d' ' -f2); [ -n "$t" ] && f=$t; echo "$($f --version 2>/dev/null | head -1 | tr ' ' '_') sha=$(sha256sum "$f" 2>/dev/null | cut -c1-8)" )
+  echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  bin=$BV  lane transports at the end: $trn $ctr"
   [ -n "$rx" ] && echo "   receiver: $rx"
   [ -n "$SRVLOG" ] && [ -s "$SRVLOG" ] && echo "   server cap trace (session bucket Mbit per second): $(grep -a "^lane_cap" $SRVLOG | sed "s/.*bucket=\([0-9]*\)Mbit.*/\1/" | tr "\n" " ")"
   [ -n "$CLILOG" ] && [ -s "$CLILOG" ] && echo "   cap trace (session bucket Mbit per second): $(grep -a "^lane_cap" $CLILOG | sed "s/.*bucket=\([0-9]*\)Mbit.*/\1/" | tr "\n" " ")"

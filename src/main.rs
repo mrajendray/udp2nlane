@@ -1019,6 +1019,7 @@ impl Session {
             fkeep_t: Instant,  // when the floor last saw a sample at or near it (its youngest evidence)
             fkeep: f64,        // -cap-rule 4: the floor (path RTT without our queue): falls at any time, rises only through an unlimited slot or a drain probe
             slot_unlim: bool,  // no window of the current slot was cap-limited
+            fm_cur: f64, fm_prev: f64, fm_t: Instant, // 0.0.56 lab bit 1024: floor = min of the raw samples of the last 1-2 s (follows a wandering path delay)
             cap_pre: f64,      // 0.0.56: the cap before this lane's last delay cut (restored if the cut proves ineffective)
             eff_left: u32,     // -cap-rule 4: windows until a delay cut is checked for effect
             eff_q: f64,
@@ -1033,13 +1034,14 @@ impl Session {
             slot_i: usize,
         }
         let now0 = Instant::now();
-        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, loss_run: 0, cong_run: 0, pol_run: 0, delay_hi: false, back0: 0, bw: [0.0; 8], bw_i: 0, qh: [0.0; 4], qi: 0, fkeep: f64::INFINITY, fkeep_t: now0, slot_unlim: true, eff_left: 0, eff_q: 0.0, mute: now0, q_run: 0, jit: [0.0; 20], ji: 0, prev_raw: 0.0, hold: 0, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0, cap_pre: 0.0 }).collect();
+        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, loss_run: 0, cong_run: 0, pol_run: 0, delay_hi: false, back0: 0, bw: [0.0; 8], bw_i: 0, qh: [0.0; 4], qi: 0, fkeep: f64::INFINITY, fkeep_t: now0, slot_unlim: true, eff_left: 0, eff_q: 0.0, mute: now0, q_run: 0, jit: [0.0; 20], ji: 0, prev_raw: 0.0, hold: 0, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0, cap_pre: 0.0, fm_cur: f64::INFINITY, fm_prev: f64::INFINITY, fm_t: now0 }).collect();
         for (i, l) in self.lanes.iter().enumerate() {
             l.cap_kbit.store(cap[i] as u64, Relaxed);
         }
         let mut last_trace = Instant::now();
         let xmask: u32 = std::env::var("U2N_CAPX").ok().and_then(|v| v.parse().ok()).unwrap_or(464); // 0.0.56 default 464 = 80+128+256 (restore + loss-only, no synchronised cut). lab bit 128: restore an ineffective cut, 30 s loss-only mode after two, synchronised per-lane cuts (with 16 also set). default 80 = 64 + 16 (bisect 2026-11-08: every cap timing in the floor RTT, session-wide cut OFF; level-up and the age probe ON). Lab only masks: 1 = per-lane mute (no session-wide mute), 2 = no level-up growth, 4 = no hold between shared cuts, 8 = no by-age drain probe, 16 = no shared cut at all, 32 = pure proportional split
         let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
+        let mut lossonly_q0: f64 = 0.0; // shared queue (ms) when loss-only mode was entered
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
         let mut lossonly_until = Instant::now() - Duration::from_secs(1); // 0.0.56: until then delay cuts and floor probes are off (the queue is the line's, not ours)
         let mut last_probe = Instant::now() - Duration::from_secs(60);
@@ -1086,7 +1088,14 @@ impl Session {
                     if (raw as f64 / 1000.0) <= w[i].fkeep + 1.0 {
                         w[i].fkeep_t = now; // a sample at or near the floor: fresh evidence
                     }
-                    w[i].fkeep = w[i].fkeep.min(raw as f64 / 1000.0); // the floor may fall at any time
+                    if xmask & 1024 != 0 {
+                        // lab: the floor is the minimum of the last 1-2 s of raw samples (a wandering delay moves it, a queue of ours older than 2 s becomes the floor: the drain probe corrects)
+                        if now.duration_since(w[i].fm_t) >= Duration::from_secs(1) { w[i].fm_prev = w[i].fm_cur; w[i].fm_cur = f64::INFINITY; w[i].fm_t = now; }
+                        w[i].fm_cur = w[i].fm_cur.min(raw as f64 / 1000.0);
+                        w[i].fkeep = w[i].fm_cur.min(w[i].fm_prev);
+                    } else if xmask & 512 == 0 || w[i].slot_unlim {
+                        w[i].fkeep = w[i].fkeep.min(raw as f64 / 1000.0); // the floor may fall at any time (lab bit 512: only while the lane is unlimited)
+                    }
                 }
                 if now.duration_since(w[i].slot_t0) >= Duration::from_secs(5) {
                     if self.cfg.cap_rule == 4 && w[i].slot_unlim && w[i].slots[si].is_finite() {
@@ -1103,7 +1112,7 @@ impl Session {
                 if el < win {
                     continue;
                 }
-                let lost = l.d_bretx.load(Relaxed);
+                let lost = if xmask & 128 != 0 { l.d_bretx.load(Relaxed).saturating_sub(l.d_bspur.load(Relaxed)) } else { l.d_bretx.load(Relaxed) }; // 0.0.56: retransmits whose original arrived after all are no loss
                 let (ds, dl) = (sent.saturating_sub(w[i].sent0), lost.saturating_sub(w[i].lost0));
                 let secs = el.as_secs_f64();
                 w[i].t0 = now;
@@ -1178,15 +1187,26 @@ impl Session {
                     l.cap_thr_us.store((thr4 * 1000.0) as u64, Relaxed);
                     l.cap_bw_kbit.store(bwmax as u64, Relaxed);
                 }
+                // lab bit 2048: the effect of a cut is judged on the queue of ALL live lanes (one shared bottleneck), not on this lane alone
+                let qsum_ms: f64 = self.lanes.iter().filter(|l| l.alive.load(Relaxed)).map(|l| l.cap_q_us.load(Relaxed) as f64 / 1000.0).sum();
+                if xmask & 128 != 0 && now < lossonly_until && qsum_ms > 2.0 * lossonly_q0.max(5.0) { lossonly_until = now; } // the queue grew while we stopped cutting: it is ours, leave loss-only mode
+                let qcur = if xmask & 2048 != 0 { self.lanes.iter().filter(|l| l.alive.load(Relaxed)).map(|l| l.cap_q_us.load(Relaxed) as f64 / 1000.0).sum::<f64>() } else { w[i].qh.iter().sum::<f64>() / 4.0 };
+                // bit 2048: judge the cut after the time its own 20 % needs to drain the shared queue (queue bytes / rate removed, 10..40 windows = at most 2 s) and call it effective only if the shared delay fell by half of what a full drain would remove
+                let (eff_n, eff_f) = if xmask & 2048 != 0 {
+                    let sbw: f64 = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).map(|j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum();
+                    let bwi = w[i].bw.iter().cloned().fold(0.0f64, f64::max);
+                    let drain_ms = if bwi > 1000.0 { qcur * sbw / (0.2 * bwi) } else { 0.0 };
+                    (((drain_ms / (win.as_secs_f64() * 1000.0)).ceil().max(10.0)).min(40.0) as u32, 0.5)
+                } else { (10u32, 0.9) };
                 if self.cfg.cap_rule == 4 && w[i].eff_left > 0 {
                     w[i].eff_left -= 1;
-                    if w[i].eff_left == 0 && xmask & 128 != 0 && w[i].qh.iter().sum::<f64>() / 4.0 <= 0.9 * w[i].eff_q { inef = 0; }
-                    if w[i].eff_left == 0 && w[i].qh.iter().sum::<f64>() / 4.0 > 0.9 * w[i].eff_q {
+                    if w[i].eff_left == 0 && xmask & 128 != 0 && qcur <= eff_f * w[i].eff_q { inef = 0; }
+                    if w[i].eff_left == 0 && qcur > eff_f * w[i].eff_q {
                         if xmask & 128 != 0 {
                             // the cut did not lower the delay: give the share back (every lane that was cut), and after two such cuts stop cutting by delay for 30 s
-                            for j in 0..n { if w[j].cap_pre > cap[j] { cap[j] = w[j].cap_pre; self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed); } w[j].cap_pre = 0.0; w[j].q_run = 0; }
+                            for j in 0..n { if xmask & 8192 == 0 && w[j].cap_pre > cap[j] { cap[j] = w[j].cap_pre; self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed); } w[j].cap_pre = 0.0; w[j].q_run = 0; }
                             inef += 1;
-                            if inef >= 2 { lossonly_until = now + Duration::from_secs(30); inef = 0; }
+                            if inef >= 2 && xmask & 4096 == 0 && w.iter().any(|x| x.last_loss > 0.0) { lossonly_until = now + Duration::from_secs(30); lossonly_q0 = qsum_ms; inef = 0; } // entry needs real loss (retransmits minus spurious ones) on some lane: a shared buffer under cross traffic drops, our own standing queue does not
                         }
                         let mute_for = if xmask & 64 != 0 && floor.is_finite() { Duration::from_millis(((20.0 * floor) as u64).max(1000)) } else { Duration::from_secs(5) };
                         for j in 0..n { if xmask & 1 != 0 && j != i { continue; } w[j].mute = now + mute_for; } // the cut did not lower the delay: the queue is not ours, for EVERY lane of the shared bottleneck (a per-lane mute lets the next lane's cut through)
@@ -1226,8 +1246,8 @@ impl Session {
                     self.cap_cuts_delay.fetch_add(1, Relaxed);
                     self.cap_cuts.fetch_add(1, Relaxed);
                     if w[i].eff_left == 0 {
-                        w[i].eff_left = 10;
-                        w[i].eff_q = w[i].qh.iter().sum::<f64>() / 4.0;
+                        w[i].eff_left = eff_n;
+                        w[i].eff_q = qcur;
                     }
                 } else if self.cfg.cap_rule == 3 && by_delay && !by_loss && bwmax > 1000.0 {
                     // rule 3: a queue is building (delay above the floor + 5 ms): anchor the cap on what the lane actually delivers (0.95 x the best of the last 8 windows), so the queue drains, and hold the growth for 2 windows
@@ -1261,8 +1281,8 @@ impl Session {
                     if by_delay && !by_loss { w[i].cap_pre = cap[i]; }
                     cap[i] = (cap[i] * 0.8).max(floor_eff);
                     if self.cfg.cap_rule == 4 && by_delay && !by_loss && w[i].eff_left == 0 {
-                        w[i].eff_left = 10;
-                        w[i].eff_q = w[i].qh.iter().sum::<f64>() / 4.0;
+                        w[i].eff_left = eff_n;
+                        w[i].eff_q = qcur;
                     }
                     clean[i] = 0;
                     w[i].q_run = 0;
@@ -1358,7 +1378,7 @@ impl Session {
             if last_trace.elapsed() >= Duration::from_secs(1) {
                 last_trace = Instant::now();
                 if std::path::Path::new("/tmp/u2n-trace-cap").exists() {
-                eprintln!("lane_cap {} q/jit/thr/bw {} floor/cand {} drains={} shared={} bucket={}Mbit cuts={} grows={}", (0..n).map(|i| format!("L{}={:.0}M", i, cap[i] / 1000.0)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}/{:.1}/{}", l.cap_q_us.load(Relaxed) as f64 / 1000.0, l.cap_jit_us.load(Relaxed) as f64 / 1000.0, l.cap_thr_us.load(Relaxed) as f64 / 1000.0, l.cap_bw_kbit.load(Relaxed) / 1000)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}", l.cap_floor_us.load(Relaxed) as f64 / 1000.0, l.cap_cand_us.load(Relaxed) as f64 / 1000.0)).collect::<Vec<_>>().join(" "), self.cap_drains.load(Relaxed), self.cap_shared.load(Relaxed), want / 1000, self.cap_cuts.load(Relaxed), self.cap_grows.load(Relaxed));
+                eprintln!("lane_cap {} q/jit/thr/bw {} floor/cand {} drains={} shared={} bucket={}Mbit cuts={} grows={} codel={} icap={}", (0..n).map(|i| format!("L{}={:.0}M", i, cap[i] / 1000.0)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}/{:.1}/{}", l.cap_q_us.load(Relaxed) as f64 / 1000.0, l.cap_jit_us.load(Relaxed) as f64 / 1000.0, l.cap_thr_us.load(Relaxed) as f64 / 1000.0, l.cap_bw_kbit.load(Relaxed) / 1000)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}", l.cap_floor_us.load(Relaxed) as f64 / 1000.0, l.cap_cand_us.load(Relaxed) as f64 / 1000.0)).collect::<Vec<_>>().join(" "), self.cap_drains.load(Relaxed), self.cap_shared.load(Relaxed), want / 1000, self.cap_cuts.load(Relaxed), self.cap_grows.load(Relaxed), self.iq_codel.load(Relaxed), self.iq_cap.load(Relaxed));
                 }
             }
         }
@@ -3925,7 +3945,7 @@ fn main() {
 async fn real_main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && (args[1] == "version" || args[1] == "--version") {
-        println!("udp2nlane {}", env!("CARGO_PKG_VERSION"));
+        println!("udp2nlane {} ({})", env!("CARGO_PKG_VERSION"), env!("U2N_GIT"));
         return;
     }
     if args.len() >= 2 && args[1] == "genkey" {
