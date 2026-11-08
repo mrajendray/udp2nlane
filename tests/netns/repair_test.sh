@@ -107,7 +107,8 @@ try:
     import os
     p=[float(x) for x in re.findall(r'time=([0-9.]+)',open('/tmp/rt_ping.out').read())]
     p=p[int(os.environ.get('UPFIRST') or 0)*5:]
-    print('%.0f  [per second: %s]  loaded ping p50 %.1f ms p95 %.1f ms'%(d['end']['sum_received']['bits_per_second']/1e6,' '.join(map(str,iv)),st.median(p) if p else -1,sorted(p)[int(len(p)*0.95)-1] if p else -1))
+    th=' | '.join('%.1f/%.1f'%(st.median(c),sorted(c)[int(len(c)*0.95)-1]) for c in [p[i:i+300] for i in range(0,len(p),300)] if len(c)>=100)
+    print('%.0f  [per second: %s]  loaded ping p50 %.1f ms p95 %.1f ms  (by 60 s p50/p95: %s)'%(d['end']['sum_received']['bits_per_second']/1e6,' '.join(map(str,iv)),st.median(p) if p else -1,sorted(p)[int(len(p)*0.95)-1] if p else -1,th))
 except Exception as e: print(-1, e)")
   if [ -n "$PERF" ] && [ $arm != P ] && [ $arm != D ]; then
     sleep 1; [ -n "$PERFPIDS" ] && wait $PERFPIDS 2>/dev/null

@@ -1037,6 +1037,7 @@ impl Session {
             l.cap_kbit.store(cap[i] as u64, Relaxed);
         }
         let mut last_trace = Instant::now();
+        let xmask: u32 = std::env::var("U2N_CAPX").ok().and_then(|v| v.parse().ok()).unwrap_or(80); // default 80 = 64 + 16 (bisect 2026-11-08: every cap timing in the floor RTT, session-wide cut OFF; level-up and the age probe ON). Lab only masks: 1 = per-lane mute (no session-wide mute), 2 = no level-up growth, 4 = no hold between shared cuts, 8 = no by-age drain probe, 16 = no shared cut at all, 32 = pure proportional split
         let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
         let mut last_probe = Instant::now() - Duration::from_secs(60);
         let mut last_shared = Instant::now() - Duration::from_secs(60); // the last session-wide cut: the next one waits for the effect (2 x the largest srtt, at least 400 ms)
@@ -1073,7 +1074,7 @@ impl Session {
                 let frames = (cap[i] * 125.0 * self.cfg.queue_ms.as_secs_f64() / 1400.0) as usize;
                 l.cap.store(frames.clamp(16, self.cfg.queue.max(16)), Relaxed);
                 let srtt = l.rtt_us.load(Relaxed) as f64 / 1000.0; // ms
-                let win = Duration::from_millis(50).max(Duration::from_micros(l.rtt_us.load(Relaxed) as u64));
+                let win = if xmask & 64 != 0 && w[i].fkeep.is_finite() { Duration::from_millis(50).max(Duration::from_micros((w[i].fkeep * 1000.0) as u64)) } else { Duration::from_millis(50).max(Duration::from_micros(l.rtt_us.load(Relaxed) as u64)) }; // mask 64: every timing in the floor RTT (base), not in the srtt the queue inflates
                 // floor: minimum of the raw ack rtt samples over 60 s
                 let si = w[i].slot_i;
                 let raw = l.rtt_min_slot.load(Relaxed);
@@ -1177,20 +1178,23 @@ impl Session {
                 if self.cfg.cap_rule == 4 && w[i].eff_left > 0 {
                     w[i].eff_left -= 1;
                     if w[i].eff_left == 0 && w[i].qh.iter().sum::<f64>() / 4.0 > 0.9 * w[i].eff_q {
-                        w[i].mute = now + Duration::from_secs(5); // the cut did not lower the delay
+                        let mute_for = if xmask & 64 != 0 && floor.is_finite() { Duration::from_millis(((20.0 * floor) as u64).max(1000)) } else { Duration::from_secs(5) };
+                        for j in 0..n { if xmask & 1 != 0 && j != i { continue; } w[j].mute = now + mute_for; } // the cut did not lower the delay: the queue is not ours, for EVERY lane of the shared bottleneck (a per-lane mute lets the next lane's cut through)
                     }
                 }
                 let by_delay = if self.cfg.cap_rule == 4 { w[i].q_run >= 3 && limited && now >= w[i].mute } else if self.cfg.cap_rule == 3 { delay > 5.0 } else { delay > 10.0f64.max(0.5 * if floor.is_finite() { floor } else { 0.0 }) };
                 // rule 4, correlated queue: when EVERY live lane shows the queue (q above its threshold), the bottleneck is shared and cutting the lane that happens to qualify (then the next, then the next) starves the lane that is cut again while the lanes causing the queue barely notice; cut the session total by 20 % instead, distributed in proportion to each lane's delivered rate. A lone lane with a queue (its own path) is cut alone as before.
                 let smax_ms = self.lanes.iter().map(|l| l.rtt_us.load(Relaxed) as u64).max().unwrap_or(0);
-                let hold_ok = now.duration_since(last_shared) >= Duration::from_micros((2 * smax_ms).max(400_000));
+                let fmin_ms = w.iter().map(|x| x.fkeep).fold(f64::INFINITY, f64::min);
+                let hold_us = if xmask & 64 != 0 && fmin_ms.is_finite() { ((2.0 * fmin_ms * 1000.0) as u64).max(100_000) } else { (2 * smax_ms).max(400_000) };
+                let hold_ok = xmask & 4 != 0 || now.duration_since(last_shared) >= Duration::from_micros(hold_us);
                 let shared_cond = self.cfg.cap_rule == 4 && by_delay && !by_loss && {
                     let alive: Vec<usize> = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).collect();
                     alive.len() >= 2 && alive.iter().all(|&j| { let (q, t) = (self.lanes[j].cap_q_us.load(Relaxed), self.lanes[j].cap_thr_us.load(Relaxed)); t > 0 && q > t })
                         && alive.iter().map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum::<f64>() > 1000.0
                 };
-                let shared = shared_cond && hold_ok;
-                if shared_cond && !hold_ok {
+                let shared = shared_cond && hold_ok && xmask & 16 == 0;
+                if shared_cond && !hold_ok && xmask & 16 == 0 {
                     // a session-wide cut was made less than 2 srtt ago: wait for its effect, and do not cut one lane alone either
                 } else if shared {
                     let alive: Vec<usize> = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).collect();
@@ -1198,7 +1202,7 @@ impl Session {
                     let sbw: f64 = alive.iter().map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum();
                     for &j in &alive {
                         let bwj = w[j].bw.iter().cloned().fold(0.0f64, f64::max);
-                        cap[j] = (newsum * (0.5 / alive.len() as f64 + 0.5 * bwj / sbw)).max(floor_kbit.max(0.5 * bwj)).min(cap[j]); // half equal, half in proportion to the delivered rate: a pure proportional split starves the lane that was cut first (its delivered rate shrinks with its cap and it never recovers: lanes 10-20 M against 200-400 M in the 180 s run)
+                        cap[j] = (newsum * (if xmask & 32 != 0 { bwj / sbw } else { 0.5 / alive.len() as f64 + 0.5 * bwj / sbw })).max(floor_kbit.max(0.5 * bwj)).min(cap[j]); // half equal, half in proportion to the delivered rate: a pure proportional split starves the lane that was cut first (its delivered rate shrinks with its cap and it never recovers: lanes 10-20 M against 200-400 M in the 180 s run)
                         self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed);
                         w[j].q_run = 0;
                         peak[j] = 0.0;
@@ -1265,7 +1269,7 @@ impl Session {
                         let alive_n = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).count().max(1) as f64;
                         let mean = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).map(|j| cap[j]).sum::<f64>() / alive_n;
                         // the cap stays within 10 % of what the lane has delivered (no overshoot into a queue); a lane BELOW the session mean may rise to the mean: lanes of one bottleneck can level up without adding queue (the total is what the shared cut controls), otherwise a lane cut small delivers little, its ceiling stays small and it never recovers
-                        cap[i] = cap[i].min((1.1 * bwmax).max(prev_cap).max(if prev_cap < mean && self.cfg.cap_rule == 4 { mean } else { 0.0 }));
+                        cap[i] = cap[i].min((1.1 * bwmax).max(prev_cap).max(if prev_cap < mean && self.cfg.cap_rule == 4 && xmask & 2 == 0 { mean } else { 0.0 }));
                     }
                     self.cap_grows.fetch_add(1, Relaxed);
                 }
@@ -1277,7 +1281,7 @@ impl Session {
                     None => {
                         let by_q = (0..n).any(|i| self.lanes[i].alive.load(Relaxed) && w[i].q_run >= 3);
                         // BBR's PROBE_RTT: also unconditionally while a lane is limited and its floor has had no sample at or near it for 10 s (an inflated floor hides the queue, so q stays near 0 and the first trigger never fires)
-                        let by_age = (0..n).any(|i| self.lanes[i].alive.load(Relaxed) && !w[i].slot_unlim && now.duration_since(w[i].fkeep_t) >= Duration::from_secs(10));
+                        let by_age = xmask & 8 == 0 && (0..n).any(|i| self.lanes[i].alive.load(Relaxed) && !w[i].slot_unlim && now.duration_since(w[i].fkeep_t) >= Duration::from_secs(10));
                         if now.duration_since(last_probe) >= Duration::from_secs(10) && (by_q || by_age) {
                             let (mut qmax, mut smax) = (0.0f64, 0.0f64);
                             for i in 0..n {
