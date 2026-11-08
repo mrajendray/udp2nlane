@@ -784,6 +784,7 @@ enum Msg {
 }
 
 struct Reorder {
+    skipped_ranges: VecDeque<(u32, u32, Instant)>, // recent skipped sequence ranges with the time of the skip (to tell a late arrival from a frame that never came)
     dead: std::collections::HashSet<u32>, // sequence numbers the sender announced as given up, ahead of `next`
     next: u32,
     started: bool,
@@ -806,6 +807,7 @@ struct Session {
     cap_cuts_delay: AtomicU64, // ... of which because of the queueing delay
     cap_cuts: AtomicU64,   // lane cap cuts (loss > 2 % or queueing delay)
     cap_grows: AtomicU64,
+    late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
     skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
     skip_sent: AtomicU64,    // sequence numbers announced to the peer
     retx_meta: Mutex<HashMap<u32, (i64, u8)>>, // UDP lane repair: session seq -> (first send time ns, attempts) of frames that were retransmitted
@@ -883,7 +885,7 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), parked_total: AtomicU64::new(0), cap_on: AtomicBool::new(false), cap_cuts_loss: AtomicU64::new(0), cap_cuts_delay: AtomicU64::new(0), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
+            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), parked_total: AtomicU64::new(0), cap_on: AtomicBool::new(false), cap_cuts_loss: AtomicU64::new(0), cap_cuts_delay: AtomicU64::new(0), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), late_skip: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)], skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
             seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), gso_off: AtomicBool::new(false), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
             rtx, held: AtomicUsize::new(0),
             delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
@@ -2146,6 +2148,7 @@ impl Session {
                 if d == 0 {
                     self.skipped.fetch_add(1, Relaxed);
                     self.skip_applied.fetch_add(1, Relaxed);
+                    note_skipped(rb, seq, 1);
                     rb.next = rb.next.wrapping_add(1);
                     self.flush(rb, out);
                 } else if d < 0x8000_0000 && (d as usize) < rb.slots.len() {
@@ -2188,6 +2191,15 @@ impl Session {
                 // an out-of-order or repeated packet; it counts as one loss, which is what it was
                 self.late.fetch_add(1, Relaxed);
                 self.late_dropped.fetch_add(1, Relaxed);
+                let found = rb.skipped_ranges.iter().rev().find(|&&(st, n, _)| seq.wrapping_sub(st) < n).map(|&(_, _, t)| t.elapsed());
+                let b = match found {
+                    Some(e) if e < Duration::from_millis(100) => 0,
+                    Some(e) if e < Duration::from_millis(250) => 1,
+                    Some(e) if e < Duration::from_millis(500) => 2,
+                    Some(_) => 3,
+                    None => 4,
+                };
+                self.late_skip[b].fetch_add(1, Relaxed);
                 if rb.pool.len() < 8192 {
                     rb.pool.push(p);
                 }
@@ -2240,6 +2252,7 @@ impl Session {
                     if !rb.dead.is_empty() && rb.dead.remove(&rb.next) {
                         self.skipped.fetch_add(1, Relaxed);
                         self.skip_applied.fetch_add(1, Relaxed);
+                        note_skipped(rb, rb.next, 1);
                         rb.next = rb.next.wrapping_add(1);
                         continue;
                     }
@@ -2268,6 +2281,7 @@ impl Session {
             let i = (rb.next.wrapping_add(d as u32) as usize) & (rb.slots.len() - 1);
             if rb.slots[i].is_some() {
                 self.skipped.fetch_add(d as u64, Relaxed);
+                note_skipped(rb, rb.next, d as u32);
                 rb.next = rb.next.wrapping_add(d as u32);
                 break;
             }
@@ -2281,9 +2295,17 @@ fn new_reorder() -> Reorder {
     new_reorder_n(HOLD_SLOTS)
 }
 
+/// remember a skipped sequence range (bounded) so a late arrival can be matched to it
+fn note_skipped(rb: &mut Reorder, start: u32, count: u32) {
+    if rb.skipped_ranges.len() >= 1024 {
+        rb.skipped_ranges.pop_front();
+    }
+    rb.skipped_ranges.push_back((start, count, Instant::now()));
+}
+
 fn new_reorder_n(n: usize) -> Reorder {
     let now0 = Instant::now();
-    Reorder { dead: std::collections::HashSet::new(), next: 0, started: false, slots: (0..n).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; n], pool: Vec::new() }
+    Reorder { skipped_ranges: VecDeque::new(), dead: std::collections::HashSet::new(), next: 0, started: false, slots: (0..n).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; n], pool: Vec::new() }
 }
 
 /// grow the reorder ring to `n` slots (a power of two), keeping every held packet at its place

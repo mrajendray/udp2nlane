@@ -51,7 +51,7 @@ fn win_set(w: &mut Win, d: u32) {
 }
 pub const MTU: usize = 1450;
 const ACK_EVERY: u32 = 8;
-const ACK_DELAY_NS: i64 = 5_000_000;
+const ACK_DELAY_NS: i64 = 2_000_000; // was 5 ms: the design's 2 ms; a gap in the pn sequence is acknowledged at once (see rx_note)
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const DEAD_NO_ACK_NS: i64 = 2_000_000_000; // ack-eliciting datagrams out and nothing acknowledged for this long: the lane is dead
 const DEAD_SILENCE_NS: i64 = 20_000_000_000; // nothing received at all (a live peer sends a keepalive every 15 s)
@@ -68,6 +68,8 @@ struct Rx {
     pending: bool,
     first_ns: i64,
     count: u32,
+    force: bool, // a gap was seen: acknowledge now (and the next 3 eliciting datagrams too, so the sender gets pn+3 acknowledged without waiting for the timer)
+    fast: u8,
 }
 
 /// the per-connection state of a UDP lane (one per handshake; a re-dial makes a new one)
@@ -153,6 +155,21 @@ fn judge_one(d: u32, acked: bool, sent_ns: i64, largest_sent: i64, thr_ns: i64) 
 }
 
 impl UState {
+    /// a new connection of the same lane starts its counters where the previous one ended: the lane's counters stay monotonic across re-dials (Prometheus counters, lab deltas)
+    pub fn inherit(&self, p: &UState) {
+        for (a, b) in [
+            (&self.dg_tx, &p.dg_tx), (&self.dg_rx, &p.dg_rx), (&self.acks_tx, &p.acks_tx), (&self.acked, &p.acked), (&self.lost, &p.lost), (&self.inflight_evicted, &p.inflight_evicted),
+            (&self.retx_frames, &p.retx_frames), (&self.retx_bytes, &p.retx_bytes), (&self.retx_aged, &p.retx_aged), (&self.retx_giveup, &p.retx_giveup), (&self.retx_capped, &p.retx_capped),
+            (&self.retx_hedged, &p.retx_hedged), (&self.retx_spurious_judged, &p.retx_spurious_judged), (&self.slid, &p.slid), (&self.ack_rx, &p.ack_rx), (&self.pto_total, &p.pto_total),
+            (&self.handed_over, &p.handed_over),
+        ] {
+            a.store(b.load(Relaxed), Relaxed);
+        }
+        for k in 0..5 {
+            self.ack_jump[k].store(p.ack_jump[k].load(Relaxed), Relaxed);
+        }
+    }
+
     pub fn new(token: u64) -> UState {
         let now = now_ns();
         UState {
@@ -162,7 +179,7 @@ impl UState {
             have_ack: AtomicBool::new(false),
             acked_largest: AtomicU32::new(0),
             scanned: AtomicU32::new(0),
-            rx: Mutex::new(Rx { any: false, largest: 0, win: [0; 4], largest_ns: 0, pending: false, first_ns: 0, count: 0 }),
+            rx: Mutex::new(Rx { any: false, largest: 0, win: [0; 4], largest_ns: 0, pending: false, first_ns: 0, count: 0, force: false, fast: 0 }),
             ack_now: Notify::new(),
             last_rx_ns: AtomicI64::new(now),
             last_ack_ns: AtomicI64::new(now),
@@ -193,6 +210,9 @@ impl UState {
                 r.largest_ns = now;
             } else if pn > r.largest {
                 let d = pn - r.largest;
+                if d > 1 {
+                    r.fast = 4; // a hole opened
+                }
                 win_shift(&mut r.win, d);
                 win_set(&mut r.win, 0);
                 r.largest = pn;
@@ -211,6 +231,11 @@ impl UState {
                 if r.count >= ACK_EVERY {
                     wake = true;
                 }
+                if r.fast > 0 {
+                    r.fast -= 1;
+                    r.force = true;
+                    wake = true;
+                }
             }
         }
         if wake {
@@ -225,7 +250,7 @@ impl UState {
             return (false, false, i64::MAX);
         }
         let left = ACK_DELAY_NS - (now - r.first_ns);
-        (r.count >= ACK_EVERY || left <= 0, true, left.max(0))
+        (r.count >= ACK_EVERY || r.force || left <= 0, true, left.max(0))
     }
 
     fn take_ack(&self, now: i64) -> Option<[u8; ACKB]> {
@@ -235,6 +260,7 @@ impl UState {
         }
         r.pending = false;
         r.count = 0;
+        r.force = false;
         let mut b = [0u8; ACKB];
         b[..4].copy_from_slice(&r.largest.to_le_bytes());
         b[4..8].copy_from_slice(&(((now - r.largest_ns) / 1000).clamp(0, u32::MAX as i64) as u32).to_le_bytes());
@@ -1019,6 +1045,9 @@ pub async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &
     l.reconnects.fetch_add(1, Relaxed);
     let sock = Arc::new(sock);
     let u = Arc::new(UState::new(token));
+    if let Some(p) = l.ustate.lock().unwrap().clone() {
+        u.inherit(&p);
+    }
     run(s.clone(), l.clone(), u, Arc::new(USock { sock: sock.clone(), peer: None }), lport, Some(sock)).await;
     Ok(())
 }
@@ -1137,6 +1166,9 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
                 acc.extend_from_slice(&server_ack(&sk, &a, &challenge));
                 let (s, l) = (a.s.clone(), a.s.lanes[a.idx].clone());
                 let u = Arc::new(UState::new(token));
+                if let Some(p) = l.ustate.lock().unwrap().clone() {
+                    u.inherit(&p);
+                }
                 let ul = Arc::new(ULane { u: u.clone(), s: s.clone(), l: l.clone(), peer: from });
                 {
                     let mut t = table.lock().unwrap();
@@ -1191,6 +1223,43 @@ mod tests {
         assert_eq!(judge_one(255, false, 0, 0, i64::MAX), Some(Verdict::Lost));
         assert_eq!(judge_one(256, true, 0, 0, i64::MAX), Some(Verdict::Slid));
         assert_eq!(judge_one(1000, false, 0, 0, i64::MAX), Some(Verdict::Slid));
+    }
+
+    #[test]
+    fn a_gap_is_acknowledged_at_once() {
+        let u = UState::new(1);
+        let t = 1_000_000_000i64;
+        u.rx_note(1, true, t);
+        assert_eq!(u.ack_state(t).0, false, "one datagram: wait for the count or the 2 ms timer");
+        u.rx_note(2, true, t);
+        assert_eq!(u.ack_state(t).0, false);
+        u.rx_note(5, true, t); // pn 3 and 4 are missing: a hole
+        assert!(u.ack_state(t).0, "a gap: due now");
+        assert!(u.take_ack(t).is_some());
+        assert_eq!(u.ack_state(t).0, false, "taken");
+        u.rx_note(6, true, t); // the next 3 eliciting datagrams after a hole each ask for an ack, so the sender sees pn+3 acknowledged soon
+        assert!(u.ack_state(t).0);
+        let _ = u.take_ack(t);
+        u.rx_note(7, true, t);
+        assert!(u.ack_state(t).0);
+        let _ = u.take_ack(t);
+        u.rx_note(8, true, t);
+        assert!(u.ack_state(t).0);
+        let _ = u.take_ack(t);
+        u.rx_note(9, true, t);
+        assert_eq!(u.ack_state(t).0, false, "back to the 8-datagram / 2 ms rule");
+        assert!(u.ack_state(t + 2_100_000).0, "the 2 ms timer");
+    }
+
+    #[test]
+    fn counters_carry_over_to_the_next_connection() {
+        let a = UState::new(1);
+        a.lost.store(7, Relaxed);
+        a.retx_frames.store(5, Relaxed);
+        a.ack_jump[2].store(3, Relaxed);
+        let b = UState::new(2);
+        b.inherit(&a);
+        assert_eq!((b.lost.load(Relaxed), b.retx_frames.load(Relaxed), b.ack_jump[2].load(Relaxed)), (7, 5, 3));
     }
 
     #[test]
