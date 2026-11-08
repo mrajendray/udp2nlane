@@ -121,3 +121,5 @@ A WireGuard pair in which BOTH ends have an endpoint and `PersistentKeepalive = 
 2. Re-framing at the relay (one reorder/CoDel/bucket per hop) versus forwarding the original frame bytes to the other session (saves a queue, but the two sessions' sequence spaces differ so a re-frame is needed anyway). I assume re-framing.
 3. Where the relay's own WireGuard (channel 0) fits when a site is also a relay client: unchanged.
 4. The idle timeout (180 s) against WireGuard's keepalives: a device with PersistentKeepalive 25 keeps its channel; an idle one loses it and gets a fresh channel on its next packet, which WG treats as roaming.
+
+**Server deployment note (UDP lane port).** A server that listens with `-listen-udp` can put a per-source rate limit in front of the socket so a flood of forged datagrams never reaches the process (recipe, not applied anywhere): `iptables -A INPUT -p udp --dport <udp-lane-port> -m hashlimit --hashlimit-name u2nlane --hashlimit-mode srcip --hashlimit-above 3000/sec --hashlimit-burst 6000 -j DROP`. Measured (UDPLANE 21): without it a 50,000 datagrams-per-second flood costs the server about 11 points of a core and nothing else.
