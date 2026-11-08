@@ -20,6 +20,8 @@ Flags: `-fec 0|1` (default 0), `-fec-max-overhead N` (10), `-fec-k N` (fixed K, 
 ## 5. What FEC does not do
 One loss per group per lane: a burst that takes two members of a group is not recovered (the gemodel bursts of the netns tests mostly are not); lanes interleave in time, so a burst on the path hits several lanes at once, one datagram each, which FEC **does** recover (one loss per lane group) when each lane's group is hit once: this is the case that makes per-lane groups better than session-wide groups. FEC does not help a policed lane (loss above 10 %) or a black hole (hand-over and re-dial do). It adds parity bandwidth even when the line is clean enough not to need it: hence off by default and per-lane adaptive.
 
+**Note (reviewer, 2026-11-08):** FEC as designed recovers **random single losses** (one per group per lane) only; bursts that take two members of a group stay with repair. How much FEC buys on the real line therefore depends on the burstiness of its loss: the attribution of the evening rerun (late-after-skip buckets, lost-per-minute distribution of the UDP soak, `soak_cmp.py`) decides, not the netns numbers alone.
+
 ## 6. Metrics
 `udp2nlane_lane_fec_k` (gauge, 0 = off), `udp2nlane_lane_fec_parity_tx_total`, `_parity_bytes_total`, `_recovered_total`, `_unrecoverable_total`, `_useless_total`; the lab record and `u1b_report.py` carry them.
 
