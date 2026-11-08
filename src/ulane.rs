@@ -267,6 +267,7 @@ impl UState {
         let sent = self.sent_ns[largest as usize % RING].load(Relaxed);
         if sent > 0 {
             let rtt = ((now - sent) / 1000 - delay_us).max(1) as u32;
+            l.rtt_min_slot.fetch_min(rtt, Relaxed);
             let old = self.srtt_us.load(Relaxed);
             let srtt = if old == 0 { rtt } else { old - old / 8 + rtt / 8 };
             self.srtt_us.store(srtt, Relaxed);

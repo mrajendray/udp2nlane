@@ -24,13 +24,25 @@ run_arm() { # loss arm
     [ $arm = D ] && { SF=""; CF="-connect 198.18.0.2:18360"; }
     sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 $SF -forward 127.0.0.1:19600 -metrics 127.0.0.1:19102 $SK 2>/dev/null & SP=$!
     sleep 0.5
-    sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes 4 $XF -metrics 127.0.0.1:19101 $CK 2>/dev/null & CP=$!
+    sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes ${LANES:-4} $XF -metrics 127.0.0.1:19101 $CK 2>${CLILOG:-/dev/null} & CP=$!
     sleep 1.5
   fi
   sudo ip netns exec u2nb bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/kb listen-port $LB peer $PA allowed-ips 198.18.50.1/32; ip addr add 198.18.50.2/24 dev wg0; ip link set wg0 mtu 1380 up"
   sudo ip netns exec u2na bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/ka peer $PB allowed-ips 198.18.50.2/32 endpoint $EA persistent-keepalive 25; ip addr add 198.18.50.1/24 dev wg0; ip link set wg0 mtu 1380 up"
   sleep 1
   sudo ip netns exec u2na ping -c 3 -W 2 198.18.50.2 > /dev/null 2>&1 || { echo "$loss $arm: tunnel did not come up"; return; }
+  # SHAPE=100 (Mbit): a token-bucket link of that rate in BOTH directions (20 ms RTT, ~1.5 MB buffer); STEP="50,200" changes it to 50 at 1/3 of the run and back to 200 at 2/3
+  if [ -n "$SHAPE" ]; then
+    for p in "u2na vA" "u2nb vB"; do set -- $p
+      sudo ip netns exec $1 tc qdisc replace dev $2 root handle 1: netem delay 10ms limit 100000
+      sudo ip netns exec $1 tc qdisc add dev $2 parent 1:1 handle 10: tbf rate ${SHAPE}mbit burst 64kb limit 1500kb
+    done
+    if [ -n "$STEP" ]; then
+      lo=${STEP%%,*}; hi=${STEP##*,}
+      ( sleep $((SECS/3)); for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 parent 1:1 handle 10: tbf rate ${lo}mbit burst 64kb limit 1500kb; done
+        sleep $((SECS/3)); for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 parent 1:1 handle 10: tbf rate ${hi}mbit burst 64kb limit 1500kb; done ) &
+    fi
+  fi
   # LOSS_BA=10%: loss on the server->client direction only (the ack direction of an upload); LANE_LOSS=30: that percent of ONE lane's datagrams (by its source port) is dropped by the client's firewall
   [ -n "$LOSS_BA" ] && sudo ip netns exec u2nb tc qdisc change dev vB root netem delay 10ms loss $LOSS_BA limit 100000
   if [ -n "$LANE_LOSS" ] && [ $arm != P ] && [ $arm != D ]; then
@@ -45,16 +57,23 @@ run_arm() { # loss arm
     PERFPIDS=""
     for role in client server; do pid=$(pgrep -f "^$BIN $role" | head -1); [ -n "$pid" ] && { sudo perf record -F 999 -p $pid -o /tmp/perf_$role.data -- sleep 10 > /dev/null 2>&1 & PERFPIDS="$PERFPIDS $!"; }; done
   fi
-  mb=$(sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $SECS -O 2 -P $STREAMS ${RATE:+-b $RATE} -J 2>/dev/null | python3 -c "
-import json,sys
-try: print('%.0f'%(json.load(sys.stdin)['end']['sum_received']['bits_per_second']/1e6))
-except Exception: print(-1)")
+  sudo ip netns exec u2na ping -s 1200 -i 0.2 -c $((SECS*5)) 198.18.50.2 > /tmp/rt_ping.out 2>&1 &
+  PINGPID=$!
+  sudo ip netns exec u2na iperf3 -c 198.18.50.2 -t $SECS -O 2 -P $STREAMS ${RATE:+-b $RATE} -J > /tmp/rt_iperf.json 2>/dev/null
+  wait $PINGPID 2>/dev/null
+  mb=$(python3 -c "
+import json,re,statistics as st
+try:
+    d=json.load(open('/tmp/rt_iperf.json')); iv=[round(x['sum']['bits_per_second']/1e6) for x in d['intervals']]
+    p=[float(x) for x in re.findall(r'time=([0-9.]+)',open('/tmp/rt_ping.out').read())]
+    print('%.0f  [per second: %s]  loaded ping p50 %.1f ms p95 %.1f ms'%(d['end']['sum_received']['bits_per_second']/1e6,' '.join(map(str,iv)),st.median(p) if p else -1,sorted(p)[int(len(p)*0.95)-1] if p else -1))
+except Exception as e: print(-1, e)")
   if [ -n "$PERF" ] && [ $arm != P ] && [ $arm != D ]; then
     sleep 1; [ -n "$PERFPIDS" ] && wait $PERFPIDS 2>/dev/null
     for role in client server; do echo "   perf $role (top symbols, self time):"; sudo perf report -i /tmp/perf_$role.data --stdio --no-children 2>/dev/null | grep -v '^#' | grep -v '^$' | head -${PERF:-12} | sed 's/^/     /'; done
   fi
   local ctr=""
-  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(redials_total|lane_udp_(retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|retx_hedged_total|inflight_evicted_total|pto_total|handed_over_total))[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); sub(/udp2nlane_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
+  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(redials_total|lane_cap_(kbit|cuts_total|grows_total)|lane_udp_(retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|retx_hedged_total|inflight_evicted_total|pto_total|handed_over_total))[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); sub(/udp2nlane_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
   local rx=""
   [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
   echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  $ctr"
