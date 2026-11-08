@@ -24,13 +24,20 @@ run_arm() { # loss arm
     [ $arm = D ] && { SF=""; CF="-connect 198.18.0.2:18360"; }
     sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 $SF -forward 127.0.0.1:19600 -metrics 127.0.0.1:19102 $SK 2>/dev/null & SP=$!
     sleep 0.5
-    sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes 4 -metrics 127.0.0.1:19101 $CK 2>/dev/null & CP=$!
+    sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes 4 $XF -metrics 127.0.0.1:19101 $CK 2>/dev/null & CP=$!
     sleep 1.5
   fi
   sudo ip netns exec u2nb bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/kb listen-port $LB peer $PA allowed-ips 198.18.50.1/32; ip addr add 198.18.50.2/24 dev wg0; ip link set wg0 mtu 1380 up"
   sudo ip netns exec u2na bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/ka peer $PB allowed-ips 198.18.50.2/32 endpoint $EA persistent-keepalive 25; ip addr add 198.18.50.1/24 dev wg0; ip link set wg0 mtu 1380 up"
   sleep 1
   sudo ip netns exec u2na ping -c 3 -W 2 198.18.50.2 > /dev/null 2>&1 || { echo "$loss $arm: tunnel did not come up"; return; }
+  # LOSS_BA=10%: loss on the server->client direction only (the ack direction of an upload); LANE_LOSS=30: that percent of ONE lane's datagrams (by its source port) is dropped by the client's firewall
+  [ -n "$LOSS_BA" ] && sudo ip netns exec u2nb tc qdisc change dev vB root netem delay 10ms loss $LOSS_BA limit 100000
+  if [ -n "$LANE_LOSS" ] && [ $arm != P ] && [ $arm != D ]; then
+    lp=$(sudo ip netns exec u2na ss -unH 2>/dev/null | awk '/198.18.0.2:18390/{for(i=1;i<=NF;i++) if($i ~ /^10\.99\.0\.1:/){n=split($i,a,":"); print a[n]}}' | sort -n | head -1)
+    echo "   dropping $LANE_LOSS % of the lane with source port $lp"
+    sudo ip netns exec u2na iptables -A OUTPUT -p udp --sport $lp -m statistic --mode random --probability 0.$LANE_LOSS -j DROP
+  fi
   sudo ip netns exec u2nb iperf3 -s -1 -B 198.18.50.2 > /dev/null 2>&1 &
   sleep 0.5
   local mb

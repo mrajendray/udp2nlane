@@ -194,6 +194,8 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_lane_udp_ack_jump_32_total", "counter", "acks that advanced the largest pn by this many (bucket)", |u| u.ack_jump[2].load(Relaxed) as f64),
         ("udp2nlane_lane_udp_ack_jump_64_total", "counter", "acks that advanced the largest pn by this many (bucket)", |u| u.ack_jump[3].load(Relaxed) as f64),
         ("udp2nlane_lane_udp_ack_jump_gt64_total", "counter", "acks that advanced the largest pn by this many (bucket)", |u| u.ack_jump[4].load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_pto_total", "counter", "probe timeouts fired (tail-loss probes)", |u| u.pto_total.load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_handed_over_total", "counter", "frames of an ended connection handed to the other lanes", |u| u.handed_over.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_srtt_seconds", "gauge", "smoothed RTT of the ack path", |u| u.srtt_us_pub.load(Relaxed) as f64 / 1e6),
     ] {
         let mut any = false;

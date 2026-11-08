@@ -55,6 +55,7 @@ const ACK_DELAY_NS: i64 = 5_000_000;
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const DEAD_NO_ACK_NS: i64 = 2_000_000_000; // ack-eliciting datagrams out and nothing acknowledged for this long: the lane is dead
 const DEAD_SILENCE_NS: i64 = 20_000_000_000; // nothing received at all (a live peer sends a keepalive every 15 s)
+const GATHER_OFF_PPS: u64 = 16_000;
 static WAIT_WARNED: AtomicBool = AtomicBool::new(false);
 const RING: usize = 4096;
 const BATCH: usize = 32; // datagrams per sendmmsg
@@ -101,6 +102,9 @@ pub struct UState {
     pub retx_spurious_judged: AtomicU64,
     pub ack_rx: AtomicU64,        // acks that advanced the largest pn
     pub ack_jump: [AtomicU64; 5], // by how many pn they advanced: <= 8, <= 16, <= 32, <= 64, > 64
+    pub pto_count: AtomicU32,     // probe timeouts fired since the last ack that advanced
+    pub pto_total: AtomicU64,
+    pub handed_over: AtomicU64,   // frames of a dead connection's store given to the other lanes
     pub slid: AtomicU64, // frames whose datagram slid out of the ack window unjudged (not repaired)
     cap_t0: AtomicI64, cap_wb0: AtomicU64, cap_prev: AtomicU64, cap_retx: AtomicU64, // storm bound window (1 s)
 }
@@ -171,7 +175,7 @@ impl UState {
             lost: AtomicU64::new(0),
             srtt_us_pub: AtomicU32::new(0),
             inflight: Mutex::new(InFl { ents: VecDeque::with_capacity(RING), frames: VecDeque::with_capacity(RING), tmp_e: Vec::new(), tmp_f: Vec::new() }),
-            retx_frames: AtomicU64::new(0), retx_bytes: AtomicU64::new(0), retx_aged: AtomicU64::new(0), retx_giveup: AtomicU64::new(0), retx_capped: AtomicU64::new(0), retx_hedged: AtomicU64::new(0), retx_spurious_judged: AtomicU64::new(0), slid: AtomicU64::new(0), ack_rx: AtomicU64::new(0), ack_jump: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            retx_frames: AtomicU64::new(0), retx_bytes: AtomicU64::new(0), retx_aged: AtomicU64::new(0), retx_giveup: AtomicU64::new(0), retx_capped: AtomicU64::new(0), retx_hedged: AtomicU64::new(0), retx_spurious_judged: AtomicU64::new(0), slid: AtomicU64::new(0), pto_count: AtomicU32::new(0), pto_total: AtomicU64::new(0), handed_over: AtomicU64::new(0), ack_rx: AtomicU64::new(0), ack_jump: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             cap_t0: AtomicI64::new(0), cap_wb0: AtomicU64::new(0), cap_prev: AtomicU64::new(0), cap_retx: AtomicU64::new(0),
             inflight_n: AtomicU32::new(0),
             inflight_evicted: AtomicU64::new(0),
@@ -257,6 +261,7 @@ impl UState {
             self.ack_jump[if j <= 8 { 0 } else if j <= 16 { 1 } else if j <= 32 { 2 } else if j <= 64 { 3 } else { 4 }].fetch_add(1, Relaxed);
         }
         self.acked_largest.store(largest, Relaxed);
+        self.pto_count.store(0, Relaxed);
         self.last_ack_ns.store(now, Relaxed);
         self.eliciting_out.store(0, Relaxed);
         let sent = self.sent_ns[largest as usize % RING].load(Relaxed);
@@ -301,6 +306,54 @@ impl UState {
         if !lost.is_empty() {
             self.repair(s, l, lost, now);
         }
+    }
+
+    /// ns until the oldest stored datagram's probe timeout is due (negative or 0 = due now); None = nothing in flight. PTO = (2 x srtt + 5 ms) doubled per consecutive probe (max x16), at least 10 ms.
+    fn pto_due(&self, now: i64) -> Option<i64> {
+        let g = self.inflight.lock().unwrap();
+        let e = g.ents.front()?;
+        let srtt = self.srtt_us.load(Relaxed) as i64 * 1000;
+        let base = if srtt == 0 { 100_000_000 } else { srtt * 2 + 5_000_000 };
+        let pto = (base << self.pto_count.load(Relaxed).min(4)).max(10_000_000);
+        Some(e.sent_ns + pto - now)
+    }
+
+    /// the probe: the two oldest stored datagrams are treated as lost (tail loss: no later datagram will ever make the packet threshold fire)
+    fn pto_fire(&self, s: &Session, l: &Lane, now: i64) {
+        let mut lost: Vec<(Vec<u8>, i64)> = Vec::new();
+        {
+            let mut g = self.inflight.lock().unwrap();
+            for _ in 0..2 {
+                let Some(e) = g.ents.pop_front() else { break };
+                for _ in 0..e.n {
+                    if let Some(f) = g.frames.pop_front() {
+                        lost.push((f, e.sent_ns));
+                    }
+                }
+            }
+            self.inflight_n.store(g.ents.len() as u32, Relaxed);
+        }
+        self.pto_count.fetch_add(1, Relaxed);
+        self.pto_total.fetch_add(1, Relaxed);
+        self.repair(s, l, lost, now);
+    }
+
+    /// the connection of this lane ended: what is still in the store goes to the other lanes (the age cutoff and the attempt limit of repair() apply)
+    fn handover(&self, s: &Session, l: &Lane, now: i64) {
+        let mut lost: Vec<(Vec<u8>, i64)> = Vec::new();
+        {
+            let mut g = self.inflight.lock().unwrap();
+            while let Some(e) = g.ents.pop_front() {
+                for _ in 0..e.n {
+                    if let Some(f) = g.frames.pop_front() {
+                        lost.push((f, e.sent_ns));
+                    }
+                }
+            }
+            self.inflight_n.store(0, Relaxed);
+        }
+        self.handed_over.fetch_add(lost.len() as u64, Relaxed);
+        self.repair(s, l, lost, now);
     }
 
     /// judge the stored datagrams with pn <= largest against the ack; returns (frames of acked datagrams, (frame, datagram send time) of lost ones). Entries still in doubt stay in the store.
@@ -373,7 +426,7 @@ impl UState {
             self.cap_t0.store(now, Relaxed);
             self.cap_retx.store(0, Relaxed);
         }
-        let allowed = (self.cap_prev.load(Relaxed) / 10).max(30_000);
+        let allowed = (self.cap_prev.load(Relaxed) / 100 * s.cfg.retx_cap).max(30_000);
         let mut pool = l.fpool.lock().unwrap();
         for (fr, sent_ns) in lost {
             if fr.len() < HDR {
@@ -586,6 +639,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 wait = wait.min(Duration::from_nanos(left.max(100_000) as u64));
             }
             wait = wait.min(KEEPALIVE.saturating_sub(last_tx.elapsed()).max(Duration::from_millis(1)));
+            if let Some(d) = u.pto_due(now) {
+                wait = wait.min(Duration::from_nanos(d.max(1_000_000) as u64));
+            }
             tokio::select! {
                 biased;
                 f = frx.recv() => match f { Some(f) => Some(f), None => return },
@@ -604,6 +660,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         }
         let Some(first) = first else {
             // a timer: an ack that is due, or a keepalive
+            if u.pto_due(now).map_or(false, |d| d <= 0) {
+                u.pto_fire(&s, &l, now);
+            }
             if u.ack_state(now).0 {
                 if let Some(a) = u.take_ack(now) {
                     let pn = u.pn_tx.fetch_add(1, Relaxed);
@@ -653,7 +712,8 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         let t_batch = Instant::now();
         if !gmax.is_zero() {
             // adaptive: aim at about 7 datagrams per batch; at a high rate the wait vanishes (7 / 150 kpps = 47 us), at a low one the cap applies
-            gather = if lane_pps == 0 { Duration::ZERO } else { gmax.min(Duration::from_nanos(7_000_000_000 / lane_pps)) };
+            // off above GATHER_OFF_PPS per lane: x86 at 26 kpps per lane the gain was 3 % of tool CPU (under the 5 % bar), at the router's ~10 kpps per lane 8 %
+            gather = if lane_pps == 0 || lane_pps > GATHER_OFF_PPS { Duration::ZERO } else { gmax.min(Duration::from_nanos(7_000_000_000 / lane_pps)) };
         }
         let mut next = Some(first);
         while sizes.len() < BATCH {
@@ -855,6 +915,7 @@ pub async fn run(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>, 
     tokio::select! { _ = wr => {}, _ = reader => {}, _ = l.kick.notified() => {} }
     if l.gen.load(Relaxed) == my {
         l.alive.store(false, Relaxed);
+        u.handover(&s, &l, now_ns());
         s.requeue(&l).await;
     }
 }
@@ -1087,6 +1148,22 @@ mod tests {
         assert_eq!(judge_one(255, false, 0, 0, i64::MAX), Some(Verdict::Lost));
         assert_eq!(judge_one(256, true, 0, 0, i64::MAX), Some(Verdict::Slid));
         assert_eq!(judge_one(1000, false, 0, 0, i64::MAX), Some(Verdict::Slid));
+    }
+
+    #[test]
+    fn pto_due_arithmetic() {
+        let u = UState::new(1);
+        assert_eq!(u.pto_due(0), None);
+        store(&u, &[(1, 1)]); // sent_ns = 1000
+        // no rtt sample: 100 ms
+        assert_eq!(u.pto_due(0), Some(1000 + 100_000_000));
+        u.srtt_us.store(10_000, Relaxed); // 10 ms -> 2 x 10 + 5 = 25 ms
+        assert_eq!(u.pto_due(0), Some(1000 + 25_000_000));
+        u.pto_count.store(2, Relaxed); // backed off x4
+        assert_eq!(u.pto_due(0), Some(1000 + 100_000_000));
+        u.pto_count.store(9, Relaxed); // capped at x16
+        assert_eq!(u.pto_due(0), Some(1000 + 400_000_000));
+        assert_eq!(u.pto_due(1000 + 400_000_000), Some(0));
     }
 
     #[test]
