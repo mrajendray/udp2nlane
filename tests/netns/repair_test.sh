@@ -16,6 +16,9 @@ echo "soaks paused; waiting 75 s"; sleep 75
 run_arm() { # loss arm
   local loss=$1 arm=$2 BIN EA LB SP="" CP=""
   cleanup; $W/ns_up.sh $loss > /dev/null
+  # UDPBLOCK=N: all UDP datagrams of the lanes (to the server port 18390) are dropped from the start until N seconds into the iperf run; UDPLOSS=03: that percent of the lane UDP datagrams is dropped (TCP lanes untouched)
+  [ -n "$UDPBLOCK" ] && sudo ip netns exec u2na iptables -A OUTPUT -o vA -p udp --dport 18390 -j DROP
+  [ -n "$UDPLOSS" ] && sudo ip netns exec u2na iptables -A OUTPUT -o vA -p udp -m statistic --mode random --probability 0.$UDPLOSS -j DROP
   local KA KB PA PB; KA=$(wg genkey); KB=$(wg genkey); PA=$(echo $KA | wg pubkey); PB=$(echo $KB | wg pubkey); echo $KA > $W/ka; echo $KB > $W/kb
   if [ $arm = P ]; then EA=198.18.0.2:51820; LB=51820
   else
@@ -30,7 +33,9 @@ run_arm() { # loss arm
   sudo ip netns exec u2nb bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/kb listen-port $LB peer $PA allowed-ips 198.18.50.1/32; ip addr add 198.18.50.2/24 dev wg0; ip link set wg0 mtu 1380 up"
   sudo ip netns exec u2na bash -c "ip link add wg0 type wireguard; wg set wg0 private-key $W/ka peer $PB allowed-ips 198.18.50.2/32 endpoint $EA persistent-keepalive 25; ip addr add 198.18.50.1/24 dev wg0; ip link set wg0 mtu 1380 up"
   sleep 1
-  sudo ip netns exec u2na ping -c 3 -W 2 198.18.50.2 > /dev/null 2>&1 || { echo "$loss $arm: tunnel did not come up"; return; }
+  up=0; for t in 1 2 3 4 5 6 7 8; do sudo ip netns exec u2na ping -c 2 -W 2 198.18.50.2 > /dev/null 2>&1 && { up=1; break; }; [ -z "$UDPBLOCK" ] && break; done
+  [ $up = 1 ] || { echo "$loss $arm: tunnel did not come up"; return; }
+  [ -n "$UDPBLOCK" ] && ( sleep $UDPBLOCK; sudo ip netns exec u2na iptables -D OUTPUT -o vA -p udp --dport 18390 -j DROP ) &
   # SHAPE=100 (Mbit): a token-bucket link of that rate in BOTH directions (20 ms RTT, ~1.5 MB buffer); STEP="50,200" changes it to 50 at 1/3 of the run and back to 200 at 2/3
   if [ -n "$SHAPE" ]; then
     for p in "u2na vA" "u2nb vB"; do set -- $p
@@ -76,7 +81,9 @@ except Exception as e: print(-1, e)")
   [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(redials_total|lane_cap_(kbit|cuts_total|cuts_loss_total|cuts_delay_total|grows_total)|lane_udp_(retx_frames_total|retx_aged_total|retx_giveup_total|retx_capped_total|lost_total|slid_total|ack_rx_total|retx_hedged_total|inflight_evicted_total|pto_total|handed_over_total))[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); sub(/udp2nlane_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
   local rx=""
   [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
-  echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  $ctr"
+  local trn=""
+  [ $arm != P ] && trn=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | awk '/^udp2nlane_lane_transport\{/{ if ($NF==1) { match($0,/lane="[0-9]+"/); l=substr($0,RSTART+6,RLENGTH-7); match($0,/transport="[a-z]+"/); t=substr($0,RSTART+11,RLENGTH-12); printf "L%s=%s ",l,t } }')
+  echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  lane transports at the end: $trn $ctr"
   [ -n "$rx" ] && echo "   receiver: $rx"
   [ -n "$SP" ] && sudo kill $SP $CP 2>/dev/null
 }

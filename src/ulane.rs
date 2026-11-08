@@ -945,6 +945,26 @@ pub async fn run(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>, 
 
 // ------------------------------------------------------------------ client
 /// one UDP connection of a client lane: handshake over datagrams, then run. Err = it never got to run.
+/// one probe of the UDP transport (the auto fallback's way back): HELLO, wait for the server's CHAL; nothing is authenticated, no lane is taken over
+pub async fn probe(cfg: &Cfg) -> std::io::Result<()> {
+    let addr = lookup_host(&cfg.connect_udp).await?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))?;
+    let sock = UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    sock.connect(addr).await?;
+    let mut buf = vec![0u8; 2048];
+    let mut hello = vec![0u8; 40];
+    hello[0] = T_HELLO;
+    getrandom::getrandom(&mut hello[1..]).unwrap();
+    for _ in 0..3 {
+        sock.send(&hello).await?;
+        if let Ok(Ok(n)) = timeout(Duration::from_secs(1), sock.recv(&mut buf)).await {
+            if n == 1 + CH_LEN && buf[0] == T_CHAL && &buf[1..5] == MAGIC4 {
+                return Ok(());
+            }
+        }
+    }
+    Err(std::io::Error::other("no answer to HELLO (udp blocked, or not a udp2nlane server)"))
+}
+
 pub async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8; 8]) -> std::io::Result<()> {
     let addr = lookup_host(&cfg.connect_udp).await?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))?;
     let sock = UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
@@ -958,7 +978,7 @@ pub async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &
     getrandom::getrandom(&mut hello[1..]).unwrap();
     let mut challenge = [0u8; 32];
     let mut got = false;
-    for _ in 0..5 {
+    for _ in 0..(if cfg.transport == "auto" { 3 } else { 5 }) {
         sock.send(&hello).await?;
         if let Ok(Ok(n)) = timeout(Duration::from_secs(1), sock.recv(&mut buf)).await {
             if n == 1 + CH_LEN && buf[0] == T_CHAL && &buf[1..5] == MAGIC4 {

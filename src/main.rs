@@ -305,6 +305,7 @@ struct Cfg {
     transport: String,   // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
     probe_s: u64,        // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
     behind_proxy: bool,  // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
+    lanes_udp: usize,    // -lanes-udp K: with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP (default: all lanes UDP while the session is on UDP)
     lane_cap: bool,      // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     retx_cap: u64,       // -lane-retx-cap PERCENT (default 0 = no cap; 10 or 30 collapsed a stream with one bad lane because every capped frame stalls the reorder buffer, see UDPLANE 19): retransmit bytes per lane-second are capped at this share of what the lane sent in the previous second (at least 30 kB)
     gather_us: u64,      // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
@@ -382,7 +383,7 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, lane_cap: true, retx_cap: 0, gather_us: 1000, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: true, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
+    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, lanes_udp: usize::MAX, lane_cap: true, retx_cap: 0, gather_us: 1000, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: true, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
         sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
         fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
     let mut i = 0;
@@ -398,6 +399,7 @@ fn parse(args: &[String]) -> Cfg {
             "probe-s" => c.probe_s = v.parse().unwrap_or(60).max(1),
             "behind-proxy" => c.behind_proxy = v != "0",
             "lane-gso" => c.lane_gso = v != "0",
+            "lanes-udp" => c.lanes_udp = v.parse().unwrap_or(usize::MAX),
             "lane-cap" => c.lane_cap = v != "0",
             "lane-retx-cap" => c.retx_cap = v.parse().unwrap_or(0),
             "lane-gather-us" => c.gather_us = v.parse().unwrap_or(0),
@@ -2776,10 +2778,15 @@ fn step(cfg: &Cfg) -> Duration {
     Duration::from_secs(if cfg.transport == "auto" { 4 } else { 10 })
 }
 
-/// transports that have an address, lowest first: 0 tcp, 1 ws, 2 wss
+/// transport preference, best first: udp (3), then tcp (0), ws (1), wss (2). A lower rank is better.
+fn rank(level: u8) -> u8 {
+    if level == 3 { 0 } else { level + 1 }
+}
+
+/// transports that have an address, best first (udp, tcp, ws, wss)
 fn levels(cfg: &Cfg) -> Vec<u8> {
     let mut v = Vec::new();
-    for (lvl, has) in [(0u8, !cfg.connect.is_empty()), (1, !cfg.connect_ws.is_empty()), (2, !cfg.connect_wss.is_empty())] {
+    for (lvl, has) in [(3u8, !cfg.connect_udp.is_empty()), (0u8, !cfg.connect.is_empty()), (1, !cfg.connect_ws.is_empty()), (2, !cfg.connect_wss.is_empty())] {
         if has {
             v.push(lvl);
         }
@@ -2787,15 +2794,23 @@ fn levels(cfg: &Cfg) -> Vec<u8> {
     v
 }
 
-/// where a client starts: auto = the lowest; -transport X = X; unset = the highest given (the order of v0.0.33: an address for ws or wss wins over -connect)
+/// where a client starts: auto = the best one with an address (udp first); -transport X = X; unset = udp when -connect-udp is given (as since 0.0.37), else the highest of tcp/ws/wss
+/// given (the order of v0.0.33: an address for ws or wss wins over -connect)
 fn start_level(cfg: &Cfg) -> u8 {
     let lv = levels(cfg);
     match cfg.transport.as_str() {
+        "udp" => 3,
         "tcp" => 0,
         "ws" => 1,
         "wss" => 2,
         "auto" => lv.first().copied().unwrap_or(0),
-        _ => lv.last().copied().unwrap_or(0),
+        _ => {
+            if !cfg.connect_udp.is_empty() {
+                3
+            } else {
+                lv.last().copied().unwrap_or(0)
+            }
+        }
     }
 }
 
@@ -2864,7 +2879,9 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg
 
 /// one connection of a client lane: connect (tcp or ws), handshake, run until it ends. Err = it never got to run.
 async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8; 8], level: u8) -> std::io::Result<()> {
-    if !cfg.connect_udp.is_empty() {
+    // a mixed session (-lanes-udp K): the lanes from K on stay on TCP while the session is on UDP
+    let level = if level == 3 && l.idx >= cfg.lanes_udp && !cfg.connect.is_empty() { 0 } else { level };
+    if level == 3 {
         return ulane::client_lane_once(cfg, s, l, sid).await;
     }
     if level == 2 {
@@ -2934,10 +2951,10 @@ impl Fb {
 
     /// two failures within 10 s on `lvl`: the whole session moves to the next transport that has an address
     fn fall_back(&self, cfg: &Cfg, lvl: u8, lane: usize) {
-        let Some(next) = levels(cfg).into_iter().find(|&x| x > lvl) else {
+        let Some(next) = levels(cfg).into_iter().find(|&x| rank(x) > rank(lvl)) else {
             return;
         };
-        if self.level.fetch_max(next, Relaxed) >= next {
+        if self.level.fetch_update(Relaxed, Relaxed, |cur| if rank(cur) >= rank(next) { None } else { Some(next) }).is_err() {
             return; // a sibling lane got there first
         }
         let now = now_ns();
@@ -2955,6 +2972,9 @@ fn tname(level: u8) -> &'static str {
 
 /// one probe of transport `level`: connect, (TLS), upgrade, and read the server's challenge; nothing is sent after that, so no lane is taken over
 async fn probe_once(cfg: &Cfg, level: u8) -> std::io::Result<()> {
+    if level == 3 {
+        return ulane::probe(cfg).await;
+    }
     let mut ch = [0u8; CH_LEN];
     match level {
         0 => {
@@ -2997,7 +3017,7 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
         if due == 0 || now_ns() < due {
             continue;
         }
-        let Some(&better) = lv.iter().rev().find(|&&x| x < cur) else {
+        let Some(&better) = lv.iter().rev().find(|&&x| rank(x) < rank(cur)) else {
             fb.next_probe.store(0, Relaxed);
             continue;
         };
@@ -3006,7 +3026,7 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
                 eprintln!("[transport] probe of {} succeeded: lanes move back from {}", tname(better), tname(cur));
                 fb.level.store(better, Relaxed);
                 fb.up_at.store(now_ns(), Relaxed);
-                let more = lv.iter().any(|&x| x < better);
+                let more = lv.iter().any(|&x| rank(x) < rank(better));
                 fb.next_probe.store(if more { now_ns() + fb.gap_s.load(Relaxed) as i64 * 1_000_000_000 } else { 0 }, Relaxed);
                 for l in s.lanes.iter() {
                     l.kick.notify_waiters();
