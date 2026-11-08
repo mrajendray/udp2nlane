@@ -25,7 +25,7 @@ run_arm() { # loss arm
     BIN=$BN; [ $arm = R -o $arm = D ] && BIN=$BR; LB=19600; EA=127.0.0.1:18460
     local SF="-listen-udp 198.18.0.2:18390" CF="-connect-udp 198.18.0.2:18390"
     [ $arm = D ] && { SF=""; CF="-connect 198.18.0.2:18360"; }
-    sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 $SF $SXF -forward 127.0.0.1:19600 -metrics 127.0.0.1:19102 $SK 2>/dev/null & SP=$!
+    sudo ip netns exec u2nb $BIN server -listen 198.18.0.2:18360 $SF $SXF -forward 127.0.0.1:19600 -metrics 127.0.0.1:19102 $SK 2>${SRVLOG:-/dev/null} & SP=$!
     sleep 0.5
     sudo ip netns exec u2na $BIN client -listen 127.0.0.1:18460 $CF -lanes ${LANES:-4} $XF -metrics 127.0.0.1:19101 $CK 2>${CLILOG:-/dev/null} & CP=$!
     sleep 1.5
@@ -111,6 +111,7 @@ except Exception as e: print(-1, e)")
   [ $arm != P ] && trn=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | awk '/^udp2nlane_lane_transport\{/{ if ($NF==1) { match($0,/lane="[0-9]+"/); l=substr($0,RSTART+6,RLENGTH-7); match($0,/transport="[a-z]+"/); t=substr($0,RSTART+11,RLENGTH-12); printf "L%s=%s ",l,t } }')
   echo "loss $loss arm $arm streams $STREAMS: $mb Mbit  lane transports at the end: $trn $ctr"
   [ -n "$rx" ] && echo "   receiver: $rx"
+  [ -n "$SRVLOG" ] && [ -s "$SRVLOG" ] && echo "   server cap trace (session bucket Mbit per second): $(grep -a "^lane_cap" $SRVLOG | sed "s/.*bucket=\([0-9]*\)Mbit.*/\1/" | tr "\n" " ")"
   [ -n "$CLILOG" ] && [ -s "$CLILOG" ] && echo "   cap trace (session bucket Mbit per second): $(grep -a "^lane_cap" $CLILOG | sed "s/.*bucket=\([0-9]*\)Mbit.*/\1/" | tr "\n" " ")"
   [ -n "$ATTACK" ] && [ -f /tmp/attack.out ] && { sleep 1; sed "s/^/   /" /tmp/attack.out; rm -f /tmp/attack.out; }
   [ -n "$DJ" ] && kill $DJ 2>/dev/null; DJ=
