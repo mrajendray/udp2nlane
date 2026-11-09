@@ -38,3 +38,7 @@ key and handshake tests. `U2N_CAPX` (a bit mask of lane cap experiment switches,
 ## The latency bar
 
 Every loaded-ping result is judged by the tier rule of [docs/handbook/limits.md](../../docs/handbook/limits.md#the-latency-bar): the scripts print the raw idle ping B (`idle_raw=`) and the raw line loss L (`line_loss=`) beside the loaded p50/p95, and the verdict names the tier per cell (T1, T2, T3, DEGRADED). T3 or better is the release limit, T2 the goal.
+
+## The wander model in gate 4
+Gate 4 (a cellular-like wandering delay, one stream down) uses the **smooth** wander (`SMOOTH=1` with `JWANDER=N`: each direction's delay moves 1 ms every 20 ms toward a target redrawn every 100 ms inside 10..10+N ms). The older **stepped** wander (`JWANDER=N` alone: a new random delay every 100 ms) makes packets overtake inside a lane, which a real cellular path does not; plain WireGuard's own p50 then swings between 80 and 165 ms from run to run, so any gap measured against it was noise, and UDP lanes pay about 35 times the spurious loss judgements. The stepped wander stays in the gate as a report line outside the verdict ("overtaking stress": spurious count and goodput of one UDP run).
+
