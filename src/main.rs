@@ -877,7 +877,9 @@ struct Lane {
     probe_min: AtomicU32, // min raw ack rtt (us) since the last reset by the drain probe (cap rule 4 floor)
     cap_floor_us: AtomicU64,
     cap_cand_us: AtomicU64, // cap rule 4: the floor in use and the last drain-probe candidate
-    rtt_raw: AtomicU32,     // latest raw ack rtt (us), for the cap rule's jitter estimate
+    cap_slot_us: [AtomicU64; 12], // cap rule 4: the minimum raw ack rtt of each of the twelve 5 s slots, in us (0 = no sample yet); exported to read the floor's inputs
+    cap_slot_i: AtomicU64,        // the slot being filled
+    rtt_raw: AtomicU32,           // latest raw ack rtt (us), for the cap rule's jitter estimate
     cap_q_us: AtomicU64,
     cap_jit_us: AtomicU64,
     cap_thr_us: AtomicU64,
@@ -956,6 +958,8 @@ impl Lane {
             probe_min: AtomicU32::new(u32::MAX),
             cap_floor_us: AtomicU64::new(0),
             cap_cand_us: AtomicU64::new(0),
+            cap_slot_us: std::array::from_fn(|_| AtomicU64::new(0)),
+            cap_slot_i: AtomicU64::new(0),
             cap_q_us: AtomicU64::new(0),
             cap_jit_us: AtomicU64::new(0),
             cap_thr_us: AtomicU64::new(0),
@@ -1552,6 +1556,7 @@ impl Session {
                 let raw = l.rtt_min_slot.load(Relaxed);
                 if raw != u32::MAX {
                     w[i].slots[si] = w[i].slots[si].min(raw as f64 / 1000.0);
+                    l.cap_slot_us[si].store((w[i].slots[si] * 1000.0) as u64, Relaxed);
                     if (raw as f64 / 1000.0) <= w[i].fkeep + 1.0 {
                         w[i].fkeep_t = now; // a sample at or near the floor: fresh evidence
                     }
@@ -1576,6 +1581,8 @@ impl Session {
                     w[i].slot_i = (si + 1) % 12;
                     let ni = w[i].slot_i;
                     w[i].slots[ni] = f64::INFINITY;
+                    l.cap_slot_us[ni].store(0, Relaxed);
+                    l.cap_slot_i.store(ni as u64, Relaxed);
                     w[i].slot_t0 = now;
                     l.rtt_min_slot.store(u32::MAX, Relaxed);
                 }
