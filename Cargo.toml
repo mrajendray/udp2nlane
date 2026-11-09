@@ -1,6 +1,6 @@
 [package]
 name = "udp2nlane"
-version = "0.0.56"
+version = "0.0.57"
 edition = "2021"
 description = "One UDP flow (e.g. WireGuard) over N outbound lanes (UDP, TCP, WebSocket, TLS) with in-order delivery"
 license = "MIT"

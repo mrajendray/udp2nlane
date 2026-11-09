@@ -46,9 +46,11 @@ buffer stay. In the netns test through caddy the proxy hop cost +0.1 ms median; 
 
 ## UDP lane notes
 
-- Lane datagrams are at most 1450 bytes with DF set; keep the WireGuard MTU at 1380.
+- Lane datagrams are at most 1450 bytes (a fixed size; the tool does not probe the path MTU); keep the WireGuard MTU at 1380.
 - An idle UDP lane sends a keepalive every 15 s to keep NAT mappings.
-- GRO on the lane sockets (`-lane-gro 1`) and GSO towards WireGuard (`-udp-gso 1`) are on by default; GSO on the lane's own
-  sends (`-lane-gso`) is off.
+- GRO on the lane sockets (`-lane-gro 1`), GSO towards WireGuard (`-udp-gso 1`) and GSO on the lane's own sends
+  (`-lane-gso 1`, since 0.0.57) are on by default. The lane GSO falls back by itself to plain `sendmmsg` when the kernel
+  refuses it (`-lane-gso 0` switches it off). On a 2 vCPU host it is what lifts the UDP lanes from about 0.7x to the level of
+  TCP lanes.
 - The per-lane send-rate cap (`-lane-cap 1`, `-cap-rule 4`) is on by default; keep it on (with it off the router round gave
   257 against 373 Mbit).

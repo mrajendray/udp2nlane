@@ -24,7 +24,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-threads N` | 1 | worker threads; 2 above about 500 Mbit or for a busy relay |
 | `-lane-cap`, `-cap-rule` | 1, 4 | UDP lane send-rate cap; keep it on |
 | `-lane-gather-us` | 1000 | UDP lane batching window on thin traffic; 0 = off |
-| `-lane-gro`, `-udp-gso`, `-lane-gso` | 1, 1, 0 | GRO on lane sockets, GSO towards WireGuard, GSO on lane sends |
+| `-lane-gro`, `-udp-gso`, `-lane-gso` | 1, 1, 1 | GRO on lane sockets, GSO towards WireGuard, GSO on lane sends |
 | `-transport` | (from the addresses given) | `udp`, `tcp`, `ws`, `wss` or `auto` |
 | `-probe-s` | 60 | first probe-back after a fallback |
 | `-behind-proxy` | 0 | reverse-proxy mode for ws/wss |

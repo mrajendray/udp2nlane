@@ -372,7 +372,7 @@ struct Cfg {
     lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
-    lane_gso: bool, // -lane-gso 1: UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
+    lane_gso: bool, // -lane-gso 0|1 (default 1 since 0.0.57; falls back by itself when the kernel refuses): UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String, // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
     connect_udp: String, // -connect-udp HOST:PORT (client): every lane is a UDP lane
     listen_wss: String, // -listen-wss ADDR (server): lanes over WebSocket inside TLS (rustls); -tls-cert/-tls-key or a self-signed certificate next to the key file, pin printed
@@ -457,7 +457,7 @@ fn parse(args: &[String]) -> Cfg {
         lane_cap: true,
         gather_us: 1000,
         lane_gro: true,
-        lane_gso: false,
+        lane_gso: true,
         listen_udp: String::new(),
         connect_udp: String::new(),
         listen_wss: String::new(),
