@@ -9,6 +9,22 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.0.57 (2026-11-09)
+- **What:** `-lane-gso` defaults to 1 (UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message; the code falls
+  back for good when the kernel refuses it, `-lane-gso 0` switches it off). Removed: the experimental rate law 4 and
+  `-delay-target`, `-lane-retx-cap`, `-rcvlowat`, `-poll` (now a 25 ms constant), `-test-rest`, lab mask bit 32 and the
+  `retx_capped` metric. The code is formatted and clippy-clean (`-D warnings`, now a blocking CI job).
+- **Why:** on a 2 vCPU host UDP lanes carried 0.67-0.70x of TCP lanes because the receiver got one datagram per message;
+  with sender GSO it gets 8.8 and the lanes reach TCP-lane level. The removed flags had no test, no recipe and no measurement
+  that supports them.
+- **Result (netns, five gates on one build, 0.0.57 sha256 68943d1e):** guard 389 Mbit, p50 31.5 / p95 39.2 ms, 613 cuts;
+  cross traffic first run UDP 187 / 135 against TCP lanes 201 / 151 (0.93x / 0.89x, below the bar), repeat in three paired
+  rounds UDP 0.0.57 / TCP lanes 1.44 / 2.03 / 1.65 and 0.0.56 / TCP lanes 1.53 / 2.70 / 1.45; up-then-down 390 Mbit
+  31.0 / 40.5 ms; wander 15 / 40 UDP 109 / 106 Mbit against TCP lanes 114 / 112 (p50 144 / 137 ms against plain 141 / 166);
+  fault suites 18/18; 36 unit tests. 2 vCPU host: UDP 387-396 Mbit with GSO against 251-258 without (TCP lanes 383-399).
+  Open: the single flow at 130 Mbit is bimodal (p50 about 50 ms or 110-226 ms, both with and without GSO), and the latency
+  under wandering delay.
+
 ## 0.0.56 (2026-11-09)
 - **What:** the UDP lane cap restores a delay cut that did not lower the delay within its drain time (the queue was not
   ours); after two such cuts, and only with real loss on some lane, a 30 s loss-only mode stops delay cuts and ends at once
