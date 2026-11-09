@@ -1505,6 +1505,7 @@ pub async fn client_lane_once(
         s.on_epoch(epoch).await;
     }
     l.reconnects.fetch_add(1, Relaxed);
+    crate::lane_up_log(l, 3);
     let sock = Arc::new(sock);
     let u = UState::new(token).keyed(key, true);
     if let Some(p) = l.ustate.lock().unwrap().clone() {

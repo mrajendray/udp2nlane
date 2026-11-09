@@ -4252,6 +4252,7 @@ async fn client_lane_once(
         }
         l.reconnects.fetch_add(1, Relaxed);
         l.transport.store(level, Relaxed);
+        lane_up_log(l, level);
         run_lane(
             s.clone(),
             l.clone(),
@@ -4276,6 +4277,7 @@ async fn client_lane_once(
         }
         l.reconnects.fetch_add(1, Relaxed);
         l.transport.store(level, Relaxed);
+        lane_up_log(l, level);
         run_lane(s.clone(), l.clone(), r, w, fd, lport, CLI_HS as u64, None).await;
     // the client wrote its handshake
     } else {
@@ -4305,6 +4307,7 @@ async fn client_lane_once(
         }
         l.reconnects.fetch_add(1, Relaxed);
         l.transport.store(level, Relaxed);
+        lane_up_log(l, level);
         run_lane(s.clone(), l.clone(), r, w, fd, lport, up, Some(hooks)).await; // the upgrade request is outside the counter; the handshake is inside it
     }
     Ok(())
@@ -4362,6 +4365,26 @@ impl Fb {
             .store(now + gap as i64 * 1_000_000_000, Relaxed);
         eprintln!("[transport] lane {lane}: two failures on {}, the session falls back to {}; next probe of the better transport in {gap} s", tname(lvl), tname(next));
     }
+}
+
+/// the address a lane dials at a transport level (for the lane state lines)
+fn lane_addr(cfg: &Cfg, level: u8, idx: usize) -> String {
+    let lvl = if level == 3 && idx >= cfg.lanes_udp && !cfg.connect.is_empty() {
+        0
+    } else {
+        level
+    };
+    match lvl {
+        3 => cfg.connect_udp.clone(),
+        2 => cfg.connect_wss.clone(),
+        1 => cfg.connect_ws.clone(),
+        _ => cfg.connect.clone(),
+    }
+}
+
+/// a lane reached the state "up" (handshake done): one line
+pub(crate) fn lane_up_log(l: &Lane, level: u8) {
+    eprintln!("[lane] lane {}: up on {}", l.idx, tname(level));
 }
 
 fn tname(level: u8) -> &'static str {
@@ -4550,10 +4573,47 @@ async fn run_client_session(cfg: Cfg) {
         tokio::spawn(async move {
             let mut back = Duration::from_millis(300);
             let mut fails: VecDeque<Instant> = VecDeque::new();
+            let (mut attempts, mut last_log) = (0u32, Instant::now() - Duration::from_secs(60));
             loop {
                 let lvl = fb.level.load(Relaxed);
                 let t0 = Instant::now();
+                attempts += 1;
+                // one state line per lane transition, rate-limited to one dialing / failed line per 10 s per lane (the first two attempts always)
+                let quiet = attempts > 2 && last_log.elapsed() < Duration::from_secs(10);
+                if !quiet {
+                    last_log = Instant::now();
+                    eprintln!(
+                        "[lane] lane {}: dialing {} {} (attempt {})",
+                        l.idx,
+                        tname(lvl),
+                        lane_addr(&cfg, lvl, l.idx),
+                        attempts
+                    );
+                }
+                let up_before = l.reconnects.load(Relaxed);
                 let r = client_lane_once(&cfg, &s, &l, &sid, lvl).await;
+                if l.reconnects.load(Relaxed) != up_before {
+                    // the lane was up during this call: it ended now
+                    match &r {
+                        Ok(()) => eprintln!(
+                            "[lane] lane {}: down after {:.1} s on {}",
+                            l.idx,
+                            t0.elapsed().as_secs_f64(),
+                            tname(lvl)
+                        ),
+                        Err(e) => eprintln!(
+                            "[lane] lane {}: down after {:.1} s on {}: {e}",
+                            l.idx,
+                            t0.elapsed().as_secs_f64(),
+                            tname(lvl)
+                        ),
+                    }
+                    attempts = 0;
+                } else if let Err(e) = &r {
+                    if !quiet {
+                        eprintln!("[lane] lane {}: connect or handshake failed on {} {}: {e} (attempt {}, next try in {} ms)", l.idx, tname(lvl), lane_addr(&cfg, lvl, l.idx), attempts, back.as_millis());
+                    }
+                }
                 if r.is_ok() {
                     back = Duration::from_millis(300);
                 }
