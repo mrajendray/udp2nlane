@@ -40,7 +40,7 @@ run_arm() { # loss arm
   # SHAPE=100 (Mbit): a token-bucket link of that rate in BOTH directions (20 ms RTT, ~1.5 MB buffer); STEP="50,200" changes it to 50 at 1/3 of the run and back to 200 at 2/3
   if [ -n "$SHAPE" ]; then
     for p in "u2na vA" "u2nb vB"; do set -- $p
-      sudo ip netns exec $1 tc qdisc replace dev $2 root handle 1: netem delay ${DLY:-10}ms ${JITTER:+${JITTER}ms} ${SHLOSS:+loss $SHLOSS} limit 100000
+      sudo ip netns exec $1 tc qdisc replace dev $2 root handle 1: netem delay ${DLY:-10}ms ${JITTER:+${JITTER}ms} ${SHLOSS:+loss $SHLOSS} ${REORDER:+reorder ${REORDER}% 50%} limit 100000
       sudo ip netns exec $1 tc qdisc add dev $2 parent 1:1 handle 10: tbf rate $([ $1 = u2na ] && echo ${SHAPE_A:-$SHAPE} || echo ${SHAPE_B:-$SHAPE})mbit burst 64kb limit ${SHBUF:-1500}kb
     done
     if [ -n "$STEP" ]; then
@@ -57,6 +57,17 @@ run_arm() { # loss arm
   # JWANDER=8: the path delay (each way) wanders 10..10+N ms, a new random value every 100 ms (RTT moves like a cellular path without per-packet reordering)
   if [ -n "$JWANDER" ]; then
     ( while sleep 0.1; do for p in "u2na vA" "u2nb vB"; do set -- $p; sudo ip netns exec $1 tc qdisc change dev $2 root handle 1: netem delay $((10 + RANDOM % (JWANDER+1)))ms ${SHLOSS:+loss $SHLOSS} limit 100000; done; done ) > /dev/null 2>&1 &
+    DJ="$DJ $!"
+  fi
+  # BURST=MS:EVERY (needs SHAPE): the server->client direction (vB egress, the data of a download) drops everything for about MS ms every EVERY s (a burst loss on all lanes at once; tc change takes a few ms, so the window is MS plus about 5-10 ms)
+  if [ -n "$BURST" ] && [ -n "$SHAPE" ]; then
+    ( bms=${BURST%%:*}; bev=${BURST##*:}; sleep $bev
+      while true; do
+        sudo ip netns exec u2nb tc qdisc change dev vB root handle 1: netem delay ${DLY:-10}ms ${JITTER:+${JITTER}ms} loss 100% limit 100000
+        sleep $(awk "BEGIN{print $bms/1000}")
+        sudo ip netns exec u2nb tc qdisc change dev vB root handle 1: netem delay ${DLY:-10}ms ${JITTER:+${JITTER}ms} limit 100000
+        sleep $bev
+      done ) > /dev/null 2>&1 &
     DJ="$DJ $!"
   fi
   # LOSS_BA=10%: loss on the server->client direction only (the ack direction of an upload); LANE_LOSS=30: that percent of ONE lane's datagrams (by its source port) is dropped by the client's firewall
@@ -116,9 +127,9 @@ except Exception as e: print(-1, e)")
     for role in client server; do echo "   perf $role (top symbols, self time):"; sudo perf report -i /tmp/perf_$role.data --stdio --no-children 2>/dev/null | grep -v '^#' | grep -v '^$' | head -${PERF:-12} | sed 's/^/     /'; done
   fi
   local ctr=""
-  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(udp_(sendmmsg_calls|send_messages|send_datagrams|recvmmsg_calls|recv_messages|recv_datagrams)_total|redials_total|redial_parked_total|lane_cap_(kbit|cuts_total|cuts_loss_total|cuts_delay_total|grows_total)|lane_udp_(spurious_total|spurious_bytes_total|retx_frames_total|retx_aged_total|retx_giveup_total_total|lost_total|slid_total|ack_rx_total|retx_hedged_total|inflight_evicted_total|pto_total|handed_over_total))[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); sub(/udp2nlane_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
+  [ $arm != P -a $arm != D ] && ctr=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | grep -E '^udp2nlane_(skipped_total|late_total|udp_(sendmmsg_calls|send_messages|send_datagrams|recvmmsg_calls|recv_messages|recv_datagrams|send_eagain|send_short|send_err)_total|redials_total|redial_parked_total|lane_cap_(kbit|cuts_total|cuts_loss_total|cuts_delay_total|grows_total)|lane_udp_(spurious_total|spurious_bytes_total|retx_frames_total|retx_aged_total|retx_giveup_total_total|lost_total|slid_total|ack_rx_total|retx_hedged_total|inflight_evicted_total|pto_total|handed_over_total))[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_lane_udp_/,"",n); sub(/udp2nlane_/,"",n); s[n]+=$2} END{for(k in s) printf "%s=%d ",k,s[k]}')
   local rx=""
-  [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(udp_(sendmmsg_calls|send_messages|send_datagrams|recvmmsg_calls|recv_messages|recv_datagrams)_total|udp_bad_tag_total|udp_bad_cookie_total|udp_hello_total|skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
+  [ -n "$SP" ] && rx=$(sudo ip netns exec u2nb curl -s 127.0.0.1:19102/metrics 2>/dev/null | grep -E '^udp2nlane_(udp_(sendmmsg_calls|send_messages|send_datagrams|recvmmsg_calls|recv_messages|recv_datagrams|send_eagain|send_short|send_err)_total|udp_bad_tag_total|udp_bad_cookie_total|udp_hello_total|skip_notices_applied_total|skip_notices_sent_total|delivered_total|reordered_total|late_total|late_dropped_total|dup_dropped_total|skipped_total|hold_max_seconds|reorder_wait_seconds)[ {]' | awk '{n=$1; sub(/\{.*/,"",n); sub(/udp2nlane_/,"",n); printf "%s=%s ",n,$NF}')
   local trn=""
   [ $arm != P ] && trn=$(sudo ip netns exec u2na curl -s 127.0.0.1:19101/metrics 2>/dev/null | awk '/^udp2nlane_lane_transport\{/{ if ($NF==1) { match($0,/lane="[0-9]+"/); l=substr($0,RSTART+6,RLENGTH-7); match($0,/transport="[a-z]+"/); t=substr($0,RSTART+11,RLENGTH-12); printf "L%s=%s ",l,t } }')
   BV=$( f=$BR; [ "$arm" = N ] && f=$BN; t=$(grep -o 'exec [^ ]*' "$f" 2>/dev/null | cut -d' ' -f2); [ -n "$t" ] && f=$t; echo "$($f --version 2>/dev/null | head -1 | tr ' ' '_') sha=$(sha256sum "$f" 2>/dev/null | cut -c1-8)" )

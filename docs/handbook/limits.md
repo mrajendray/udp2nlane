@@ -1,6 +1,6 @@
 # Limits
 
-Known limits at 0.0.57. "Open" means there is no fix yet.
+Known limits at 0.0.58. "Open" means there is no fix yet.
 
 - **No flow fairness.** The traffic is encrypted, so the tool cannot tell flows apart. Shape inside WireGuard (CAKE or fq_codel
   on the WireGuard interface) if you need fairness.
@@ -18,6 +18,7 @@ Known limits at 0.0.57. "Open" means there is no fix yet.
 - **CPU on small hosts.** On a 2 vCPU VPS the kernel, not the tool, is the limit: UDP lanes with `-lane-gso 0` (the default until 0.0.56) carried 0.67-0.70x of TCP lanes at 480 Mbit (the receiver gets 1.0 datagram per message); with `-lane-gso 1`, now the default, 387-396 against 383-399 Mbit. The tool itself stays below half a core.
 - **CPU on small routers.** On an MT7981B the UDP lane costs about 1.7x plain WireGuard per Mbit, duplex ceiling about 250-265
   Mbit; user space is at its limit there. An in-kernel (eBPF) data path is a planned item, not built.
+- **Residual download stalls on UDP lanes.** With the tail repair (default since 0.0.58) a UDP download still shows a stall second (more than 20 skipped frames in one second) about once in 6 runs on the real line, 100-600 frames each, with the line clean; before the repair it was about once in 1.6 runs.
 - **Linux only.** `TCP_INFO` field offsets are hard-coded for 6.x/7.0 kernels.
 - **MTU.** No path MTU discovery: the UDP lane datagram size is a constant (at most 1450 bytes, `MTU` in `ulane.rs`) and the tool does not probe the path; keep the WireGuard MTU at 1380.
 - **Same version on both ends.** The wire format changed in several 0.0.x versions.
@@ -56,3 +57,11 @@ The rules are implemented in `tests/netns/latency_bar.py` (`tier()`, CLI `latenc
 Test results name the tier per cell (T1, T2, T3, DEGRADED or VOID) together with B, L and A. Measured example: a 450 Mbit shaped line with an idle raw ping of 20.1 ms
 and no loss has the bars T1 25.1, T2 30.1 and T3 35.1 ms; a loaded p50 of 31.5 ms is T3, with a p95 limit of 45.1 ms. The test scripts (`tests/netns/`) print B
 (`idle_raw=`) and L (`line_loss=`) beside every loaded ping result.
+
+### How the cross-traffic cell is judged in a release
+The cross-traffic cell (a shaped line, two competing TCP flows through the same bottleneck, 4 streams down) is judged **in paired rounds against the previous tag**,
+not against a fixed ratio. Each round runs, in the same order: the new build, TCP lanes, the previous tag's build, plain WireGuard. The cell passes when:
+- the median over three rounds of (new build / TCP lanes) is not below the previous tag's median by more than 0.05;
+- the new build's median p50 is not above plain WireGuard's, and its median p95 is not above TCP lanes';
+- the absolute ratio (UDP goodput / TCP-lane goodput, the older bar of 0.95) is **reported**, not gated: the TCP-lane arm swings between 94 and 230 Mbit from hour to hour in this cell, so a fixed ratio against it measures the swing;
+- the **tail against plain WireGuard is part of the bar** (the lane's p95 not above plain's) and is **open**: UDP lanes' p95 under cross traffic (350-414 ms) sits above plain's (272 ms) in every build measured, so the verdict line shows it as a MISS marked pre-existing, not a regression of the release being judged.

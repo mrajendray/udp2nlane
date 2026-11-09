@@ -648,7 +648,22 @@ impl UState {
         {
             let mut g = self.inflight.lock().unwrap();
             let mut lp = self.lostpn.lock().unwrap();
-            for _ in 0..2 {
+            // -lane-tail-repair (0.0.58 dev): every stored datagram older than the time threshold (srtt x 9/8 + 5 ms) is judged lost together, at most 512 per probe,
+            // so a burst that ends the traffic is repaired at once instead of two datagrams per probe; the repair() age and attempt limits and the session bucket still apply
+            let tail = crate::TAIL_REPAIR.load(Relaxed);
+            let thr = self.srtt_us.load(Relaxed) as i64 * 1000 * 9 / 8 + 5_000_000;
+            let mut n_lost = 0usize;
+            loop {
+                let more = if tail {
+                    n_lost < 2
+                        || (n_lost < 512 && g.ents.front().is_some_and(|e| now - e.sent_ns >= thr))
+                } else {
+                    n_lost < 2
+                };
+                if !more {
+                    break;
+                }
+                n_lost += 1;
                 let Some(e) = g.ents.pop_front() else { break };
                 let mut eb = 0u32;
                 for _ in 0..e.n {
@@ -730,7 +745,11 @@ impl UState {
                     Verdict::Acked => freed.push(f),
                     Verdict::Slid => {
                         self.slid.fetch_add(1, Relaxed);
-                        freed.push(f)
+                        if crate::TAIL_REPAIR.load(Relaxed) {
+                            lost.push((f, e.sent_ns)) // 0.0.58 dev: judged lost at the slide, repaired like any lost frame
+                        } else {
+                            freed.push(f)
+                        }
                     }
                     Verdict::Lost => lost.push((f, e.sent_ns)),
                     Verdict::Keep => keep_f.push(f),
@@ -739,7 +758,7 @@ impl UState {
             if v == Verdict::Keep {
                 keep_e.push(*e);
             }
-            if v == Verdict::Lost {
+            if v == Verdict::Lost || (v == Verdict::Slid && crate::TAIL_REPAIR.load(Relaxed)) {
                 lost_pn.push((e.pn, eb));
             }
         }
@@ -1257,9 +1276,16 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 Ok(k) if k > 0 => {
                     off += sizes[sent..sent + k].iter().sum::<usize>();
                     sent += k;
+                    if sent < sizes.len() {
+                        crate::TX_SHORT.fetch_add(1, Relaxed);
+                    }
                 }
-                Ok(_) => break,
+                Ok(_) => {
+                    crate::TX_ERR.fetch_add(1, Relaxed);
+                    break;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    crate::TX_EAGAIN.fetch_add(1, Relaxed);
                     if tx.sock.writable().await.is_err() {
                         break;
                     }
@@ -1276,7 +1302,10 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 {
                     gso = false; // retry the same datagrams without GSO
                 }
-                Err(_) => break,
+                Err(_) => {
+                    crate::TX_ERR.fetch_add(1, Relaxed);
+                    break;
+                }
             }
         }
         u.dg_tx.fetch_add(sizes.len() as u64, Relaxed);

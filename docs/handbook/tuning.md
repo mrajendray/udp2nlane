@@ -22,6 +22,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-hedge` | 1 | send fast-path datagrams on two lanes |
 | `-batch N` | 32 | recvmmsg/sendmmsg batch |
 | `-threads N` | 1 | worker threads; 2 above about 500 Mbit or for a busy relay |
+| `-lane-tail-repair` | 1 (since 0.0.58) | UDP lane repair of a burst that ends the traffic: a probe timeout judges every stored datagram older than the time threshold lost together, and a frame that slid out of the ack window is repaired instead of freed; 0 switches it off |
 | `-lane-cap`, `-cap-rule` | 1, 4 | UDP lane send-rate cap; keep it on |
 | `-lane-gather-us` | 1000 | UDP lane batching window on thin traffic; 0 = off |
 | `-lane-gro`, `-udp-gso`, `-lane-gso` | 1, 1, 1 | GRO on lane sockets, GSO towards WireGuard, GSO on lane sends |

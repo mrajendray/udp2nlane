@@ -9,6 +9,7 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+<<<<<<< HEAD
 ## Toward 0.1 (unreleased)
 Nothing in this section is released. It collects what separates 0.0.57 from a 0.1.0 tag; the plan and the release-notes draft
 are in `.agent/release/v0.1-draft.md`.
@@ -19,6 +20,12 @@ are in `.agent/release/v0.1-draft.md`.
   the router round on the tag build, the owner's word.
 - **Open after 0.1:** latency under wandering delay, the bimodal single flow at 130 Mbit, a UDP-police detector, FEC behind a
   flag, per-listener `-behind-proxy`.
+=======
+## 0.0.58 (2026-11-09)
+- **What:** `-lane-tail-repair` is on by default (`0` switches it off): a probe timeout judges every stored datagram older than srtt x 9/8 + 5 ms lost together (at most 512) instead of probing two, and a datagram that slid out of the 256-bit ack window unjudged is judged lost and repaired instead of freed. New counters `udp_send_eagain`, `udp_send_short`, `udp_send_err`. The test script gets `BURST=MS:EVERY`, `REORDER=PCT` and the raw-line inputs of the latency bar. **Intake unchanged** (5 ms): a 2 ms target lowers the p50 by about 2.7 ms on UDP lanes but its stall seconds are not shown to stay at the current level (pooled 14 in 28 runs against 5 in 30), so it stays an option. **Rejected:** a shorter first probe (`-lane-pto-fast`: 37 % more spurious retransmits on a wandering delay, about 90 % more under 5 % reordering, one run with 710 skipped frames) and a 120 ms bounded reorder wait as a default (more skipped frames, no p95 gain beyond the noise).
+- **Why:** the real line showed stall seconds (more than 20 skipped frames in one second) in a large share of the UDP download runs: a burst tail loss that nothing repaired in time, and frames that slid out of the ack window unjudged.
+- **Result:** pooled stall rate 0.64 -> 0.17 per run (9 stall seconds in 14 runs before, 5 in 30 after); the residual is about one stall second per 6 runs, 100-600 frames each, with the line clean. Lab burst (10 ms loss on all four lanes every 3 s): p95 about 500 -> 54 ms, 0 skipped, goodput 98.5 % of the no-burst run. Gates on build 0.0.58dev4 (same source): guard 389 Mbit T3 (p50 31.8, p95 39.6); up-then-down 389 Mbit T3; fault suites 18/18. Cross traffic: no regression against 0.0.57 in paired rounds (median ratio to TCP lanes 0.88 against 0.71); the absolute 0.95x bar rests on the TCP-lane arm's swing (94-230 Mbit) and is not met by either build in the repeat. Latency under a wandering delay is the open point (reported, not a gate).
+>>>>>>> origin/main
 
 ## 0.0.57 (2026-11-09)
 - **What:** `-lane-gso` defaults to 1 (UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message; the code falls
