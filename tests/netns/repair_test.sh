@@ -36,11 +36,12 @@ run_arm() { # loss arm
   up=0; for t in 1 2 3 4 5 6 7 8; do sudo ip netns exec u2na ping -c 2 -W 2 198.18.50.2 > /dev/null 2>&1 && { up=1; break; }; [ -z "$UDPBLOCK" ] && break; done
   [ $up = 1 ] || { echo "$loss $arm: tunnel did not come up"; return; }
   [ -n "$UDPBLOCK" ] && ( sleep $UDPBLOCK; sudo ip netns exec u2na iptables -D OUTPUT -o vA -p udp --dport 18390 -j DROP ) &
+  # SHAPE_A / SHAPE_B (Mbit) override the rate of one direction: A = vA egress (client -> server: the upload and the acks of a download), B = vB egress (the download data); e.g. SHAPE_A=58 SHAPE_B=480 for a policed uplink
   # SHAPE=100 (Mbit): a token-bucket link of that rate in BOTH directions (20 ms RTT, ~1.5 MB buffer); STEP="50,200" changes it to 50 at 1/3 of the run and back to 200 at 2/3
   if [ -n "$SHAPE" ]; then
     for p in "u2na vA" "u2nb vB"; do set -- $p
       sudo ip netns exec $1 tc qdisc replace dev $2 root handle 1: netem delay ${DLY:-10}ms ${JITTER:+${JITTER}ms} ${SHLOSS:+loss $SHLOSS} limit 100000
-      sudo ip netns exec $1 tc qdisc add dev $2 parent 1:1 handle 10: tbf rate ${SHAPE}mbit burst 64kb limit ${SHBUF:-1500}kb
+      sudo ip netns exec $1 tc qdisc add dev $2 parent 1:1 handle 10: tbf rate $([ $1 = u2na ] && echo ${SHAPE_A:-$SHAPE} || echo ${SHAPE_B:-$SHAPE})mbit burst 64kb limit ${SHBUF:-1500}kb
     done
     if [ -n "$STEP" ]; then
       lo=${STEP%%,*}; hi=${STEP##*,}
