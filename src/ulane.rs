@@ -352,6 +352,7 @@ impl UState {
             (&self.slid, &p.slid),
             (&self.ack_rx, &p.ack_rx),
             (&self.pto_total, &p.pto_total),
+            (&self.judged_dg, &p.judged_dg),
             (&self.handed_over, &p.handed_over),
         ] {
             a.store(b.load(Relaxed), Relaxed);
@@ -663,6 +664,9 @@ impl UState {
         let t0 = self.rw_t.load(Relaxed);
         if t0 == 0 {
             self.rw_t.store(now, Relaxed);
+            self.rw_judged.store(self.judged_dg.load(Relaxed), Relaxed);
+            self.rw_spur
+                .store(self.retx_spurious_judged.load(Relaxed), Relaxed);
             return;
         }
         if now - t0 < 250_000_000 {
