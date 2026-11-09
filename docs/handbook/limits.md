@@ -1,15 +1,14 @@
 # Limits
 
-Known limits at 0.0.58. "Open" means there is no fix yet.
+Known limits at 0.0.59. "Open" means there is no fix yet.
 
 - **No flow fairness.** The traffic is encrypted, so the tool cannot tell flows apart. Shape inside WireGuard (CAKE or fq_codel
   on the WireGuard interface) if you need fairness.
 - **UDP-policed paths.** A path that polices UDP upload holds UDP lanes to the police rate (measured: about 58 Mbit where TCP lanes
-  got 464-475), and the tool does not detect it; `-transport auto` only falls back on failed connects. Use TCP lanes there. A
+  got 457-475), and the tool does not detect it; `-transport auto` only falls back on failed connects. Use TCP lanes there. A
   detector for a rate-flat upstream is open.
 - **Reordering above about 5 %** is read as loss on UDP lanes (10 %: 58 Mbit, 25 %: 17 Mbit in netns). Open.
-- **A standing queue shared with other flows.** With cross traffic through the same bottleneck, 0.0.56 brought UDP lanes to
-  203 / 181 Mbit against 110 / 133 for TCP lanes in netns, but latency under wandering delay is still open.
+- **Cross traffic and wandering delay.** Through a bottleneck shared with other flows the shipped UDP lane's p95 is above plain WireGuard's (350-414 ms against 272 ms in netns, a pre-existing MISS of the tail bar, measured on every build) and its share has two states (see "Two states under cross traffic"). Under wandering delay the open question is goodput, not latency: the held-cut state draws 44-77 % of TCP lanes in the lab (0.0.58: 0.75 and 0.44, 0.0.59: 0.63 and 0.77), the real line drew the released state; the latency against plain WireGuard is T1. Open.
 - **TCP lane black hole:** a black-holed TCP lane costs its in-flight bytes (about 1.5 MB at the tested rate); they are replayed
   after the 5 s detection, later than the reorder wait, so they count as loss. A re-dial costs a few hundred packets
   (0.015 %) even with `-lossless`. Open. UDP lanes repair instead.

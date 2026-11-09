@@ -66,7 +66,7 @@ real internet paths. Tables: [real link](../.agent/measurements/real-link.md), [
   the loaded median in the lab (netns section 5d-i), and UDP lanes ran 2 ms above TCP lanes at the loaded p50 on a real line
   (real link, section 20).
 - **A path that polices UDP to a low rate.** UDP lanes stay at the police rate (about 58 Mbit upload on one such path, where
-  TCP lanes got 464-475; real link, section 5d-iii). Use TCP lanes there.
+  TCP lanes got 457-475; real link, section 5d-iii). Use TCP lanes there.
 - **You need IPv6 lanes or lanes that follow an address change today.** UDP lanes are IPv4 only, and lane migration is designed
   but not built.
 - **You cannot run a user-space process on both ends.**
