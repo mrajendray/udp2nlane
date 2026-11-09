@@ -71,8 +71,10 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
 - **What:** lane cap rule 4 (default): a jitter-robust delay signal (3 windows above max(5 ms, 2 x jitter)), a mute after a cut
   takes effect, floor 0.5 x delivery rate, growth bounded to 1.1 x delivery rate; queue, jitter, threshold and bandwidth
   estimate metrics.
-- **Result (netns):** tbf 395 Mbit at p50 34 ms; wandering delay 241 Mbit where rule 2 gave 35. On an aarch64 router over 5G
-  the 8-stream download matched plain WireGuard in the same minutes (373 against 368-378 Mbit).
+- **Result (netns):** tbf 395 Mbit at p50 34 ms; wandering delay 241 Mbit where rule 2 gave 35. A router reading taken with
+  this build (8-stream download 373 Mbit against plain WireGuard 368-378) was later found void: the lane counters were zero,
+  WireGuard had roamed to the direct path, so it measured plain WireGuard. The valid router numbers (0.0.58) are in
+  docs/handbook/limits.md: the lane carries about 200 Mbit on 8 streams on that router.
 
 ## 0.0.52 (2026-11-08)
 - **What:** UDP lane security: a stateless cookie (SipHash) as the challenge, an ephemeral X25519 exchange bound into the

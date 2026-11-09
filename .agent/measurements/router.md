@@ -118,7 +118,8 @@ far side had roamed to the router's direct path (the same defect that voided the
 pre-flight and the direct path dropped (round 202, 0.0.58 and the 0.0.53 build side by side): 8 streams down 177-220 Mbit against plain 321-371, the
 router 84-91 % busy in every arm (plain too), the lane at 0.41-0.47 % busy per Mbit against plain 0.24-0.26 (1.7-1.9x), udp2nlane itself 32-33 % of one
 of two cores. The 0.0.53 build gives 197 Mbit in the same round, so there is no regression between 0.0.53 and 0.0.58: the ceiling of the lane on this
-router is about 200-225 Mbit on 8 streams (CPU). No valid lane read of this router has reached 300 Mbit on 8 streams.
+router is about 200-225 Mbit on 8 streams (CPU). No valid lane read of this router has reached 300 Mbit on 8 streams. The "cap OFF 257" of this round
+is void with it.
 
 **Why a cap on the router (round 202):** with the cap off the same lane carries 220 Mbit at loaded p50 121 ms / p95 181 ms; with the cap on 194 Mbit at p50 58 /
 p95 97 ms (plain 44 / 59). The router is CPU-bound, so the cap gives up about 12 % of the rate and removes about 60 ms of queue. The cap is the latency control
@@ -133,3 +134,20 @@ The tool has ONE busy thread (the single tokio worker); the main thread does not
 | lane duplex (200 + 30 asked) | 47 down / 31 up (the line was poor in this minute) | 51.6 % | 139 / 241 | **37 %** | 29.2 % of a core |
 | lane up-only 30 | 0 / 30 | 29.8 % | 89 / 146 | **38 %** | 18.1 % of a core |
 Reading: about **62 % of the tool's time is kernel (sendmmsg/recvmmsg: skb allocation, UDP, copies)** and 38 % is user space. By the rule of section 0 (stime > 60 %) the 8 us target is **not reachable by restructuring alone**: with the 0.0.44 figures (16.2 us duplex, 27.9 us up-only), the user part is about 6.0 us (duplex) and 10.6 us (up-only); halving it saves about 3 us and 5 us: **about 13 us duplex and 22 us up-only**. Anything beyond that must cut the kernel part: fewer, larger syscalls (the gather and GSO/GRO already do this; a larger gather target on the lane side, 16 datagrams per message), or a different data path (eBPF/AF_XDP: tier 2; hardware: tier 3). Caveat: the line gave only 47 Mbit down in this minute; per-datagram user/kernel proportions are per packet and should hold, but the figures above are for the low-rate regime (batches of ~3).
+
+## Rounds with no valid lane read (2026-11-09): the lane arms measured plain WireGuard
+The router rounds 80 (0.0.55), 110 and the lean round of the evening (0.0.58) show lane arms whose numbers are plain WireGuard's: the server had no session (`sessions_in_map=0`), the router client reported `delivered=0`, `lane_share L0=- L1=-`. They are void; no valid router lane read exists since the lab server moved to a VPS. A zero-data diagnosis with the 0.0.59 development builds (client alone for 10 s against a clean server) shows the path is not the problem: both lanes dial and come up (`up on udp`), the server holds one session with two lanes up, the router's public address is seen on the lane port, no bad tag or cookie. Two causes fit the void rounds. (1) The server-side WireGuard peer's endpoint after the lane connection was the router's public address, not the loopback forward: unless an uplink packet arrives through the lane first, the downlink goes straight to the router and never touches the tool (the lane arm then reads as plain WireGuard). (2) The round script's server could fail to start silently (`-metrics 127.0.0.1:9101: Address already in use`) while an earlier server wrote the same log file, so the server log showed no session while the router connected elsewhere. Fixes in the lab script: direct WireGuard on the plain port is dropped on the server for the lane arms, the server's metrics port moved, and a pre-flight demands a lane up on the server and frames delivered on the router before any data is sent. Client side: the client now logs every lane state change (0.0.59), so a lane that cannot connect says why.
+
+## 23. Round 202: 8-stream download, the discriminating round (2026-11-10, pre-flight passed, direct path dropped, key fingerprints matched)
+Router 2 cores, 8 streams down, one cell per arm, plain controls before and after. Server-side switches (the sender of a download is the far server).
+| arm | Mbit | p50 / p95 ms | whole-router busy median | udp2nlane (% of one core) | spurious share of retransmits |
+|---|---|---|---|---|---|
+| plain 1 | 371 | 44.4 / 59.2 | 90 % | - | - |
+| 0.0.58, `-lane-gso 0` | 194 | 58.2 / 96.9 | 86 % | 32 | 23 % of 17,988 |
+| 0.0.58, `-lane-cap 0` | 220 | 121.5 / 180.6 | 91 % | 33 | 34 % of 111,604 |
+| 0.0.58, `-lane-tail-repair 0` | 177 | 52.2 / 127.4 | 84 % | 33 | 70 % of 220 |
+| 0.0.53 build | 197 | 62.8 / 154.2 | 86 % | 32 | 0 % of 859 |
+| plain 2 | 321 | 40.3 / 54.2 | 84 % | - | - |
+Reading: the 0.0.53 build equals the 0.0.58 arms (no regression); the router is CPU-bound in every arm; the cap keeps the latency (cap off: p50 121 ms at 220 Mbit);
+the caps in force sit above the delivered rate (sum 263-330 Mbit); floors of 23-25 ms against an idle ack RTT of 26-28 ms and a full-size ping of 30 ms.
+The tail repair makes spurious retransmits on this path (23-34 % of 18k-112k): CPU and bucket burnt on a saturated router (a reorder-aware threshold is a 0.0.59 flag).

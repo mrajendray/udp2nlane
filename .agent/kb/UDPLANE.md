@@ -289,7 +289,8 @@ far side had roamed to the router's direct path (the same defect that voided the
 pre-flight and the direct path dropped (round 202, 0.0.58 and the 0.0.53 build side by side): 8 streams down 177-220 Mbit against plain 321-371, the
 router 84-91 % busy in every arm (plain too), the lane at 0.41-0.47 % busy per Mbit against plain 0.24-0.26 (1.7-1.9x), udp2nlane itself 32-33 % of one
 of two cores. The 0.0.53 build gives 197 Mbit in the same round, so there is no regression between 0.0.53 and 0.0.58: the ceiling of the lane on this
-router is about 200-225 Mbit on 8 streams (CPU). No valid lane read of this router has reached 300 Mbit on 8 streams.
+router is about 200-225 Mbit on 8 streams (CPU). No valid lane read of this router has reached 300 Mbit on 8 streams. The "cap OFF 257" of this round
+is void with it.
 
 **Why a cap on the router (round 202):** with the cap off the same lane carries 220 Mbit at loaded p50 121 ms / p95 181 ms; with the cap on 194 Mbit at p50 58 /
 p95 97 ms (plain 44 / 59). The router is CPU-bound, so the cap gives up about 12 % of the rate and removes about 60 ms of queue. The cap is the latency control
@@ -469,3 +470,5 @@ Held-cut: the caps stay near the line's rate, the delay sits below plain's and t
 
 **State frequency (kept counting with every gate run; held-cut = the caps stay near the line, released = the caps at their ceiling).** Smooth wander 40: held-cut 2 of 4 (53 Mbit job 167, 49 Mbit job 169), released 2 of 4 (113 and 110 Mbit job 167). Smooth wander 15: held-cut 1 of 1 (86 Mbit, p50 40.3 ms, job 169). Stepped wander 40 (state read by goodput and delay where no cap trace was kept): held-cut 4 of 6 (66 Mbit job 164; 104, 76, 84 Mbit job 167 by cap sum), released 2 of 6 (108 Mbit job 156, 100 Mbit job 168, both read by goodput and delay; cap off is always released: 102-106 Mbit). Stepped wander 15: 112, 109, 106 Mbit at p50 175, 162, 60 ms (jobs 164, 156, 168; no state read). Add a line here for every wander gate run.
 
+
+**Late-peak read of 0.0.58 on the real line (job 178, 2026-11-09 21:39-21:54, the evening still loaded; tag build 45f736b6, site-a to vps-a, 8 streams down, 3 x 15 s per arm and one 120 s run, B 19.6-21.1 ms, line loss 0-0.4 %).** TCP lanes (two arms, 8 runs): 421-455 Mbit, p50 32.6-35.9 ms, p95 55.3-88.7 ms. UDP lanes (4 runs: 448 / 444 / 424 Mbit in 15 s cells, 430 Mbit in the 120 s run): p50 34.4 / 34.8 / 31.0 / 36.2 ms, p95 73.1 / 66.3 / 62.4 / 59.6 ms. **UDP/TCP goodput 1.00** (0.0.56 at the proper peak of the same day: 0.88). Stall seconds in the whole run: 1 (398 skipped frames), in a TCP-lane run with a lane re-dial; none in the UDP runs. Tiers (absolute bars, no plain arm so no escape): every cell DEGRADED, by the tail: the p50 sits at B + 11..16 ms (31.0-36.2 against a T3 bar of about 35.5), the p95 at B + 35..68 ms against a tail limit of about 45.5. TCP lanes and UDP lanes read the same on this line under load; the line's loaded tail, not the lane type, is what the bar sees.
