@@ -25,7 +25,8 @@ A TCP lane has the kernel's congestion control. A UDP lane would fill the bottle
 | tbf 100 Mbit | loaded ping 29 ms with the cap, 161 ms without (0.0.47) |
 | 450 Mbit tbf, 8 streams, 180 s download | 388 Mbit, p50 31.1 / p95 38.3 ms, flat; the rule before 0.0.55 drifted to 67.9 / 113.0 |
 | cross traffic (0.0.56 build) | UDP lanes 203 / 181 Mbit against TCP lanes 110 / 133 |
-| aarch64 router over a mobile line (0.0.53) | 8-stream download 373 Mbit, plain WireGuard 368-378 in the same minutes; cap off gave 257 |
+| aarch64 router over a mobile line (0.0.58) | 8 streams: 194 Mbit at a loaded p50 of 58 ms with the cap, 220 Mbit at 121 ms without; plain WireGuard 321-371 Mbit (the router's CPU is the limit) |
 
-Keep the cap on. A standing queue built by other flows through the same bottleneck is still the weak case (see
+Keep the cap on: on the router it halves the loaded ping for about a tenth less goodput. (An earlier router reading of
+373 Mbit with the cap is void: it measured plain WireGuard, the lane counters were zero.) A standing queue built by other flows through the same bottleneck is still the weak case (see
 [limits](limits.md)). The full chain of findings is in `.agent/kb/UDPLANE.md` sections 22 and 23.

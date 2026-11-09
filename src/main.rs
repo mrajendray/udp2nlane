@@ -372,6 +372,7 @@ struct Cfg {
     lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
+    lane_reorder_adapt: bool, // -lane-reorder-adapt 1 (0.0.59): while more than 20 % of the datagrams a lane judged lost turn out to have arrived (spurious), its time threshold grows by srtt/4 per window (up to +1 x srtt) and its packet threshold doubles (up to +192); both decay by half in a quiet window
     lane_tail_repair: bool, // -lane-tail-repair 0|1 (default 1 since 0.0.58, 0 switches it off): a probe timeout judges every stored datagram older than srtt x 9/8 + 5 ms lost together (at most 512), and a datagram that slid out of the 256-bit ack window unjudged is judged lost and repaired instead of freed
     lane_gso: bool, // -lane-gso 0|1 (default 1 since 0.0.57; falls back by itself when the kernel refuses): UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String, // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
@@ -417,6 +418,9 @@ struct Cfg {
     udp_wait_auto: bool, // -udp-wait-auto 1 (default 0): when every live lane is UDP the reorder wait is clamp(6 x largest lane RTT, 120..500 ms) instead of the 500 ms floor that covers TCP lanes' ProbeRTT stalls; UDP lanes have none, and repair needs only ~2.5 RTT
     rtt_auto: bool, // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 500..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
     wait_set: bool,
+    intake_set: bool, // -intake-delay was given: the lane-type default (TCP/WS lanes 2 ms, UDP lanes 5 ms) does not apply
+    lane_redial_wait: bool, // -lane-redial-wait 0|1 (default 1 since 0.0.59): when a lane ends, the reorder wait for the gaps that exist at that moment is doubled once
+    lane_redial_floor: bool, // -lane-redial-floor 0|1 (default 1 since 0.0.59; also narrows the park strike window to 120 s): the re-dial rule's median term is at least the session's recent loss floor and 0.5 %
     weight: usize, // -lane-weight K (v0.0.21): pick() adds K x (lane retransmitted share over 3 s relative to the median of the others, capped at 20) frames to a lane's queue depth; 0 = off
     hold: usize, // -hold SLOTS: reorder window in packets (0 = grows with the measured packet rate, 0.5 s worth, 8192..65536)
     lane_rest: bool, // -lane-rest 1: track each lane's BBR min-RTT timer (TCP_CC_INFO) and rest the lane across its expiry, one lane at a time
@@ -458,6 +462,7 @@ fn parse(args: &[String]) -> Cfg {
         lane_cap: true,
         gather_us: 1000,
         lane_gro: true,
+        lane_reorder_adapt: false,
         lane_tail_repair: true,
         lane_gso: true,
         listen_udp: String::new(),
@@ -500,6 +505,9 @@ fn parse(args: &[String]) -> Cfg {
         udp_wait_auto: false,
         rtt_auto: true,
         wait_set: false,
+        intake_set: false,
+        lane_redial_wait: true,
+        lane_redial_floor: true,
         weight: 16,
         hold: 0,
         redial: true,
@@ -529,6 +537,7 @@ fn parse(args: &[String]) -> Cfg {
             "behind-proxy" => c.behind_proxy = v != "0",
             "lane-gso" => c.lane_gso = v != "0",
             "lane-tail-repair" => c.lane_tail_repair = v == "1",
+            "lane-reorder-adapt" => c.lane_reorder_adapt = v == "1",
             "cap-rule" => c.cap_rule = v.parse().unwrap_or(4),
             "lanes-udp" => c.lanes_udp = v.parse().unwrap_or(usize::MAX),
             "lane-cap" => c.lane_cap = v != "0",
@@ -603,7 +612,12 @@ fn parse(args: &[String]) -> Cfg {
             "hedge" => c.hedge = v == "1",
             "test-drop-every" => c.testdrop = v.parse().unwrap_or(0),
             "pacing-total" => c.pacing = v.parse().unwrap_or(0),
-            "intake-delay" => c.intake = dur(&v),
+            "intake-delay" => {
+                c.intake = dur(&v);
+                c.intake_set = true;
+            }
+            "lane-redial-wait" => c.lane_redial_wait = v == "1",
+            "lane-redial-floor" => c.lane_redial_floor = v == "1",
             "rate-auto" => {
                 let p: Vec<u64> = v.split(':').filter_map(|x| x.parse().ok()).collect();
                 if p.len() == 2 && p[0] > 0 && p[1] >= p[0] {
@@ -645,6 +659,9 @@ fn parse(args: &[String]) -> Cfg {
     if std::env::var_os("U2N_TEST_WS").is_some() && c.connect_ws.is_empty() && !c.connect.is_empty()
     {
         c.connect_ws = std::mem::take(&mut c.connect); // test hook, see run_server
+    }
+    if !c.intake_set && c.connect_udp.is_empty() && c.listen_udp.is_empty() {
+        c.intake = Duration::from_millis(2); // TCP / WebSocket lanes: 2 ms (real-line 12-round read, 0.0.58: p50 -2.7 ms, goodput -0.7 %); UDP lanes keep 5 ms (stall seconds at 2 ms)
     }
     if c.behind_proxy {
         // the lane socket ends at a reverse proxy: everything that reads or steers the path through it is off; the bucket (-rate-total) and the intake queue act before the proxy.
@@ -863,7 +880,9 @@ struct Lane {
     probe_min: AtomicU32, // min raw ack rtt (us) since the last reset by the drain probe (cap rule 4 floor)
     cap_floor_us: AtomicU64,
     cap_cand_us: AtomicU64, // cap rule 4: the floor in use and the last drain-probe candidate
-    rtt_raw: AtomicU32,     // latest raw ack rtt (us), for the cap rule's jitter estimate
+    cap_slot_us: [AtomicU64; 12], // cap rule 4: the minimum raw ack rtt of each of the twelve 5 s slots, in us (0 = no sample yet); exported to read the floor's inputs
+    cap_slot_i: AtomicU64,        // the slot being filled
+    rtt_raw: AtomicU32,           // latest raw ack rtt (us), for the cap rule's jitter estimate
     cap_q_us: AtomicU64,
     cap_jit_us: AtomicU64,
     cap_thr_us: AtomicU64,
@@ -942,6 +961,8 @@ impl Lane {
             probe_min: AtomicU32::new(u32::MAX),
             cap_floor_us: AtomicU64::new(0),
             cap_cand_us: AtomicU64::new(0),
+            cap_slot_us: std::array::from_fn(|_| AtomicU64::new(0)),
+            cap_slot_i: AtomicU64::new(0),
             cap_q_us: AtomicU64::new(0),
             cap_jit_us: AtomicU64::new(0),
             cap_thr_us: AtomicU64::new(0),
@@ -1085,7 +1106,8 @@ struct Reorder {
     slots: Vec<Option<Vec<u8>>>,
     held: usize,
     oldest: Instant,
-    at: Vec<Instant>,   // arrival time per slot
+    at: Vec<Instant>,           // arrival time per slot
+    ext_until: Option<Instant>, // -lane-redial-wait: a gap whose oldest held frame arrived before this instant waits twice as long
     pool: Vec<Vec<u8>>, // recycled payload buffers (no allocation per received packet in steady state)
 }
 
@@ -1105,7 +1127,8 @@ struct Session {
     cap_drains: AtomicU64, // cap rule 4: drain probes run (bucket at half the delivered rate for 2 x queue + 2 x srtt)
     late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
     skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
-    skip_sent: AtomicU64,    // sequence numbers announced to the peer
+    lane_end_n: AtomicU64, // lanes that ended (bumped in requeue when -lane-redial-wait is on): the reorder task extends the wait once per change
+    skip_sent: AtomicU64,  // sequence numbers announced to the peer
     retx_meta: Mutex<HashMap<u32, (i64, u8)>>, // UDP lane repair: session seq -> (first send time ns, attempts) of frames that were retransmitted
     room: Arc<Notify>,
     hold_hist: Vec<AtomicU64>, // delivered packets that waited in the reorder buffer, by wait: <1,<2,<5,<10,<20,<50,<100,<200,<500 ms, >=500 ms
@@ -1206,6 +1229,7 @@ impl Session {
                 AtomicU64::new(0),
             ],
             skip_applied: AtomicU64::new(0),
+            lane_end_n: AtomicU64::new(0),
             skip_sent: AtomicU64::new(0),
             retx_meta: Mutex::new(HashMap::new()),
             room: room.clone(),
@@ -1534,6 +1558,7 @@ impl Session {
                 let raw = l.rtt_min_slot.load(Relaxed);
                 if raw != u32::MAX {
                     w[i].slots[si] = w[i].slots[si].min(raw as f64 / 1000.0);
+                    l.cap_slot_us[si].store((w[i].slots[si] * 1000.0) as u64, Relaxed);
                     if (raw as f64 / 1000.0) <= w[i].fkeep + 1.0 {
                         w[i].fkeep_t = now; // a sample at or near the floor: fresh evidence
                     }
@@ -1558,6 +1583,8 @@ impl Session {
                     w[i].slot_i = (si + 1) % 12;
                     let ni = w[i].slot_i;
                     w[i].slots[ni] = f64::INFINITY;
+                    l.cap_slot_us[ni].store(0, Relaxed);
+                    l.cap_slot_i.store(ni as u64, Relaxed);
                     w[i].slot_t0 = now;
                     l.rtt_min_slot.store(u32::MAX, Relaxed);
                 }
@@ -2017,6 +2044,7 @@ impl Session {
         let mut strikes = vec![0u32; n];
         let mut last_redial = vec![0i64; n];
         let mut minute: VecDeque<i64> = VecDeque::new();
+        let mut floor_hist: VecDeque<f64> = VecDeque::new(); // -lane-redial-floor: the mean share of the lanes, one value per second, 60 s
         let mut hist5: Vec<VecDeque<i64>> = vec![VecDeque::new(); n]; // per lane: the times of its re-dials in the last 5 minutes
         loop {
             sleep(Duration::from_secs(1)).await;
@@ -2036,6 +2064,23 @@ impl Session {
                     retxb[i] = rb;
                 }
             }
+            let floor = if self.cfg.lane_redial_floor {
+                let v: Vec<f64> = share.iter().flatten().copied().collect();
+                if !v.is_empty() {
+                    floor_hist.push_back(v.iter().sum::<f64>() / v.len() as f64);
+                    if floor_hist.len() > 60 {
+                        floor_hist.pop_front();
+                    }
+                }
+                let m = if floor_hist.is_empty() {
+                    0.0
+                } else {
+                    floor_hist.iter().sum::<f64>() / floor_hist.len() as f64
+                };
+                m.max(0.5)
+            } else {
+                0.0
+            };
             let mut weak: Option<(usize, f64, f64)> = None;
             for i in 0..n {
                 let Some(sh) = share[i] else {
@@ -2058,6 +2103,7 @@ impl Session {
                     let (q, t) = (l.cap_q_us.load(Relaxed), l.cap_thr_us.load(Relaxed));
                     t > 0 && q > t
                 };
+                let med = med.max(floor); // -lane-redial-floor: a lane must be clearly worse than the line, not only than a median of zero
                 if sh > 1.0 && sh > 3.0 * med && retxb[i] >= MIN_RETX_BYTES && !queued {
                     strikes[i] += 1;
                     if strikes[i] >= 2 && weak.map(|w| sh > w.1).unwrap_or(true) {
@@ -2124,9 +2170,15 @@ impl Session {
                     hist[i].clear();
                     // a lane that is re-dialed 3 times within 5 minutes and still qualifies as weak is the path, not the slot: park it for 10 minutes (the weight rule keeps working)
                     hist5[i].push_back(now);
+                    // -lane-redial-floor: re-dials more than 120 s apart had a healthy stretch between them (a bad lane is re-dialed again within seconds), so they do not add up to a park
+                    let strike_window: i64 = if self.cfg.lane_redial_floor {
+                        120_000_000_000
+                    } else {
+                        300_000_000_000
+                    };
                     while hist5[i]
                         .front()
-                        .map(|&t| now - t > 300_000_000_000)
+                        .map(|&t| now - t > strike_window)
                         .unwrap_or(false)
                     {
                         hist5[i].pop_front();
@@ -2672,6 +2724,9 @@ impl Session {
     /// so the receiver would otherwise wait for them until the reorder timeout)
     async fn requeue(&self, l: &Lane) {
         l.alive.store(false, Relaxed); // first: nothing new is queued here from now on (run_lane sets it again for a new connection)
+        if self.cfg.lane_redial_wait {
+            self.lane_end_n.fetch_add(1, Relaxed);
+        }
         let mut frames: Vec<Vec<u8>> = std::mem::take(&mut *l.pending.lock().unwrap());
         {
             let mut g = l.rxs.lock().await;
@@ -2684,6 +2739,15 @@ impl Session {
         }
         // lossless: frames written to the dead connection that were never acknowledged go first (the kernel may have lost them)
         let unacked: Vec<Vec<u8>> = l.ring.lock().unwrap().drain(..).map(|(_, f)| f).collect();
+        if !unacked.is_empty() || !frames.is_empty() {
+            let qd: Vec<String> = self
+                .lanes
+                .iter()
+                .filter(|o| o.idx != l.idx && o.alive.load(Relaxed))
+                .map(|o| format!("{}:{}", o.idx, o.qlen.load(Relaxed)))
+                .collect();
+            eprintln!("[lane] lane {}: ended, moving {} queued and {} unacked (lossless ring) frames to the other lanes (their queue depths {})", l.idx, frames.len(), unacked.len(), qd.join(" "));
+        }
         for fr in unacked {
             match self.pick(Some(l.idx), true) {
                 Some(o) => Self::enqueue(o, fr, true),
@@ -3210,6 +3274,7 @@ impl Session {
         rb.next = self.cfg.seq_start;
         let (mut pk, mut pk_t) = (0u64, Instant::now());
         let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut seen_ends = 0u64;
         let mut tick = tokio::time::interval(Duration::from_millis(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -3234,6 +3299,11 @@ impl Session {
                         pk = 0;
                         pk_t = Instant::now();
                     }
+                    let ends = self.lane_end_n.load(Relaxed);
+                    if ends != seen_ends {
+                        seen_ends = ends;
+                        rb.ext_until = Some(Instant::now() + Duration::from_nanos(self.wait_ns.load(Relaxed)) * 3);
+                    }
                     self.expire(&mut rb, &mut out);
                     self.drain_out(&mut out, &mut rb.pool);
                 }
@@ -3244,8 +3314,23 @@ impl Session {
 
     /// skip every gap whose wait has run out, in one pass (not one gap per tick)
     fn expire(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>) {
-        let wait = Duration::from_nanos(self.wait_ns.load(Relaxed));
-        while rb.held > 0 && rb.oldest.elapsed() > wait {
+        let base = Duration::from_nanos(self.wait_ns.load(Relaxed));
+        loop {
+            let mut wait = base;
+            if let Some(u) = rb.ext_until {
+                // -lane-redial-wait: a lane ended; the frames it carried are handed over to the other lanes and may arrive late, so a gap that
+                // opened before the window closes (the lane end plus three waits; the gap often opens AFTER the lane end, when the frames
+                // in flight on the dead connection are found missing) waits twice as long (once)
+                if rb.oldest <= u {
+                    wait = base * 2;
+                }
+                if Instant::now() > u + base * 2 {
+                    rb.ext_until = None;
+                }
+            }
+            if !(rb.held > 0 && rb.oldest.elapsed() > wait) {
+                break;
+            }
             let before = rb.next;
             self.skip(rb, out);
             if rb.next == before {
@@ -3436,6 +3521,7 @@ fn new_reorder_n(n: usize) -> Reorder {
         held: 0,
         oldest: now0,
         at: vec![now0; n],
+        ext_until: None,
         pool: Vec::new(),
     }
 }
@@ -3468,6 +3554,7 @@ pub static TX_CALLS: AtomicU64 = AtomicU64::new(0); // sendmmsg calls of the UDP
 pub static TX_EAGAIN: AtomicU64 = AtomicU64::new(0); // sendmmsg answers WouldBlock: the writer waits for the socket and retries the tail
 pub static TX_SHORT: AtomicU64 = AtomicU64::new(0); // sendmmsg took fewer messages than offered: the writer retries the tail
 pub static TX_ERR: AtomicU64 = AtomicU64::new(0); // sendmmsg failed with another error (or took none): the rest of the batch is dropped
+pub static REORDER_ADAPT: AtomicBool = AtomicBool::new(false); // -lane-reorder-adapt 1 (0.0.59)
 pub static TAIL_REPAIR: AtomicBool = AtomicBool::new(false); // -lane-tail-repair 1 (0.0.58): a datagram that slid out of the ack window unjudged is judged lost and repaired
 pub static TX_MSGS: AtomicU64 = AtomicU64::new(0); // messages in them (a UDP_SEGMENT run is one)
 pub static TX_DGRAMS: AtomicU64 = AtomicU64::new(0); // datagrams in them
@@ -4252,6 +4339,7 @@ async fn client_lane_once(
         }
         l.reconnects.fetch_add(1, Relaxed);
         l.transport.store(level, Relaxed);
+        lane_up_log(l, level);
         run_lane(
             s.clone(),
             l.clone(),
@@ -4276,6 +4364,7 @@ async fn client_lane_once(
         }
         l.reconnects.fetch_add(1, Relaxed);
         l.transport.store(level, Relaxed);
+        lane_up_log(l, level);
         run_lane(s.clone(), l.clone(), r, w, fd, lport, CLI_HS as u64, None).await;
     // the client wrote its handshake
     } else {
@@ -4305,6 +4394,7 @@ async fn client_lane_once(
         }
         l.reconnects.fetch_add(1, Relaxed);
         l.transport.store(level, Relaxed);
+        lane_up_log(l, level);
         run_lane(s.clone(), l.clone(), r, w, fd, lport, up, Some(hooks)).await; // the upgrade request is outside the counter; the handshake is inside it
     }
     Ok(())
@@ -4362,6 +4452,26 @@ impl Fb {
             .store(now + gap as i64 * 1_000_000_000, Relaxed);
         eprintln!("[transport] lane {lane}: two failures on {}, the session falls back to {}; next probe of the better transport in {gap} s", tname(lvl), tname(next));
     }
+}
+
+/// the address a lane dials at a transport level (for the lane state lines)
+fn lane_addr(cfg: &Cfg, level: u8, idx: usize) -> String {
+    let lvl = if level == 3 && idx >= cfg.lanes_udp && !cfg.connect.is_empty() {
+        0
+    } else {
+        level
+    };
+    match lvl {
+        3 => cfg.connect_udp.clone(),
+        2 => cfg.connect_wss.clone(),
+        1 => cfg.connect_ws.clone(),
+        _ => cfg.connect.clone(),
+    }
+}
+
+/// a lane reached the state "up" (handshake done): one line
+pub(crate) fn lane_up_log(l: &Lane, level: u8) {
+    eprintln!("[lane] lane {}: up on {}", l.idx, tname(level));
 }
 
 fn tname(level: u8) -> &'static str {
@@ -4550,10 +4660,47 @@ async fn run_client_session(cfg: Cfg) {
         tokio::spawn(async move {
             let mut back = Duration::from_millis(300);
             let mut fails: VecDeque<Instant> = VecDeque::new();
+            let (mut attempts, mut last_log) = (0u32, Instant::now() - Duration::from_secs(60));
             loop {
                 let lvl = fb.level.load(Relaxed);
                 let t0 = Instant::now();
+                attempts += 1;
+                // one state line per lane transition, rate-limited to one dialing / failed line per 10 s per lane (the first two attempts always)
+                let quiet = attempts > 2 && last_log.elapsed() < Duration::from_secs(10);
+                if !quiet {
+                    last_log = Instant::now();
+                    eprintln!(
+                        "[lane] lane {}: dialing {} {} (attempt {})",
+                        l.idx,
+                        tname(lvl),
+                        lane_addr(&cfg, lvl, l.idx),
+                        attempts
+                    );
+                }
+                let up_before = l.reconnects.load(Relaxed);
                 let r = client_lane_once(&cfg, &s, &l, &sid, lvl).await;
+                if l.reconnects.load(Relaxed) != up_before {
+                    // the lane was up during this call: it ended now
+                    match &r {
+                        Ok(()) => eprintln!(
+                            "[lane] lane {}: down after {:.1} s on {}",
+                            l.idx,
+                            t0.elapsed().as_secs_f64(),
+                            tname(lvl)
+                        ),
+                        Err(e) => eprintln!(
+                            "[lane] lane {}: down after {:.1} s on {}: {e}",
+                            l.idx,
+                            t0.elapsed().as_secs_f64(),
+                            tname(lvl)
+                        ),
+                    }
+                    attempts = 0;
+                } else if let Err(e) = &r {
+                    if !quiet {
+                        eprintln!("[lane] lane {}: connect or handshake failed on {} {}: {e} (attempt {}, next try in {} ms)", l.idx, tname(lvl), lane_addr(&cfg, lvl, l.idx), attempts, back.as_millis());
+                    }
+                }
                 if r.is_ok() {
                     back = Duration::from_millis(300);
                 }
@@ -5381,6 +5528,7 @@ async fn real_main() {
     }
     let mut cfg = parse(&args[2..]);
     TAIL_REPAIR.store(cfg.lane_tail_repair, Relaxed);
+    REORDER_ADAPT.store(cfg.lane_reorder_adapt, Relaxed);
     if cfg.listen.is_empty() {
         eprintln!("-listen is required");
         std::process::exit(2);
@@ -5530,6 +5678,40 @@ mod tests {
                 .unwrap();
             assert_eq!((n, buf[0]), (10, want));
         }
+    }
+
+    #[tokio::test]
+    async fn a_lane_end_doubles_the_wait_for_existing_gaps_once() {
+        let (s, _rx) = session(2).await;
+        let wait = Duration::from_nanos(s.wait_ns.load(Relaxed));
+        let mut rb = new_reorder();
+        let mut out = Vec::new();
+        let mut v = vec![1u8; 10];
+        v.push(0);
+        s.push_owned(&mut rb, &mut out, 1, v); // gap at 0
+        let old = Instant::now() - wait * 3 / 2; // waiting for 1.5 x the wait
+        rb.at[1] = old;
+        rb.oldest = old;
+        // a lane ended: gaps that opened within three waits wait twice as long
+        rb.ext_until = Some(Instant::now() + wait * 3);
+        s.expire(&mut rb, &mut out);
+        assert_eq!(rb.held, 1, "1.5 x the wait is inside the doubled wait");
+        assert_eq!(s.skipped.load(Relaxed), 0);
+        let older = Instant::now() - wait * 5 / 2; // 2.5 x the wait
+        rb.at[1] = older;
+        rb.oldest = older;
+        s.expire(&mut rb, &mut out);
+        assert_eq!(rb.held, 0, "past twice the wait the gap is skipped");
+        assert_eq!(s.skipped.load(Relaxed), 1);
+        // without the extension 1.5 x the wait is enough
+        let mut rb = new_reorder();
+        let mut v = vec![3u8; 10];
+        v.push(0);
+        s.push_owned(&mut rb, &mut out, 3, v);
+        rb.at[3] = old;
+        rb.oldest = old;
+        s.expire(&mut rb, &mut out);
+        assert_eq!(rb.held, 0);
     }
 
     #[tokio::test]
@@ -5933,7 +6115,7 @@ mod tests {
                 d.weight
             ),
             (
-                Duration::from_millis(5),
+                Duration::from_millis(2), // TCP / WebSocket lanes (0.0.59)
                 Duration::from_millis(25),
                 Duration::from_millis(4),
                 true,
@@ -5943,6 +6125,24 @@ mod tests {
                 true,
                 16
             )
+        );
+        assert!(
+            d.lane_redial_wait && d.lane_redial_floor && !d.lane_reorder_adapt,
+            "0.0.59 defaults: re-dial wait and floor on, reorder adapt off"
+        );
+        assert!(!parse(&["-lane-redial-wait".into(), "0".into()]).lane_redial_wait);
+        // UDP lanes keep 5 ms; an explicit -intake-delay wins over the lane-type default
+        assert_eq!(
+            parse(&["-connect-udp".into(), "198.51.100.1:8312".into()]).intake,
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            parse(&["-listen-udp".into(), "0.0.0.0:8312".into()]).intake,
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            parse(&["-intake-delay".into(), "5".into()]).intake,
+            Duration::from_millis(5)
         );
         assert_eq!((d.rate, d.pacing, d.rate_auto), (0, 0, None));
         assert_eq!(

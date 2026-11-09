@@ -8,7 +8,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-rate-total MBIT` | 0 (off) | the line's usable rate; one bucket for the session |
 | `-lanes N` | 4 | number of lanes (up to 64); 2 is enough on a small router |
 | `-lanes-udp K` | all, when UDP is the tier | K UDP lanes, the rest TCP |
-| `-intake-delay MS` | 5 | CoDel target: the latency budget, a policy choice |
+| `-intake-delay MS` | 2 for TCP and WebSocket lanes, 5 when UDP lanes are used (since 0.0.59) | CoDel target: the latency budget, a policy choice. Real-line read of TCP lanes at 2 ms against 5 ms: p50 2.7 ms lower, goodput 0.7 % lower; UDP lanes show more stall seconds at 2 ms, so they keep 5 |
 | `-queue-ms MS` | 25 | per-lane queue as time at the lane's delivery rate |
 | `-lowat-ms MS` | 4 | `TCP_NOTSENT_LOWAT` as time at the lane rate (4..256 KB) |
 | `-rtt-auto` | 1 | reorder wait clamp(8 x RTT, 500 ms, 1 s); CoDel interval max(100 ms, 5 x RTT) |
@@ -23,6 +23,9 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-batch N` | 32 | recvmmsg/sendmmsg batch |
 | `-threads N` | 1 | worker threads; 2 above about 500 Mbit or for a busy relay |
 | `-lane-tail-repair` | 1 (since 0.0.58) | UDP lane repair of a burst that ends the traffic: a probe timeout judges every stored datagram older than the time threshold lost together, and a frame that slid out of the ack window is repaired instead of freed; 0 switches it off |
+| `-lane-redial-wait` | 1 (since 0.0.59) | when a lane ends (a re-dial, a reset), the reorder wait for every gap that opens within three waits of it is doubled once, so frames handed over to the other lanes that arrive late are delivered instead of skipped |
+| `-lane-redial-floor` | 1 (since 0.0.59) | the re-dial rule's median term is at least the mean recent share of all lanes (60 s) and 0.5 %, so a lane must be clearly worse than the line to be re-dialed; it also narrows the park rule's strike window to 120 s: a lane is parked after three re-dials within two minutes |
+| `-lane-reorder-adapt` | 0 (experimental, 0.0.59) | UDP lane repair on a path that reorders: while more than 20 % of the datagrams a lane judged lost turn out to have arrived (spurious), the lane's time threshold grows by srtt/4 per 250 ms window (up to +1 x srtt) and its packet threshold doubles (up to +192); both halve in a quiet window. Gauges `udp2nlane_lane_udp_reorder_extra_seconds`, `_pkt_threshold_extra`, `_judged_lost_total` |
 | `-lane-cap`, `-cap-rule` | 1, 4 | UDP lane send-rate cap; keep it on |
 | `-lane-gather-us` | 1000 | UDP lane batching window on thin traffic; 0 = off |
 | `-lane-gro`, `-udp-gso`, `-lane-gso` | 1, 1, 1 | GRO on lane sockets, GSO towards WireGuard, GSO on lane sends |

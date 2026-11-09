@@ -55,9 +55,10 @@ real internet paths. Tables: [real link](../.agent/measurements/real-link.md), [
 - You cannot open a port at your site or on a portable router, but you have a VPS.
 - Latency jumps as soon as a download starts (bufferbloat), and you want the tunnel itself to keep the queue short.
 - You connect several sites or devices through one relay and want one place for routing and metrics.
-- A small router with two ARM cores must carry hundreds of Mbit: on an MT7981B-class router TCP lanes topped out at about 140
-  Mbit down ([`.agent/kb/UDPLANE.md`](../.agent/kb/UDPLANE.md), opening section), while UDP lanes carried 373 Mbit against 368-378
-  for plain WireGuard in the same minutes (router table, section 22).
+- A small router with two ARM cores must carry more than TCP lanes allow there: on an MT7981B-class router TCP lanes topped out
+  at about 140 Mbit down ([`.agent/kb/UDPLANE.md`](../.agent/kb/UDPLANE.md), opening section). UDP lanes carry about 1.5x that
+  and match plain WireGuard on a single stream (217-222 against 105-240 Mbit), but top out near 200 Mbit on many streams
+  (177-220) where plain WireGuard reaches 321-371, because the router's two cores are the limit (router round 202, 0.0.58).
 
 ## When you do not need it
 
@@ -65,7 +66,7 @@ real internet paths. Tables: [real link](../.agent/measurements/real-link.md), [
   the loaded median in the lab (netns section 5d-i), and UDP lanes ran 2 ms above TCP lanes at the loaded p50 on a real line
   (real link, section 20).
 - **A path that polices UDP to a low rate.** UDP lanes stay at the police rate (about 58 Mbit upload on one such path, where
-  TCP lanes got 464-475; real link, section 5d-iii). Use TCP lanes there.
+  TCP lanes got 457-475; real link, section 5d-iii). Use TCP lanes there.
 - **You need IPv6 lanes or lanes that follow an address change today.** UDP lanes are IPv4 only, and lane migration is designed
   but not built.
 - **You cannot run a user-space process on both ends.**
@@ -98,8 +99,8 @@ From the development log (details, dates and setups in [`.agent/measurements/`](
 - On a lossier line where UDP upload is policed: TCP lanes turned a 19 Mbit single-stream upload into 383-411 Mbit; UDP lanes
   are held to the policer's rate there, so the TCP tier is the right one on such paths.
 - UDP lanes in network namespaces at 1 % loss per direction, 200 Mbit offered: 200 Mbit delivered (plain WireGuard: 5).
-- On an aarch64 router (MT7981B), UDP lanes cost about 1.7x the CPU of plain WireGuard per Mbit; duplex ceiling about
-  250-265 Mbit.
+- On an aarch64 router (MT7981B), UDP lanes cost 1.7-1.9x the CPU of plain WireGuard per Mbit: 177-220 Mbit on 8 streams
+  against plain 321-371, a single stream equal to plain (router round 202, 0.0.58).
 
 Known limits (reordering above about 5 % is read as loss, a standing queue shared with other flows, no flow fairness) are in
 [docs/handbook/limits.md](handbook/limits.md).

@@ -10,15 +10,30 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
 ## Toward 0.1 (unreleased)
-Nothing in this section is released. It collects what separates 0.0.58 from a 0.1.0 tag; the plan and the release-notes draft
+Nothing in this section is released. It collects what separates 0.0.59 from a 0.1.0 tag; the plan and the release-notes draft
 are in `.agent/release/v0.1-draft.md`.
 - **Done:** defaults frozen against the three production recipes (home: 4 UDP lanes with automatic transport; router: 2 UDP
   lanes, `-hedge 0`; fibre line with a UDP police: TCP lanes with `-rate-total`), unused flags and the experimental rate law
-  removed, lane GSO on, formatted and clippy-clean, handbook and how-tos checked against the code.
-- **Open before the tag:** the five gates on the final build in both architectures, the real-line read of the lane-GSO default,
-  the router round on the tag build, the owner's word.
-- **Open after 0.1:** latency under wandering delay, the bimodal single flow at 130 Mbit, a UDP-police detector, FEC behind a
-  flag, per-listener `-behind-proxy`.
+  removed, lane GSO on, the tail repair on (0.0.58), the re-dial wait and floor on and the intake split (0.0.59), formatted and
+  clippy-clean, handbook and how-tos checked against the code.
+- **Open before the tag:** the five gates on the final build in both architectures, the router round on the tag build
+  (0.0.59, with the reorder-adapt read on the 5G line), the owner's word.
+- **Open after 0.1:** the goodput under wandering delay (the held-cut state) and the two states under cross traffic (a cap that
+  follows the line), needless re-dials (judge the lane by the direction that carries the data), `-lane-reorder-adapt` (its real
+  test is the 5G router), the in-kernel data path for small routers, the bimodal single flow at 130 Mbit, a UDP-police
+  detector, FEC behind a flag, per-listener `-behind-proxy`.
+
+## 0.0.59 (2026-11-10)
+- **Gates (binary built from the tag commit):** guard 389 Mbit (p50 31.7 / p95 39.2 ms), up-then-down 389 Mbit (p50 31.0 / p95 39.8), faults 18/18, wander below the goodput bar as in 0.0.58 (known open item), cross traffic: over 18 paired rounds against 0.0.58 the pooled ratio to TCP lanes is 0.86 against 0.925, but the gate template put the new build in the weak slot after the plain-WireGuard arm in 12 rounds against 6; low cells occur only after the plain arm, in both builds (4 of 18 after-plain arms, 0 of 18 after-TCP arms), and slot-matched medians are not behind (after plain 152.5 against 148.5 Mbit, after TCP 193 against 173). Known limits of this release: the needless re-dial and the cross-traffic low state, see `docs/handbook/limits.md`.
+
+- Intake delay default by lane type: 2 ms for TCP and WebSocket lanes, 5 ms when UDP lanes are used (an explicit `-intake-delay` wins).
+- **Re-dial hand-over no longer costs frames:** `-lane-redial-wait` (default 1): when a lane ends, the reorder wait for every gap that opens within three waits of it is doubled once. Real line, 24 interleaved runs: 0 skipped frames after 13 re-dials, against 750 skipped frames in 4 re-dials of 0.0.58 in the same pass. `-lane-redial-floor` (default 1): the re-dial rule's median term is at least the mean recent share of the lanes and 0.5 %, and a lane is parked after three re-dials within two minutes (was five minutes). A truly bad lane (3 % loss on one lane) is still re-dialed exactly once per run in the lab.
+- Experimental flag `-lane-reorder-adapt 1` (off, not recommended yet): a UDP lane whose judged-lost datagrams turn out more than 20 % spurious raises its time and packet thresholds. A router on 5G showed 23-34 % spurious retransmits; in the lab's reordering path (about 2 judged losses per second per lane) four variants did not lower the spurious share (66-81 % off against 70-86 % on, goodput unchanged), so it ships off and the 5G router round is its real test.
+- The hand-over line now lists the queue depths of the lanes that receive the frames.
+- New gauges `udp2nlane_lane_cap_rtt_slot_00_seconds` ... `_11_seconds` and `udp2nlane_lane_cap_rtt_slot_index`: the twelve 5 s slot minima of the raw ack RTT the cap floor is built from, so the floor's inputs can be read in any round (no behaviour change).
+- **What:** the client logs every lane state change on stderr: `[lane] lane N: dialing ADDR (attempt K)`, `connect or handshake failed on TRANSPORT ADDR: REASON (attempt K, next try in X ms)`, `up on TRANSPORT`, `down after S s on TRANSPORT[: REASON]`; the dialing and failed lines are limited to one per 10 s per lane after the first two attempts. The existing `udp2nlane_lane_up` gauge reports the state per lane.
+- **Why:** a lane that could not connect was silent. A router client against a server that never answered logged only stats lines (`delivered=0`, `lane_share L0=- L1=-`), so a blocked path, a server bound to another address and a key mismatch looked identical.
+- **Result:** against a port nothing listens on the client prints `no answer to HELLO (udp blocked, or not a udp2nlane server)`; against a loopback server it prints `up on udp` and `udp2nlane_lane_up` reads 1.
 
 ## 0.0.58 (2026-11-09)
 - **What:** `-lane-tail-repair` is on by default (`0` switches it off): a probe timeout judges every stored datagram older than srtt x 9/8 + 5 ms lost together (at most 512) instead of probing two, and a datagram that slid out of the 256-bit ack window unjudged is judged lost and repaired instead of freed. New counters `udp_send_eagain`, `udp_send_short`, `udp_send_err`. The test script gets `BURST=MS:EVERY`, `REORDER=PCT` and the raw-line inputs of the latency bar. **Intake unchanged** (5 ms): a 2 ms target lowers the p50 by about 2.7 ms on UDP lanes but its stall seconds are not shown to stay at the current level (pooled 14 in 28 runs against 5 in 30), so it stays an option. **Rejected:** a shorter first probe (`-lane-pto-fast`: 37 % more spurious retransmits on a wandering delay, about 90 % more under 5 % reordering, one run with 710 skipped frames) and a 120 ms bounded reorder wait as a default (more skipped frames, no p95 gain beyond the noise).
@@ -70,8 +85,10 @@ are in `.agent/release/v0.1-draft.md`.
 - **What:** lane cap rule 4 (default): a jitter-robust delay signal (3 windows above max(5 ms, 2 x jitter)), a mute after a cut
   takes effect, floor 0.5 x delivery rate, growth bounded to 1.1 x delivery rate; queue, jitter, threshold and bandwidth
   estimate metrics.
-- **Result (netns):** tbf 395 Mbit at p50 34 ms; wandering delay 241 Mbit where rule 2 gave 35. On an aarch64 router over 5G
-  the 8-stream download matched plain WireGuard in the same minutes (373 against 368-378 Mbit).
+- **Result (netns):** tbf 395 Mbit at p50 34 ms; wandering delay 241 Mbit where rule 2 gave 35. A router reading taken with
+  this build (8-stream download 373 Mbit against plain WireGuard 368-378) was later found void: the lane counters were zero,
+  WireGuard had roamed to the direct path, so it measured plain WireGuard. The valid router numbers (0.0.58) are in
+  docs/handbook/limits.md: the lane carries about 200 Mbit on 8 streams on that router.
 
 ## 0.0.52 (2026-11-08)
 - **What:** UDP lane security: a stateless cookie (SipHash) as the challenge, an ephemeral X25519 exchange bound into the

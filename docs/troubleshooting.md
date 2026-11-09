@@ -4,7 +4,7 @@ Start with the client's stats line (`-stats 10s`) or the metrics endpoint, and `
 
 | Symptom | Look at | Likely cause and fix |
 |---|---|---|
-| No lane comes up | client log | wrong `-server-key` (the server cannot prove the key), client key not in the server's peers file, firewall on the lane port, or different versions on the two ends (`udp2nlane --version`) |
+| No lane comes up | the client's stderr, `[lane]` lines (since 0.0.59: a lane that does not come up says why) | `no answer to HELLO (udp blocked, or not a udp2nlane server)`: the path blocks the port (a mobile carrier, a firewall) or nothing listens there or the server is bound to another address: check with `tcpdump` on the server that the datagrams arrive. `handshake failed ...`: wrong `-server-key` (the server cannot prove the key), the client's key not in the server's peers file, or different versions on the two ends (`udp2nlane --version`). `connect or handshake failed on tcp ...`: the same for TCP lanes (connection refused, timeout, reset). `up on ...` and `udp2nlane_lane_up 1` mean the lane is connected |
 | `unknown flag` at start | the command line | a flag value missing (each flag takes a value: `-hedge 1`, not `-hedge`) |
 | wss lanes never connect | client log | `-tls-pin` does not match the pin the server printed, or neither `-tls-pin` nor `-tls-ca` given |
 | WireGuard handshake does not complete for tens of seconds after a cold start (relay) | `wg show <iface> transfer` on both sites: received bytes grow in steps of 148, never 92 | both peers have `PersistentKeepalive`; keep it on one side only ([relay](howto/relay.md)) |

@@ -52,5 +52,5 @@ buffer stay. In the netns test through caddy the proxy hop cost +0.1 ms median; 
   (`-lane-gso 1`, since 0.0.57) are on by default. The lane GSO falls back by itself to plain `sendmmsg` when the kernel
   refuses it (`-lane-gso 0` switches it off). On a 2 vCPU host it is what lifts the UDP lanes from about 0.7x to the level of
   TCP lanes.
-- The per-lane send-rate cap (`-lane-cap 1`, `-cap-rule 4`) is on by default; keep it on (with it off the router round gave
-  257 against 373 Mbit).
+- The per-lane send-rate cap (`-lane-cap 1`, `-cap-rule 4`) is on by default; keep it on (on a two-core router, 8 streams:
+  194 Mbit at a loaded p50 of 58 ms with the cap, 220 Mbit at 121 ms without).
