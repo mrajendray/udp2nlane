@@ -403,6 +403,7 @@ OPEN POINT (23e): under a wandering path delay 0.0.55 gave 21-23 Mbit, 0.0.56 gi
 | guard x3, 8 streams, 450 Mbit (job 114) | 388-389 Mbit, p50 31.5-31.8 ms, every-minute p95 38.2-40.8 ms (without GSO two minutes at 42.7-43.7); cuts 400-403 against 610 in 0.0.55: fewer cuts at equal latency |
 | cross traffic at the real rate (job 115) | UDP 171 / 158 Mbit against TCP lanes 128 / 131 |
 | 2 vCPU host, 30 s cells (job 117), GSO UDP against TCP lanes | 8 streams down / up 1.13x / 1.11x, p50 70.5 / 71.7 against 97.4 / 96.1 ms; 1 stream down / up 0.93x / 0.93x (387 / 389 against 418 Mbit), p50 +3-5 ms |
+| same cell, three paired runs on 0.0.57 (job 126, 30 s) | 1 stream down: UDP 388 / 387 / 390 against TCP lanes 414 / 414 / 418 Mbit = 0.94 / 0.93 / 0.93x (median 0.93), p50 53.9-55.3 against 52.0-55.2 ms; up: 392 / 385 / 389 against 397 / 398 / 418 = 0.99 / 0.97 / 0.93x (median 0.97), p50 54.5-55.5 against 52.3-62.2 ms |
 
 **Single-flow standing queue at 130 Mbit, bimodal (open, not a GSO question).** One stream down on a 130 Mbit link with 20 ms path delay and a 3 MB buffer, rule 4 (jobs 116 and 118, 60 s runs): the loaded p50 is either about 50 ms (the floor plus a few ms) or 110-226 ms (a standing queue the cap does not remove), run to run, in both arms. Goodput is 110-115 Mbit in every run.
 
