@@ -419,8 +419,8 @@ struct Cfg {
     rtt_auto: bool, // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 500..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
     wait_set: bool,
     intake_set: bool, // -intake-delay was given: the lane-type default (TCP/WS lanes 2 ms, UDP lanes 5 ms) does not apply
-    lane_redial_wait: bool, // -lane-redial-wait 1 (0.0.59): when a lane ends, the reorder wait for the gaps that exist at that moment is doubled once
-    lane_redial_floor: bool, // -lane-redial-floor 1 (0.0.59): the re-dial rule's median term is at least the session's recent loss floor and 0.5 %
+    lane_redial_wait: bool, // -lane-redial-wait 0|1 (default 1 since 0.0.59): when a lane ends, the reorder wait for the gaps that exist at that moment is doubled once
+    lane_redial_floor: bool, // -lane-redial-floor 0|1 (default 1 since 0.0.59; also narrows the park strike window to 120 s): the re-dial rule's median term is at least the session's recent loss floor and 0.5 %
     weight: usize, // -lane-weight K (v0.0.21): pick() adds K x (lane retransmitted share over 3 s relative to the median of the others, capped at 20) frames to a lane's queue depth; 0 = off
     hold: usize, // -hold SLOTS: reorder window in packets (0 = grows with the measured packet rate, 0.5 s worth, 8192..65536)
     lane_rest: bool, // -lane-rest 1: track each lane's BBR min-RTT timer (TCP_CC_INFO) and rest the lane across its expiry, one lane at a time
@@ -506,8 +506,8 @@ fn parse(args: &[String]) -> Cfg {
         rtt_auto: true,
         wait_set: false,
         intake_set: false,
-        lane_redial_wait: false,
-        lane_redial_floor: false,
+        lane_redial_wait: true,
+        lane_redial_floor: true,
         weight: 16,
         hold: 0,
         redial: true,
@@ -6126,6 +6126,11 @@ mod tests {
                 16
             )
         );
+        assert!(
+            d.lane_redial_wait && d.lane_redial_floor && !d.lane_reorder_adapt,
+            "0.0.59 defaults: re-dial wait and floor on, reorder adapt off"
+        );
+        assert!(!parse(&["-lane-redial-wait".into(), "0".into()]).lane_redial_wait);
         // UDP lanes keep 5 ms; an explicit -intake-delay wins over the lane-type default
         assert_eq!(
             parse(&["-connect-udp".into(), "198.51.100.1:8312".into()]).intake,
