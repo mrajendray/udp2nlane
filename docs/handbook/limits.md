@@ -16,9 +16,12 @@ Known limits at 0.0.58. "Open" means there is no fix yet.
 - **`-rate-auto` is a limiter only**; set `-rate-total` per line.
 - **Fast-path frames** bypass CoDel and the bucket (they are counted).
 - **CPU on small hosts.** On a 2 vCPU VPS the kernel, not the tool, is the limit: UDP lanes with `-lane-gso 0` (the default until 0.0.56) carried 0.67-0.70x of TCP lanes at 480 Mbit (the receiver gets 1.0 datagram per message); with `-lane-gso 1`, now the default, 387-396 against 383-399 Mbit. The tool itself stays below half a core.
-- **CPU on small routers.** On an MT7981B the UDP lane costs 1.7-1.9x plain WireGuard per Mbit: with 8 streams it tops out
-  near 200 Mbit (177-220) where plain WireGuard reaches 321-371; a single stream matches plain. The router's two cores are
-  saturated by kernel receive and WireGuard; user space is at its limit there. An in-kernel (eBPF) data path is a planned item, not built.
+- **CPU on small routers (accepted for 0.1).** On a two-core MT7981B router the lane tops out near 200 Mbit (177-220) on many
+  streams where plain WireGuard reaches 321-371; a single stream matches plain, and it is about 1.5x what TCP lanes reach on
+  the same router. The cause: every packet is received twice by the kernel (once as the lane's UDP datagram, once as the
+  WireGuard datagram looped back to the local socket), with a user-space hop in between, so the lane costs 0.44 % of the
+  router's CPU per Mbit against 0.24-0.26 % for plain WireGuard (1.7-1.9x). An in-kernel data path, which removes both the
+  second receive and the user-space hop, is the exploration after 0.1.
 - **Residual download stalls on UDP lanes.** With the tail repair (default since 0.0.58) a UDP download still shows a stall second (more than 20 skipped frames in one second) about once in 6 runs on the real line, 100-600 frames each, with the line clean; before the repair it was about once in 1.6 runs.
 - **Linux only.** `TCP_INFO` field offsets are hard-coded for 6.x/7.0 kernels.
 - **MTU.** No path MTU discovery: the UDP lane datagram size is a constant (at most 1450 bytes, `MTU` in `ulane.rs`) and the tool does not probe the path; keep the WireGuard MTU at 1380.

@@ -23,10 +23,11 @@ udp2nlane client -listen 127.0.0.1:3400 -connect-udp SERVER:8301 -lanes 2 -threa
     -metrics 127.0.0.1:9100 -key-file /etc/udp2nlane/router.key -server-key SERVER_PUBLIC
 ```
 
-- **UDP lanes** cost the least CPU there (no kernel TCP per lane). Measured on the MT7981B (0.0.58): 1.7-1.9x the CPU of plain
-  WireGuard per Mbit; 8 streams carry 177-220 Mbit where plain WireGuard reaches 321-371 (the two cores are the limit), a
-  single stream matches plain. User space is at its limit on this SoC; an
-  in-kernel (eBPF) data path is a planned item, not built.
+- **UDP lanes** cost the least CPU there (no kernel TCP per lane). Measured on the MT7981B (0.0.58): a single stream matches plain
+  WireGuard; many streams top out near 200 Mbit (177-220) where plain WireGuard reaches 321-371, about 1.5x what TCP lanes
+  reach there. The two cores are the limit: each packet is received twice by the kernel (lane datagram, then the WireGuard
+  datagram looped back) with a user-space hop between, 1.7-1.9x plain WireGuard's CPU per Mbit. This ceiling is accepted for
+  0.1; an in-kernel data path is the exploration after it. See [limits](../handbook/limits.md).
 - **2 lanes** cost the same per Mbit as 4 on that router; use `-lanes 2` on two-core devices (the default is 4).
 - **`-hedge 0`** on two-core devices: hedging sends every fast-path datagram (up to `-fast` bytes, 150 by default) on two lanes, which costs CPU the router does not have. Nothing sets these automatically; on a host with spare cores keep the defaults.
 - Keep the lane cap on (the default).
