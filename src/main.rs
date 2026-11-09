@@ -11,7 +11,6 @@
 //! Frame: len u16 | seq u32 | payload. Each datagram goes to the least loaded live lane; the receiver restores the order
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
 mod metrics;
-mod ratectl;
 mod tls;
 mod ulane;
 #[allow(dead_code)]
@@ -429,9 +428,7 @@ struct Cfg {
     epoch: bool, // -epoch 1 (both ends): magic U2N2, server nonce, server epoch in the answer; the client resets once when the epoch changes
     seq_start: u32, // test only: first sequence number (both ends), to cross the 2^32 wrap
     rate_auto: Option<(u64, u64)>, // -rate-auto MIN:MAX Mbit: the bucket rate follows the lanes' retransmitted share (needs no -rate-total; starts at MAX)
-    rate_law: u32, // -rate-law 2 (default: the loss-share law) or 4 (the controller in ratectl.rs: probes, ceiling, emergency; needs -rate-auto)
-    delay_target: f64, // -delay-target MS (law 4): queueing delay above its own floor that counts as a standing queue (default 5)
-    loss_target: f64,  // -loss-target PCT (default 0.5)
+    loss_target: f64,              // -loss-target PCT (default 0.5)
     rate: u64, // -rate-total MBIT: one token bucket at the intake for all lanes (frame bytes); lanes stay uncapped unless -pacing-total is also given (a loose per-socket cap that only smooths bursts) (0 = off)
     pacing: u64, // -pacing-total MBIT: SO_MAX_PACING_RATE on every lane = total / lanes (0 = off)
     testdrop: u64, // test only: the writer silently skips every Nth data frame (simulates a frame lost on the wire)
@@ -515,8 +512,6 @@ fn parse(args: &[String]) -> Cfg {
         epoch: true,
         seq_start: 0,
         rate_auto: None,
-        rate_law: 2,
-        delay_target: 5.0,
         loss_target: 0.5,
         rate: 0,
         pacing: 0,
@@ -630,8 +625,6 @@ fn parse(args: &[String]) -> Cfg {
                     std::process::exit(2);
                 }
             }
-            "rate-law" => c.rate_law = v.parse().unwrap_or(2),
-            "delay-target" => c.delay_target = v.parse().unwrap_or(5.0),
             "loss-target" => c.loss_target = v.parse().unwrap_or(0.5),
             "lane-redial" => c.redial = v == "1",
             "lane-rest" => c.lane_rest = v == "1",
@@ -1322,11 +1315,7 @@ impl Session {
         }
         if s.cfg.rate_auto.is_some() {
             let t = s.clone();
-            let h = if s.cfg.rate_law == 4 {
-                tokio::spawn(async move { t.rate_auto4_loop().await })
-            } else {
-                tokio::spawn(async move { t.rate_auto_loop().await })
-            };
+            let h = tokio::spawn(async move { t.rate_auto_loop().await });
             s.tasks.lock().unwrap().push(h.abort_handle());
         }
         if !s.cfg.intake.is_zero() {
@@ -2248,110 +2237,6 @@ impl Session {
                 }
             }
             eprintln!("rate_trace t={:.0}s rate={}Mbit share={:.2}% sent_MB={:.1} binding={:.2} lanes_up={}", t0.elapsed().as_secs_f64(), next / 1000, if share.is_finite() { share } else { -1.0 }, ds as f64 / 1e6, binding, up);
-        }
-    }
-
-    /// -rate-law 4: every 100 ms the signals goodput / retransmitted share / queueing delay / bucket binding go to the controller (ratectl.rs)
-    async fn rate_auto4_loop(self: Arc<Self>) {
-        let (min, max) = self.cfg.rate_auto.unwrap();
-        let n = self.lanes.len();
-        let mut ctl = ratectl::RateCtl::new(
-            min,
-            max,
-            if self.cfg.rate > 0 {
-                self.cfg.rate
-            } else {
-                max
-            },
-            self.cfg.loss_target,
-            self.cfg.delay_target,
-        );
-        let mut prev = vec![(0u64, 0u64, 0u64); n];
-        let mut lane_min = vec![f64::INFINITY; n];
-        let mut prev_blocked = 0u64;
-        let t0 = Instant::now();
-        let mut tick = 0u64;
-        let trace100 = std::path::Path::new("/tmp/u2n-trace100").exists(); // debug: a 100 ms line per tick
-        loop {
-            sleep(Duration::from_millis(100)).await;
-            tick += 1;
-            let (mut ds, mut dr, mut da, mut dsum, mut dn) = (0u64, 0u64, 0u64, 0.0f64, 0u32);
-            for (i, l) in self.lanes.iter().enumerate() {
-                if !l.alive.load(Relaxed) {
-                    prev[i] = (0, 0, 0);
-                    continue;
-                }
-                let (s_now, r_now, a_now) = (
-                    l.d_bsent.load(Relaxed),
-                    l.d_bretx.load(Relaxed),
-                    l.d_back.load(Relaxed),
-                );
-                if prev[i].0 > 0 && s_now >= prev[i].0 && r_now >= prev[i].1 && a_now >= prev[i].2 {
-                    ds += s_now - prev[i].0;
-                    dr += r_now - prev[i].1;
-                    da += a_now - prev[i].2;
-                }
-                prev[i] = (s_now, r_now, a_now);
-                let rtt = l.rtt_us.load(Relaxed) as f64 / 1000.0;
-                if rtt > 0.0 {
-                    lane_min[i] = (lane_min[i] * 1.0005).min(rtt); // the lane's floor drifts up slowly so a changed path is found again
-                    dsum += rtt - lane_min[i];
-                    dn += 1;
-                }
-            }
-            let blocked = self.bucket_blocked_ns.load(Relaxed);
-            let binding = ((blocked.saturating_sub(prev_blocked)) as f64 / 1e8).min(1.0);
-            prev_blocked = blocked;
-            let sig = ratectl::Sig {
-                sent: ds as f64,
-                retx: dr as f64,
-                g_kbit: da as f64 * 0.08,
-                d_ms: if dn > 0 { dsum / dn as f64 } else { 0.0 },
-                binding,
-            };
-            if trace100 {
-                eprintln!(
-                    "tick100 t={} sent={} retx={} g={:.0} d={:.1} bind={:.2}",
-                    t0.elapsed().as_millis(),
-                    ds,
-                    dr,
-                    sig.g_kbit / 1000.0,
-                    sig.d_ms,
-                    binding
-                );
-            }
-            let cur = self.rate_kbit.load(Relaxed);
-            let before = ctl.events;
-            let next = ctl.step(t0.elapsed().as_millis() as u64, sig) as u64;
-            if next != cur {
-                self.rate_kbit.store(next, Relaxed);
-                self.ra_min.fetch_min(next, Relaxed);
-                self.ra_max.fetch_max(next, Relaxed);
-                if self.cfg.pacing > 0 {
-                    let per = (next as f64 * 125.0 * 1.2 / n as f64).min(u32::MAX as f64) as u32;
-                    for l in &self.lanes {
-                        let fd = l.fd.load(Relaxed);
-                        if fd >= 0 {
-                            unsafe {
-                                libc::setsockopt(
-                                    fd,
-                                    libc::SOL_SOCKET,
-                                    47,
-                                    &per as *const u32 as *const libc::c_void,
-                                    4,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            if ctl.events != before {
-                self.ra_changes.fetch_add(ctl.events - before, Relaxed); // ceiling / emergency events
-            }
-            if tick.is_multiple_of(10) {
-                eprintln!("rate_trace t={:.0}s law=4 state={:?} rate={}Mbit ceil={:.0}Mbit g={:.0}Mbit l={:.2}% l_base={:.2}% d={:.1}ms d_base={:.1}ms binding={:.2}", t0.elapsed().as_secs_f64(), ctl.state, next / 1000, ctl.c / 1000.0, sig.g_kbit / 1000.0,
-                    if ds > 0 { dr as f64 / ds as f64 * 100.0 } else { 0.0 }, ctl.l_base, sig.d_ms, ctl.d_base, binding);
-            }
         }
     }
 

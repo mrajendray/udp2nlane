@@ -68,5 +68,4 @@ Healthy: `skipped 0`, `late 0`, `overflow 0`, `rest_bad` near 0, `udp_out_drop 0
 | `src/main.rs` | flags, sessions, handshake, TCP lanes, scheduler, intake, reorder buffer, relay |
 | `src/ulane.rs` | the UDP lane: datagram format, acks, loss judging, repair, cap, security |
 | `src/ws.rs`, `src/tls.rs` | WebSocket framing, TLS (rustls) |
-| `src/ratectl.rs` | the experimental rate controller (`-rate-law 4`) and its simulator tests |
 | `src/metrics.rs` | the Prometheus endpoint |
