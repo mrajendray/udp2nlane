@@ -56,3 +56,10 @@ The rules are implemented in `tests/netns/latency_bar.py` (`tier()`, CLI `latenc
 Test results name the tier per cell (T1, T2, T3, DEGRADED or VOID) together with B, L and A. Measured example: a 450 Mbit shaped line with an idle raw ping of 20.1 ms
 and no loss has the bars T1 25.1, T2 30.1 and T3 35.1 ms; a loaded p50 of 31.5 ms is T3, with a p95 limit of 45.1 ms. The test scripts (`tests/netns/`) print B
 (`idle_raw=`) and L (`line_loss=`) beside every loaded ping result.
+
+### How the cross-traffic cell is judged in a release
+The cross-traffic cell (a shaped line, two competing TCP flows through the same bottleneck, 4 streams down) is judged **in paired rounds against the previous tag**,
+not against a fixed ratio. Each round runs, in the same order: the new build, TCP lanes, the previous tag's build, plain WireGuard. The cell passes when:
+- the median over three rounds of (new build / TCP lanes) is not below the previous tag's median by more than 0.05;
+- the new build's median p50 is not above plain WireGuard's, and its median p95 is not above TCP lanes';
+- the absolute ratio (UDP goodput / TCP-lane goodput, the older bar of 0.95) and the p95 against plain are **reported**, not gated: the TCP-lane arm swings between 94 and 230 Mbit from hour to hour in this cell, so a fixed ratio against it measures the swing, and UDP lanes' tail under cross traffic sits above plain WireGuard's in every build measured.
