@@ -24,6 +24,7 @@ scrape_configs:
 | `udp2nlane_hold_seconds` (histogram) | mostly < 5 ms | time a datagram waited in the reorder buffer |
 | `udp2nlane_intake_sojourn_seconds` (histogram) | around `-intake-delay` under load | time in the CoDel intake queue |
 | `udp2nlane_lane_rtt_seconds`, `_cwnd_segments`, `_queue_frames` | per lane, labelled `lane`, `port` | TCP lane state |
+| `udp2nlane_udp_sendmmsg_calls_total`, `_send_messages_total`, `_send_datagrams_total`, `_recvmmsg_calls_total`, `_recv_messages_total`, `_recv_datagrams_total` | datagrams per message above 1 on a busy UDP lane | batching of the UDP lanes: with `-lane-gso 1` a sender message holds a run of equal-size datagrams (up to the batch of 32), and with GRO a received message holds several (about 9 on average in the lab runs); a ratio near 1 under load means GSO or GRO is not working on that host |
 | `udp2nlane_lane_udp_*` | | UDP lane repair: lost, retransmitted, probe timeouts, handed over, inflight |
 | `udp2nlane_lane_cap_*` | | UDP lane send-rate cap: current cap, floor, cuts by cause |
 | `udp2nlane_lane_transport{lane,transport,proxied}` | | the current tier of each lane |

@@ -410,8 +410,8 @@ struct Cfg {
     session_idle: Duration, // server: a session with no live lane and no traffic for this long is removed
     intake: Duration, // -intake-delay MS: user-space intake queue with CoDel (target = this value, interval 100 ms); zero = off
     redial: bool, // -lane-redial 1 (client): a lane whose retransmitted share stays far above the others' is closed with a reset and dialled again from a new source port
-    queue_ms: Duration, // -queue-ms MS (v0.0.17): per-lane queue limit = lane rate x MS / 1400 frames, floor 16, ceiling 1024 (0 = off)
-    lowat_ms: Duration, // -lowat-ms MS: TCP_NOTSENT_LOWAT = lane rate x MS, 16 KB..256 KB, re-applied when the rate moves > 25% (0 = off)
+    queue_ms: Duration, // -queue-ms MS (v0.0.17): per-lane queue limit = lane rate x MS / 1400 frames, floor 4, ceiling 1024 (0 = off)
+    lowat_ms: Duration, // -lowat-ms MS: TCP_NOTSENT_LOWAT = lane rate x MS, 4 KB..256 KB, re-applied when the rate moves > 25% (0 = off)
     udpbuf_ms: Duration, // -udpbuf-ms MS: kernel UDP buffer = sum of lane rates x MS, 256 KB..16 MB; only with the intake queue off (0 = off)
     udp_wait_auto: bool, // -udp-wait-auto 1 (default 0): when every live lane is UDP the reorder wait is clamp(6 x largest lane RTT, 120..500 ms) instead of the 500 ms floor that covers TCP lanes' ProbeRTT stalls; UDP lanes have none, and repair needs only ~2.5 RTT
     rtt_auto: bool, // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 500..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
@@ -1312,7 +1312,7 @@ impl Session {
     }
 
     /// -lane-redial (client only): once per second per lane, the retransmitted share over the last 3 s (tcp_info bytes_retrans / bytes_sent deltas; a lane
-    /// that sent under 1 MB in the window is ignored). Weak = share > 1% and > 3 x the median of the other lanes, twice in a row. Action: close that lane
+    /// that sent under 2 MB in the window (stretched up to 15 s) is ignored). Weak = share > 1% and > 3 x the median of the other lanes, twice in a row. Action: close that lane
     /// with a reset (the connect loop dials it again from a new source port; -lossless re-queues what it held). One lane at a time, 5 s cooldown per
     /// lane, at most 10 re-dials per minute.
     /// -lane-weight: once per second, each lane's retransmitted share over the last 3 s against the median of the others;

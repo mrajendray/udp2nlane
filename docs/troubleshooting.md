@@ -14,6 +14,7 @@ Start with the client's stats line (`-stats 10s`) or the metrics endpoint, and `
 | Loaded latency high | `udp2nlane_intake_sojourn_seconds`, `hold_seconds` | no `-rate-total` (the lanes fill the bottleneck queue) or `-rate-total` above the line's rate; lower it |
 | Speed collapses for seconds on upload | `rate_blocked_ms`, per-lane `rb/sb` | one weak lane; make sure `-rate-total` is set so the others take its share |
 | Lanes re-dial often | `udp2nlane_redials_total`, `redial_parked_total` | a path with per-flow loss; parked lanes return after 10 minutes |
+| UDP lanes far below TCP lanes on a small host (2 vCPU) | `udp2nlane_udp_recv_datagrams_total` / `_recv_messages_total` | datagrams per received message near 1: lane GSO is off or refused (`-lane-gso 0`, or a kernel without UDP_SEGMENT), so the receiver pays per datagram; `-lane-gso 1` is the default since 0.0.57 |
 | High CPU on a router | `top`, `cpu_gate.sh` in netns | use UDP lanes, 2 lanes, `-threads 1`, keep GRO/GSO on |
 | `oversize` counter grows | WireGuard MTU | a datagram larger than the lane can carry; set the WireGuard MTU to 1380 |
 | `udp_out_drop` grows | the local WireGuard | the forward target does not keep up or is not listening |

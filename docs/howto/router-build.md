@@ -26,7 +26,8 @@ udp2nlane client -listen 127.0.0.1:3400 -connect-udp SERVER:8301 -lanes 2 -threa
 - **UDP lanes** cost the least CPU there (no kernel TCP per lane). Measured on the MT7981B: about 1.7x the CPU of plain
   WireGuard per Mbit, 16 us per datagram, a duplex ceiling of about 250-265 Mbit. User space is at its limit on this SoC; an
   in-kernel (eBPF) data path is a planned item, not built.
-- **2 lanes** cost the same per Mbit as 4 on that router.
+- **2 lanes** cost the same per Mbit as 4 on that router; use `-lanes 2` on two-core devices (the default is 4).
+- **`-hedge 0`** on two-core devices: hedging sends every fast-path datagram (up to `-fast` bytes, 150 by default) on two lanes, which costs CPU the router does not have. Nothing sets these automatically; on a host with spare cores keep the defaults.
 - Keep the lane cap on (the default).
 - `-threads 1`; core placement and threaded NAPI were tried and did not help (driver unsupported).
 
