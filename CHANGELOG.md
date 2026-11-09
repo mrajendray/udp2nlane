@@ -9,7 +9,8 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
-## 0.0.59 (unreleased)
+## 0.0.59 (2026-11-10)
+- **Gates (binary built from the tag commit):** guard 389 Mbit (p50 31.7 / p95 39.2 ms), up-then-down 389 Mbit (p50 31.0 / p95 39.8), faults 18/18, wander below the goodput bar as in 0.0.58 (known open item), cross traffic: over 18 paired rounds against 0.0.58 the pooled ratio to TCP lanes is 0.86 against 0.925, but the gate template put the new build in the weak slot after the plain-WireGuard arm in 12 rounds against 6; low cells occur only after the plain arm, in both builds (4 of 18 after-plain arms, 0 of 18 after-TCP arms), and slot-matched medians are not behind (after plain 152.5 against 148.5 Mbit, after TCP 193 against 173). Known limits of this release: the needless re-dial and the cross-traffic low state, see `docs/handbook/limits.md`.
 
 - Intake delay default by lane type: 2 ms for TCP and WebSocket lanes, 5 ms when UDP lanes are used (an explicit `-intake-delay` wins).
 - **Re-dial hand-over no longer costs frames:** `-lane-redial-wait` (default 1): when a lane ends, the reorder wait for every gap that opens within three waits of it is doubled once. Real line, 24 interleaved runs: 0 skipped frames after 13 re-dials, against 750 skipped frames in 4 re-dials of 0.0.58 in the same pass. `-lane-redial-floor` (default 1): the re-dial rule's median term is at least the mean recent share of the lanes and 0.5 %, and a lane is parked after three re-dials within two minutes (was five minutes). A truly bad lane (3 % loss on one lane) is still re-dialed exactly once per run in the lab.
