@@ -635,8 +635,6 @@ impl UState {
         let srtt = self.srtt_us.load(Relaxed) as i64 * 1000;
         let base = if srtt == 0 {
             100_000_000
-        } else if crate::PTO_FAST.load(Relaxed) {
-            srtt * 5 / 4 + 3_000_000
         } else {
             srtt * 2 + 5_000_000
         };
