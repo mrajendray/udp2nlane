@@ -301,6 +301,7 @@ enum Verdict {
 }
 
 const PKT_THRESHOLD: u32 = 3;
+const PKT_EXTRA_MAX: u32 = 192; // 3 + 192 stays inside the 256-bit ack window
 
 /// the loss judgement of one stored datagram against an ack (RFC 9002 section 6.1, pn arithmetic modulo 2^32): None = newer than the largest acked (not judgeable yet).
 /// `d` = largest - pn, `win` bit k = pn (largest - k) was received, `largest_sent` = send time of the largest acked datagram, `thr_ns` = the time threshold.
@@ -691,7 +692,8 @@ impl UState {
         if dj >= 20 && ds * 5 > dj {
             self.reorder_extra_ns
                 .store((ex + srtt / 4).min(srtt.max(5_000_000)), Relaxed);
-            self.pkt_extra.store((pk + 1).min(13), Relaxed);
+            self.pkt_extra
+                .store((pk * 2 + 1).min(PKT_EXTRA_MAX), Relaxed); // doubles: a path that reorders by 80 datagrams (10 ms at 8k pps) needs far more than +13
         } else if ex > 0 || pk > 0 {
             self.reorder_extra_ns.store(ex / 2, Relaxed);
             self.pkt_extra.store(pk / 2, Relaxed);
@@ -2082,7 +2084,7 @@ mod tests {
         u.retx_spurious_judged.store(80, Relaxed);
         u.adapt_reorder(1_600_000_000);
         assert_eq!(u.reorder_extra_ns.load(Relaxed), 20_000_000);
-        assert_eq!(u.pkt_extra.load(Relaxed), 2);
+        assert_eq!(u.pkt_extra.load(Relaxed), 3);
         // a quiet window (nothing judged) halves both
         u.adapt_reorder(1_900_000_000);
         assert_eq!(u.reorder_extra_ns.load(Relaxed), 10_000_000);

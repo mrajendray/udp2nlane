@@ -372,7 +372,7 @@ struct Cfg {
     lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
-    lane_reorder_adapt: bool, // -lane-reorder-adapt 1 (0.0.59): while more than 20 % of the datagrams a lane judged lost turn out to have arrived (spurious), its time threshold grows by srtt/4 per window (up to +1 x srtt) and its packet threshold by 1 (up to 16); both decay by half in a quiet window
+    lane_reorder_adapt: bool, // -lane-reorder-adapt 1 (0.0.59): while more than 20 % of the datagrams a lane judged lost turn out to have arrived (spurious), its time threshold grows by srtt/4 per window (up to +1 x srtt) and its packet threshold doubles (up to +192); both decay by half in a quiet window
     lane_tail_repair: bool, // -lane-tail-repair 0|1 (default 1 since 0.0.58, 0 switches it off): a probe timeout judges every stored datagram older than srtt x 9/8 + 5 ms lost together (at most 512), and a datagram that slid out of the 256-bit ack window unjudged is judged lost and repaired instead of freed
     lane_gso: bool, // -lane-gso 0|1 (default 1 since 0.0.57; falls back by itself when the kernel refuses): UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String, // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
@@ -2170,9 +2170,15 @@ impl Session {
                     hist[i].clear();
                     // a lane that is re-dialed 3 times within 5 minutes and still qualifies as weak is the path, not the slot: park it for 10 minutes (the weight rule keeps working)
                     hist5[i].push_back(now);
+                    // -lane-redial-floor: re-dials more than 120 s apart had a healthy stretch between them (a bad lane is re-dialed again within seconds), so they do not add up to a park
+                    let strike_window: i64 = if self.cfg.lane_redial_floor {
+                        120_000_000_000
+                    } else {
+                        300_000_000_000
+                    };
                     while hist5[i]
                         .front()
-                        .map(|&t| now - t > 300_000_000_000)
+                        .map(|&t| now - t > strike_window)
                         .unwrap_or(false)
                     {
                         hist5[i].pop_front();
