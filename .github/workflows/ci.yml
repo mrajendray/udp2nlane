@@ -1,0 +1,69 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: build and test (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # build.rs puts the git hash into --version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - name: loopback integration test
+        run: tests/integration/loopback.sh target/release/udp2nlane
+      - name: test scripts parse
+        run: |
+          for f in tests/netns/*.sh tests/realworld/*.sh tests/integration/*.sh tests/*.sh; do bash -n "$f"; done
+          python3 -m py_compile tests/netns/*.py tests/integration/*.py
+          for f in tests/realworld/two_host.sh tests/realworld/relay.sh tests/realworld/measure.sh tests/realworld/soak.sh; do "$f" --help >/dev/null; done
+
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-latest
+    # advisory until the first formatting pass of the code lands; then remove continue-on-error
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  cross-aarch64:
+    name: static aarch64 musl build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target aarch64-unknown-linux-musl
+      - run: file target/aarch64-unknown-linux-musl/release/udp2nlane
+      - uses: actions/upload-artifact@v4
+        with:
+          name: udp2nlane-aarch64-linux-musl
+          path: target/aarch64-unknown-linux-musl/release/udp2nlane

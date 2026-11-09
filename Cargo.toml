@@ -2,7 +2,12 @@
 name = "udp2nlane"
 version = "0.0.56"
 edition = "2021"
-description = "udp2nlane (formerly udp2ntcp): one UDP flow over N outbound transport lanes with in-order delivery"
+description = "One UDP flow (e.g. WireGuard) over N outbound lanes (UDP, TCP, WebSocket, TLS) with in-order delivery"
+license = "MIT"
+repository = "https://github.com/mrajendray/udp2nlane"
+readme = "README.md"
+keywords = ["wireguard", "tunnel", "multipath", "udp", "networking"]
+categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
