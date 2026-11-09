@@ -26,37 +26,47 @@ Known limits at 0.0.58. "Open" means there is no fix yet.
 
 ## The latency bar
 
-How much extra delay the tool may add under load is judged by one rule, decided by the maintainer (2026-11-09), in tiers. A person barely notices 10 ms over the
-baseline: T2 is where more improvement stops mattering, and T3 is the most we accept.
+How much delay the tool may add is judged against what the user would otherwise have: plain WireGuard under the same load.
+In the maintainer's words: if plain WireGuard is above the raw latency under some condition, udp2nlane should not be far from
+it; ours = WireGuard + the tier value. A person barely notices 10 ms, so T2 is where more improvement stops mattering, and T3
+is the most a release accepts.
 
 **Inputs of every run.**
+- **R**, the reference: plain WireGuard's loaded ping under the same load in the same run (the plain arm: its p50 for the
+  tiers, its p95 **R95** for the tail). Without a plain arm (production monitors, for example) R = B, and the verdict says so;
+  idle through plain WireGuard is B within a millisecond.
 - **B**: the idle ping of the raw line, no tunnel: the median of 50 full-size pings at 10 per second right before the run.
-- **L**: the raw line loss during the run, in the loaded direction, from a full-size ping stream at 10 per second beside the run (150 or more probes per 15 s cell).
-- **W**: plain WireGuard's loaded ping under the same load, when the test has a control arm.
+- **L**: the raw line loss during the run, in the loaded direction, from a full-size ping stream at 10 per second beside the
+  run (150 or more probes per 15 s cell).
 
-**Loss allowance A.** 0 up to 0.1 % raw loss; +5 ms up to 1 %; +10 ms up to 2 %; above 2 % the run is void. The allowance applies only when at least 3 probes were lost: one lost probe in a hundred is noise (`latency_bar.py` takes the count as its ninth argument).
+**Loss allowance A** (only without a plain arm). 0 up to 0.1 % raw loss; +5 ms up to 1 %; +10 ms up to 2 %; above 2 % the run
+is void. It applies only when at least 3 probes were lost: one lost probe in a hundred is noise. With a plain arm there is
+no allowance: plain WireGuard under the same load has already paid for the line's loss (the 2 % void rule still holds).
 
-**Tiers, on the p50 of full-size pings.**
+**Tiers, on the lane's p50 of full-size pings.**
 
 | Tier | Meaning | Loaded (any full-rate transfer of 15 s or more) | Idle (tunnel up, no load) |
 |---|---|---|---|
-| T1 line-level | within the line's own jitter | B + 5 + A | B + 1 |
-| T2 transparent | a person cannot tell the tunnel is there | B + 10 + A | B + 2 |
-| T3 tolerable | the limit: visible in a measurement, fine in use | B + 15 + A | B + 3 |
+| T1 line-level | within the line's own jitter | R + 5 (without a plain arm: B + 5 + A) | B + 1 |
+| T2 transparent | a person cannot tell the tunnel is there | R + 10 (B + 10 + A) | B + 2 |
+| T3 tolerable | the limit: visible in a measurement, fine in use | R + 15 (B + 15 + A) | B + 3 |
 | degraded | above T3 | | |
 
-For a standing queue (3 min or more at the bottleneck) the loaded tiers apply and there is no drift: the last minute within 2 ms of the first.
+- **Tail:** a tier counts only if the lane's p95 is at most R95 + the tier's offset + 10 ms; without a plain arm (and for
+  the idle tier), at most the tier's p50 bar + 10 ms, as before.
+- **Standing queue** (3 min or more at the bottleneck): the loaded tiers, and no drift: the last minute within 2 ms of the
+  first.
+- **Shared bottleneck (cross traffic):** the same rule; plain WireGuard under the same cross traffic is the reference.
+- **Distance to raw:** every verdict also prints the lane's p50 minus B. It is reported, not gated, and keeps the ambition
+  visible: transparent against the raw line itself.
+- **Goal and floor:** the goal for v0.1 is T2 in every measured cell; a release ships only with T3 or better in every cell;
+  T1 is what the cap is tuned toward. Every real-line and release-gate run therefore carries a plain arm in the same run.
 
-- **Goal and floor:** the goal for v0.1 is T2 in every measured cell; a release ships only with T3 or better in every cell. T1 is what the cap is tuned toward.
-- **Tail:** the p95 must stay within 10 ms of the p50 tier reached (read as: p95 not above the tier's bar + 10 ms); the tier counts only if the tail holds.
-- **Line-limited escape:** where W itself is above a tier's bar, the cell passes at that tier if the lane's p50 is within 5 ms of W. Inside the escape the tail is compared like with like: the lane's p95 within 10 ms of plain WireGuard's own p95 in the same round (W95 + 10).
-- **Shared bottleneck (cross traffic):** no absolute bar; the lane's p50 and p95 must not be above plain WireGuard and not above TCP lanes under the same load.
+Verdict lines print R and its source (plain or raw), B, L, A, the tier and the distance to raw. Example: a line with B 20.1 ms
+and no loss, plain WireGuard at p50 26.0 / p95 34.0 under the load: the bars are T1 31.0, T2 36.0, T3 41.0 ms; a lane at
+p50 33.5 / p95 47.0 is T2 (tail limit 34.0 + 10 + 10 = 54.0), 13.4 ms from raw.
 
-The rules are implemented in `tests/netns/latency_bar.py` (`tier()`, CLI `latency_bar.py B L P50 P95 [loaded|idle|standing] [W] [DRIFT] [W95]`, rule checks with `--selftest`).
-
-Test results name the tier per cell (T1, T2, T3, DEGRADED or VOID) together with B, L and A. Measured example: a 450 Mbit shaped line with an idle raw ping of 20.1 ms
-and no loss has the bars T1 25.1, T2 30.1 and T3 35.1 ms; a loaded p50 of 31.5 ms is T3, with a p95 limit of 45.1 ms. The test scripts (`tests/netns/`) print B
-(`idle_raw=`) and L (`line_loss=`) beside every loaded ping result.
+The rules are implemented in `tests/netns/latency_bar.py` (`--selftest` checks them).
 
 ### How the cross-traffic cell is judged in a release
 The cross-traffic cell (a shaped line, two competing TCP flows through the same bottleneck, 4 streams down) is judged **in paired rounds against the previous tag**,
