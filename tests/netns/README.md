@@ -1,0 +1,28 @@
+# Network-namespace suites
+
+These scripts build small virtual networks with `ip netns`, veth pairs, `tc netem` / `tbf` and WireGuard, run the tool in them
+and print PASS/FAIL or measured numbers. They need root (they call `sudo`), iproute2, wireguard-tools, iperf3, gcc (for the
+traffic generator `blast.c`) and python3. Everything happens inside namespaces named `u2na`, `u2nb`, `u2nc`, `relay`, `siteA`,
+`siteB`, `dev`; the work directory is `/tmp/u2nbench`.
+
+Start with the fault suite, which is run on every release:
+
+    cargo build --release
+    tests/netns/faults.sh target/release/udp2nlane                       # nine checks over TCP lanes
+    FAULT_TRANSPORT=udp tests/netns/faults.sh target/release/udp2nlane   # the same over UDP lanes (also ws, wss)
+
+| Script | What it checks |
+|---|---|
+| `faults.sh` | the release gate: lane kill, black hole, server and client restart, sequence wrap, identities, relay routes, metrics, device ports |
+| `kill_test.sh`, `ns_blackhole.sh`, `epoch_test.sh`, `restart_only.sh`, `client_restart.sh` | the single fault tests that `faults.sh` runs |
+| `keys_setup.sh`, `keys_test.sh` | key pairs for the suites; identity checks |
+| `relay_test.py`, `relay_hop.sh`, `relay_faults.sh`, `devport_test.py`, `recv_prime.py` | relay mode: static routes, second-hop cost, relay faults, device ports |
+| `ws_test.sh`, `wss_test.sh`, `wss-wrap.sh`, `fallback_test.sh`, `behind_proxy_test.sh` | transports, automatic fallback, reverse-proxy mode (`CADDY=` path to a caddy binary) |
+| `udp_test.sh`, `repair_test.sh`, `gro_test.sh`, `cpu_gate.sh`, `attack.py` | UDP lanes: loss repair and cap under shaped links, GRO/GSO, CPU per Mbit, handshake flood |
+| `ns_up.sh`, `ns_loss.sh`, `ns_pol.sh`, `ns_wg3.sh` | building blocks: namespaces, loss, policer, WireGuard over the tool |
+| `metrics_test.py` | the Prometheus text format of `-metrics` |
+
+Environment: `U2N_LOCK` (default `/tmp/u2nbench/lock`) is an exclusive lock some suites take so that two runs never share the
+namespaces; `/tmp/soak.pause` is created while a suite runs so that a soak on the same host can pause its load.
+`U2N_LABKEYS` points `behind_proxy_test.sh` at a directory with a test certificate. Most scripts take more knobs as
+environment variables, documented in their first lines.
