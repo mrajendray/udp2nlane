@@ -15,7 +15,8 @@ What it checks, in blobs, tree entry names, commit and tag messages:
     32-byte base64 keys
   - commits and tags: author, committer and tagger must be the identity in scripts/scrub_identity.txt; no AI co-author or
     generated-by trailer in a message
-Prints the check name, the object and a count, never the matched text. Exit status 1 on any hit."""
+Hits listed in scripts/scrub_accepted.txt (check name, object type, full object hash) are printed as ACCEPTED and do not
+count. Prints the check name, the object and a count, never the matched text. Exit status 1 on any other hit."""
 import hashlib, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,13 +35,14 @@ def load(name):
 
 
 TERMS = set(load("scrub_terms.txt"))
+ACCEPTED = {tuple(f.strip() for f in l.split("|")) for l in load("scrub_accepted.txt") if l.count("|") == 2}
 IDENTITY = (load("scrub_identity.txt") or [""])[0]
 ALLOWED_EMAILS = {IDENTITY[IDENTITY.find("<") + 1:IDENTITY.find(">")]} if "<" in IDENTITY else set()
 TOKEN = re.compile(r"[A-Za-z0-9]+")
 # patterns are built from pieces so that this file does not match itself
 PATTERNS = {
     "IPv4 in 10/8": re.compile(r"(?<![\d.])10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\d])|(?<![\d.])10\.\d{1,3}\.\$"),
-    "public IPv4": re.compile(r"(?<![\d.])(?!127\.|0\.0\.0\.0|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|198\.1[89]\.|192\.168\.|"
+    "public IPv4": re.compile(r"(?<![\d.])(?!10\.|127\.|0\.0\.0\.0|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|198\.1[89]\.|192\.168\.|"
                               r"172\.(1[6-9]|2\d|3[01])\.|255\.|224\.|169\.254\.)(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\d.])"),
     "e-mail": re.compile(r"[A-Za-z0-9._%+-]+" + "@" + r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"),
     "home path": re.compile("/" + "home" + "/[a-z_][a-z0-9_-]*"),
@@ -91,7 +93,7 @@ def main(args):
         print(__doc__)
         return 0
     shas = objects(args)
-    hits = {}
+    hits, full = {}, {}
     p = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     for sha in shas:
         p.stdin.write((sha + "\n").encode()); p.stdin.flush()
@@ -101,6 +103,7 @@ def main(args):
         typ, size = hdr[1].decode(), int(hdr[2])
         data = p.stdout.read(size); p.stdout.read(1)
         where = "%s %s" % (typ, sha[:10])
+        full[where] = (typ, sha)
         if typ == "tree":
             names, i = [], 0
             while i < len(data):
@@ -120,10 +123,12 @@ def main(args):
             text = body
         scan_text(text, where, hits)
     p.stdin.close()
+    accepted = {k: n for k, n in hits.items() if (k[0],) + full.get(k[1], ("", "")) in ACCEPTED}
     for (name, where), n in sorted(hits.items()):
-        print("HIT %-20s %-20s x%d" % (name, where, n))
-    print("scrub scan: %d objects, %d hits" % (len(shas), sum(hits.values())))
-    return 1 if hits else 0
+        print("%s %-20s %-20s x%d" % ("ACCEPTED" if (name, where) in accepted else "HIT", name, where, n))
+    bad = sum(hits.values()) - sum(accepted.values())
+    print("scrub scan: %d objects, %d hits" % (len(shas), bad) + (", %d accepted" % sum(accepted.values()) if accepted else ""))
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

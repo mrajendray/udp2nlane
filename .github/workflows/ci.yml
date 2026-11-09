@@ -30,6 +30,30 @@ jobs:
           python3 tests/netns/latency_bar.py --selftest
           for f in tests/realworld/two_host.sh tests/realworld/relay.sh tests/realworld/measure.sh tests/realworld/soak.sh; do "$f" --help >/dev/null; done
 
+  scrub:
+    name: scrub scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # the pull request's own head, not GitHub's synthetic merge commit (its committer is not the repository identity)
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: scanner self-test
+        run: tests/integration/scrub_scan_test.sh
+      - name: tree and commit messages reachable from the head
+        run: python3 -I scripts/scrub_scan.py
+      - name: objects and commit messages of the push or pull request
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "no previous commit to compare (new ref or rewritten history): the full scan above covers it"
+            exit 0
+          fi
+          python3 -I scripts/scrub_scan.py --range "$BEFORE..$AFTER"
+
   lint:
     name: fmt and clippy
     runs-on: ubuntu-latest

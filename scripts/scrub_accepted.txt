@@ -1,0 +1,5 @@
+# Hits the maintainer has accepted until the public-release history rewrite (.agent/release/public-pass.md, section 2).
+# One per line: CHECK NAME | OBJECT TYPE | FULL OBJECT HASH. A listed hit is printed as ACCEPTED and does not fail the scan.
+# The entry names one object only, so the same check on any other object still fails; after the rewrite the object no
+# longer exists and its line is deleted.
+listed word | commit | aed7d2f3b97c6fc671249d198171d7953e17e08e

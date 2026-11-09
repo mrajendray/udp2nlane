@@ -47,7 +47,9 @@ and refuses the push on a hit. Enable it once per clone:
 Run it by hand with `scripts/scrub_scan.py` (everything reachable from HEAD), `--all` (every object) or `--range A..B`. It prints
 the check, the object and a count, never the matched text. The words it refuses are kept as salted hashes in
 `scripts/scrub_terms.txt`; add one with `scripts/scrub_scan.py --hash WORD >> scripts/scrub_terms.txt`. The allowed commit identity
-is in `scripts/scrub_identity.txt`. Use generic names in text and examples: site-a, site-b, vps-a, relay, 198.51.100.x,
+is in `scripts/scrub_identity.txt`. A hit the maintainer has accepted (until a history rewrite removes it) is listed by check,
+object type and full hash in `scripts/scrub_accepted.txt`; it prints as ACCEPTED and does not fail. CI runs the same scan (job
+`scrub`) on the whole history of every push to main and every pull request, and on the push range. Use generic names in text and examples: site-a, site-b, vps-a, relay, 198.51.100.x,
 198.18.0.0/15, example.org.
 
 ## Reporting bugs

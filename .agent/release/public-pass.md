@@ -122,8 +122,15 @@ The pre-push hook (`.githooks/pre-push`) is not active in the scratch clone; the
 
 - Badge, under the title of `README.md`:
   `[![ci](https://github.com/mrajendray/udp2nlane/actions/workflows/ci.yml/badge.svg)](https://github.com/mrajendray/udp2nlane/actions/workflows/ci.yml)`
-- New job `scrub` in `.github/workflows/ci.yml`: checkout with `fetch-depth: 0`, then `python3 scripts/scrub_scan.py`. It
-  fails the run on any hit, so a pull request from outside meets the same gate as a local push.
+- Job `scrub` in `.github/workflows/ci.yml` (built on this branch). It:
+  - runs the scanner self-test (`tests/integration/scrub_scan_test.sh`);
+  - scans everything reachable from the head (tree and every commit message);
+  - scans the push or pull-request range.
+  It fails on any hit not in `scripts/scrub_accepted.txt`. A pull request is checked at its own head, not at GitHub's
+  synthetic merge commit. After the rewrite (section 2), delete the `aed7d2f` line from `scripts/scrub_accepted.txt`.
+- Open for the maintainer: under the identity rule, a pull request with commits by anyone else fails the scan. Before
+  outside contributions are accepted, decide whether to merge them by squash under the maintainer's identity or to relax
+  the rule for pull requests.
 
 ## 7. Issue and pull request templates
 
