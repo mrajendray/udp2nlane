@@ -10,6 +10,10 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
 ## 0.0.59 (unreleased)
+
+- Intake delay default by lane type: 2 ms for TCP and WebSocket lanes, 5 ms when UDP lanes are used (an explicit `-intake-delay` wins).
+- New flags, off by default until their real-line gate: `-lane-redial-wait 1` (a lane end doubles the reorder wait once for the gaps that exist then) and `-lane-redial-floor 1` (the re-dial rule's median term has a floor).
+- The hand-over line now lists the queue depths of the lanes that receive the frames.
 - **What:** the client logs every lane state change on stderr: `[lane] lane N: dialing ADDR (attempt K)`, `connect or handshake failed on TRANSPORT ADDR: REASON (attempt K, next try in X ms)`, `up on TRANSPORT`, `down after S s on TRANSPORT[: REASON]`; the dialing and failed lines are limited to one per 10 s per lane after the first two attempts. The existing `udp2nlane_lane_up` gauge reports the state per lane.
 - **Why:** a lane that could not connect was silent. A router client against a server that never answered logged only stats lines (`delivered=0`, `lane_share L0=- L1=-`), so a blocked path, a server bound to another address and a key mismatch looked identical.
 - **Result:** against a port nothing listens on the client prints `no answer to HELLO (udp blocked, or not a udp2nlane server)`; against a loopback server it prints `up on udp` and `udp2nlane_lane_up` reads 1.
