@@ -63,4 +63,5 @@ The cross-traffic cell (a shaped line, two competing TCP flows through the same 
 not against a fixed ratio. Each round runs, in the same order: the new build, TCP lanes, the previous tag's build, plain WireGuard. The cell passes when:
 - the median over three rounds of (new build / TCP lanes) is not below the previous tag's median by more than 0.05;
 - the new build's median p50 is not above plain WireGuard's, and its median p95 is not above TCP lanes';
-- the absolute ratio (UDP goodput / TCP-lane goodput, the older bar of 0.95) and the p95 against plain are **reported**, not gated: the TCP-lane arm swings between 94 and 230 Mbit from hour to hour in this cell, so a fixed ratio against it measures the swing, and UDP lanes' tail under cross traffic sits above plain WireGuard's in every build measured.
+- the absolute ratio (UDP goodput / TCP-lane goodput, the older bar of 0.95) is **reported**, not gated: the TCP-lane arm swings between 94 and 230 Mbit from hour to hour in this cell, so a fixed ratio against it measures the swing;
+- the **tail against plain WireGuard is part of the bar** (the lane's p95 not above plain's) and is **open**: UDP lanes' p95 under cross traffic (350-414 ms) sits above plain's (272 ms) in every build measured, so the verdict line shows it as a MISS marked pre-existing, not a regression of the release being judged.
