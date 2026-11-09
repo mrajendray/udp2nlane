@@ -2684,6 +2684,9 @@ impl Session {
         }
         // lossless: frames written to the dead connection that were never acknowledged go first (the kernel may have lost them)
         let unacked: Vec<Vec<u8>> = l.ring.lock().unwrap().drain(..).map(|(_, f)| f).collect();
+        if !unacked.is_empty() || !frames.is_empty() {
+            eprintln!("[lane] lane {}: ended, moving {} queued and {} unacked (lossless ring) frames to the other lanes", l.idx, frames.len(), unacked.len());
+        }
         for fr in unacked {
             match self.pick(Some(l.idx), true) {
                 Some(o) => Self::enqueue(o, fr, true),
