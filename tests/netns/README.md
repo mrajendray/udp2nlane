@@ -36,4 +36,4 @@ key and handshake tests. `U2N_CAPX` (a bit mask of lane cap experiment switches,
 
 ## The latency bar
 
-Every loaded-ping result is judged by the medal rule of [docs/handbook/limits.md](../../docs/handbook/limits.md#the-latency-bar): the scripts print the raw idle ping B (`idle_raw=`) and the raw line loss L (`line_loss=`) beside the loaded p50/p95, and the verdict names the medal per cell. Bronze or better is the release limit.
+Every loaded-ping result is judged by the tier rule of [docs/handbook/limits.md](../../docs/handbook/limits.md#the-latency-bar): the scripts print the raw idle ping B (`idle_raw=`) and the raw line loss L (`line_loss=`) beside the loaded p50/p95, and the verdict names the tier per cell (T1, T2, T3, DEGRADED). T3 or better is the release limit, T2 the goal.
