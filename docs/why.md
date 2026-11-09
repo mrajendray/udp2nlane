@@ -1,6 +1,17 @@
 # Why udp2nlane, and when not
 
-The long version of the README's first table.
+## The numbers on the front page
+
+| README says | Measured | Where |
+|---|---|---|
+| one connection about 340 Mbit/s, four lanes 456 to 486 | single stream over four per-flow lanes 337-343 Mbit; udp2nlane reference recipe 456-486 at 1 and 8 streams; ~520 Mbit fibre line, off-peak, 15 s runs, medians | real line, [real-link.md section 8](../.agent/measurements/real-link.md) |
+| 1 % loss: 209 Mbit/s of 200, plain WireGuard 5 | UDP lanes with repair, 200 Mbit paced, 1 % loss each direction, 20 ms RTT | lab, [netns.md section 19](../.agent/measurements/netns.md) |
+| TLS lanes about the same speed as TCP lanes | wss 435-481 Mbit, TCP lanes 445-485 in the same session | real line, [real-link.md section 8d](../.agent/measurements/real-link.md) |
+| UDP blocked: moves to TCP and back by itself | UDP blocked, then released: TCP with no dip, then back to UDP (`-transport auto`) | lab, [netns.md step (iii)](../.agent/measurements/netns.md) |
+| ping 29 ms instead of 161 during a download | 100 Mbit shaped link, loaded ping with and without the lane cap | lab, [netns.md step (ii)](../.agent/measurements/netns.md) |
+| about 1 to 2 ms slower than plain WireGuard on a clean line | about 1 ms over the path at the loaded median (lab, netns 5d-i); UDP lanes +2 ms over TCP lanes at the loaded median on a real line (real-link section 20) | [netns.md](../.agent/measurements/netns.md), [real-link.md](../.agent/measurements/real-link.md) |
+
+"Lab" means network namespaces on one machine (`tests/netns/`); "real line" means WireGuard and iperf3 over an actual internet path.
 
 ## The reasons
 

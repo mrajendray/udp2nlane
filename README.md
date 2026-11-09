@@ -1,65 +1,92 @@
 # udp2nlane
 
-**One UDP flow over N outbound lanes, delivered in order.** It sits under WireGuard and spreads its packets over several lanes
-(UDP, TCP, WebSocket or TLS), then puts them back in order at the far end.
+**Make one WireGuard tunnel use your whole line, keep going when the line drops packets, and need no open port at home.**
+
+## The problem
+
+Your line is fast in a speed test, but the VPN tunnel gets only part of it. A few lost packets and everything inside the
+tunnel slows to a crawl. Some networks block the UDP that WireGuard needs, and at home you often cannot open a port at all.
+
+The common cause: many lines and networks share bandwidth per connection, and a WireGuard tunnel is just one connection.
+
+## The trick
+
+A download manager gets more speed by opening several connections at once. udp2nlane does the same for one tunnel. It sends
+the tunnel's packets over several connections, called lanes, and puts them back in order on the other side, so WireGuard
+never notices. When a packet is lost on one lane, it is sent again on another lane before the programs in the tunnel notice
+the gap.
 
 ```
-WireGuard --UDP--> udp2nlane client ==== N outbound lanes ====> udp2nlane server --UDP--> WireGuard
-                                         (udp | tcp | ws | wss)
+your WireGuard ──> udp2nlane client ═══ several lanes ═══> udp2nlane server ──> WireGuard on the far side
+   (at home)          dials out          (UDP, TCP,            (on your VPS,
+                                       WebSocket or TLS)        it listens)
 ```
 
-## Why
+## What you get
 
-| Situation | What udp2nlane does | Measured | Details |
-|---|---|---|---|
-| The line limits each flow | N lanes are N flows | one stream: 337-343 Mbit on per-flow lanes, 456-486 striped ([real link 8](.agent/measurements/real-link.md)) | [why](docs/why.md#the-reasons) |
-| Loss kills TCP inside the tunnel | repairs a lost packet on another lane | 1 % loss: 209 Mbit, plain WireGuard 5 (lab, [netns 19](.agent/measurements/netns.md)) | [repair](docs/handbook/repair.md) |
-| UDP is blocked or throttled | TCP, WebSocket or TLS lanes, automatic fallback | wss 435-481 Mbit, same as TCP lanes ([real link 8d](.agent/measurements/real-link.md)) | [transports](docs/howto/transports.md) |
-| No inbound port at the site | every lane is opened by the client | nothing to open behind NAT | [relay](docs/howto/relay.md) |
-| Latency under load | CoDel intake queue, per-lane send cap | loaded ping 29 ms instead of 161 (lab, [netns step ii](.agent/measurements/netns.md)) | [cap](docs/handbook/cap.md) |
+- **The speed of several downloads from one tunnel.** On the same fibre line, one connection carried about 340 Mbit/s; the
+  same traffic over udp2nlane's four lanes carried 456 to 486.
+- **A lossy line that still runs.** With 1 % of packets lost in each direction, the tunnel still moved 209 Mbit/s of a
+  200 Mbit/s target; plain WireGuard fell to 5.
+- **It works where UDP is blocked.** Lanes can be TCP, WebSocket or TLS on port 443, and on a real line the TLS lanes ran at
+  about the same speed as TCP lanes. With automatic fallback on, a tunnel whose UDP gets blocked moves to TCP by itself and
+  moves back later.
+- **Nothing to open at home.** The client always dials out; only the server on your VPS listens.
+- **Latency that stays low while you download.** In the lab, a ping during a full-speed download took 29 ms with udp2nlane's
+  send limit and 161 ms without it.
 
-Also: a relay for sites that cannot reach each other, per-lane metrics, re-dial and parking of bad paths, a signed handshake
-and cookie. More in the [handbook](docs/handbook/README.md).
+Where each number comes from: [docs/why.md](docs/why.md).
 
 ## Is it for you?
 
-- [ ] One WireGuard flow is slow, but several parallel downloads are fast.
-- [ ] Your line loses packets and TCP in the tunnel crawls.
-- [ ] UDP is blocked where you are and you need WireGuard over TCP or TLS on 443.
-- [ ] You cannot open a port at your site, but you have a VPS.
-- [ ] Latency jumps as soon as a download starts.
+- [ ] One tunnel is slow, but several downloads at the same time are fast.
+- [ ] Your line loses packets, and video calls or downloads inside the tunnel stall.
+- [ ] You are on a network (hotel, office, campus, mobile) that blocks or slows UDP.
+- [ ] You cannot open a port at home, but you have a VPS.
+- [ ] Your ping jumps as soon as someone starts a download.
 
-Not for you if: the line is clean with no loss and no per-flow limit (plain WireGuard is simpler and about 1-2 ms faster), the
-path polices UDP (use TCP lanes), or you need IPv6 lanes today. See [limits](docs/handbook/limits.md).
+**Probably not if** your line is clean with no losses and no per-connection limit (plain WireGuard is simpler and about 1 to
+2 ms quicker), your network limits UDP to a low rate (then use TCP lanes), or you need IPv6 lanes today. More in
+[limits](docs/handbook/limits.md).
 
-## Try it in five minutes
+## Five minutes to a tunnel
 
 ```sh
-cargo build --release   # target/release/udp2nlane; keys: udp2nlane genkey > x.key, udp2nlane pubkey < x.key
+# 1. build it (Linux, Rust); make a key pair for each side with: udp2nlane genkey > x.key ; udp2nlane pubkey < x.key
+cargo build --release
 
-# server (198.51.100.10); peers holds one line: site my-site CLIENT_PUBLIC_KEY
+# 2. on your VPS: listen for lanes and hand the packets to the WireGuard there
+#    (the file "peers" holds one line: site my-home CLIENT_PUBLIC_KEY)
 udp2nlane server -listen 0.0.0.0:8300 -forward 127.0.0.1:51820 -key-file server.key -peers peers
 
-# client, behind NAT
+# 3. at home: dial out to the VPS and offer WireGuard a local port
 udp2nlane client -listen 127.0.0.1:3400 -connect 198.51.100.10:8300 -key-file client.key -server-key SERVER_PUBLIC_KEY
 ```
 
-In the client's WireGuard config: `Endpoint = 127.0.0.1:3400` and `MTU = 1380`. The rest (UDP lanes, rate, measuring):
-[getting started](docs/guide/getting-started.md).
+Then point your home WireGuard at the client: `Endpoint = 127.0.0.1:3400` and `MTU = 1380`.
+For UDP lanes, setting your line's rate and measuring the result: [getting started](docs/guide/getting-started.md).
 
-## How it works
+## Behind the curtain
 
-- Every datagram goes to the least loaded of N lanes.
-- The far end holds early arrivals and delivers in order.
-- A UDP lane resends a lost datagram on another lane.
-- A per-lane send cap and a CoDel queue keep the bottleneck queue short.
+- Each packet goes to whichever lane has the least waiting. [Scheduler](docs/handbook/scheduler.md)
+- The receiving side holds early packets and releases them in order. [Architecture](docs/handbook/architecture.md)
+- A UDP lane notices a lost packet and sends it again on a different lane. [Repair](docs/handbook/repair.md)
+- Each lane limits its own sending rate so the line's buffer stays short. [Cap](docs/handbook/cap.md)
 
-More: [architecture](docs/handbook/architecture.md).
+A few words used in the docs:
 
-## Status
+- **lane**: one connection between client and server; a tunnel uses several.
+- **stripe**: spreading one tunnel's packets across the lanes.
+- **repair**: resending a lost packet on another lane.
+- **cap**: a lane's own speed limit, adjusted all the time, that keeps queues short.
+- **relay**: a server that joins two sites which cannot reach each other.
 
-Version 0.0.56, experimental: tested in network namespaces and measured on real links, not yet production-proven. Both ends
-must run the same version; Linux only. See the [CHANGELOG](CHANGELOG.md) and [limits](docs/handbook/limits.md).
+## Where it comes from
+
+udp2nlane was built for one home fibre line with a lossy uplink and for a small router on mobile data. Every change was
+measured in a lab and on real lines. It is at version 0.0.56 after many small steps: experimental, both ends must run the same
+version, and not yet proven in long production use. The whole story is in the [CHANGELOG](CHANGELOG.md) and
+[docs/why.md](docs/why.md).
 
 ## Docs
 
