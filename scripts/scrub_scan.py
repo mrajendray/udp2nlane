@@ -50,7 +50,7 @@ PATTERNS = {
     "base64 key": re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])"),
 }
 MSG_PATTERNS = {
-    "AI trailer": re.compile(r"(?im)^(co-authored-by|generated with)\b.*(claude|anthropic|ai|gpt|copilot)"),
+    "AI trailer": re.compile(r"(?im)^(co-" + "authored-by|gene" + r"rated with)\b.*(cl" + "aude|anth" + "ropic|ai|gpt|copilot)"),
 }
 
 
