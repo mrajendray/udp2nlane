@@ -372,6 +372,7 @@ struct Cfg {
     lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
+    lane_tail_repair: bool, // -lane-tail-repair 0|1 (default 0, 0.0.58 dev): frames of a datagram that slid out of the 256-bit ack window unjudged are judged lost and retransmitted instead of freed
     lane_gso: bool, // -lane-gso 0|1 (default 1 since 0.0.57; falls back by itself when the kernel refuses): UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String, // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
     connect_udp: String, // -connect-udp HOST:PORT (client): every lane is a UDP lane
@@ -457,6 +458,7 @@ fn parse(args: &[String]) -> Cfg {
         lane_cap: true,
         gather_us: 1000,
         lane_gro: true,
+        lane_tail_repair: false,
         lane_gso: true,
         listen_udp: String::new(),
         connect_udp: String::new(),
@@ -526,6 +528,7 @@ fn parse(args: &[String]) -> Cfg {
             "probe-s" => c.probe_s = v.parse().unwrap_or(60).max(1),
             "behind-proxy" => c.behind_proxy = v != "0",
             "lane-gso" => c.lane_gso = v != "0",
+            "lane-tail-repair" => c.lane_tail_repair = v == "1",
             "cap-rule" => c.cap_rule = v.parse().unwrap_or(4),
             "lanes-udp" => c.lanes_udp = v.parse().unwrap_or(usize::MAX),
             "lane-cap" => c.lane_cap = v != "0",
@@ -3462,6 +3465,10 @@ pub static RX_CALLS: AtomicU64 = AtomicU64::new(0); // recvmmsg calls that retur
 pub static RX_MSGS: AtomicU64 = AtomicU64::new(0); // messages those calls returned (one per skb handed up)
 pub static RX_SEGS: AtomicU64 = AtomicU64::new(0); // datagrams in them (with UDP_GRO one message holds several)
 pub static TX_CALLS: AtomicU64 = AtomicU64::new(0); // sendmmsg calls of the UDP lanes
+pub static TX_EAGAIN: AtomicU64 = AtomicU64::new(0); // sendmmsg answers WouldBlock: the writer waits for the socket and retries the tail
+pub static TX_SHORT: AtomicU64 = AtomicU64::new(0); // sendmmsg took fewer messages than offered: the writer retries the tail
+pub static TX_ERR: AtomicU64 = AtomicU64::new(0); // sendmmsg failed with another error (or took none): the rest of the batch is dropped
+pub static TAIL_REPAIR: AtomicBool = AtomicBool::new(false); // -lane-tail-repair 1 (0.0.58): a datagram that slid out of the ack window unjudged is judged lost and repaired
 pub static TX_MSGS: AtomicU64 = AtomicU64::new(0); // messages in them (a UDP_SEGMENT run is one)
 pub static TX_DGRAMS: AtomicU64 = AtomicU64::new(0); // datagrams in them
 
@@ -5373,6 +5380,7 @@ async fn real_main() {
         std::process::exit(2);
     }
     let mut cfg = parse(&args[2..]);
+    TAIL_REPAIR.store(cfg.lane_tail_repair, Relaxed);
     if cfg.listen.is_empty() {
         eprintln!("-listen is required");
         std::process::exit(2);
