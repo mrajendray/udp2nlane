@@ -4,7 +4,7 @@
 - 0.5x of plain WireGuard (177 and 214 Mbit against 358-379), loaded p50 55-77 ms against plain 46; one stream is fine (217-222 Mbit).
 - The cap saw-tooths: 51-63 delay cuts in 25 s, the bucket 420 -> 114-215 -> 420 Mbit; the floor was learnt at 23-24 ms while the
   raw idle ping is 30 ms (full-size packets); 29-44 % of the server's retransmits were spurious, 14.6k late frames on the router.
-- 0.0.53 matched plain on the same router (373 against 368-378 Mbit).
+- (Corrected 2026-11-10, round 202: the 0.0.53 read of 373 Mbit was plain WireGuard; the 0.0.53 build gives 197 Mbit on the same router today. There is no regression: the router is CPU-bound, the lane costs 1.7-1.9x plain per Mbit. Flags 1 and 2 below are therefore not needed; flag 3 (reorder-aware tail repair) is: 23-34 % of the retransmits were spurious.)
 
 ## Reading of the code (src/main.rs, the cap rule 4 loop and the drain probe)
 - The floor (`fkeep`) is the minimum of the raw ack RTT samples; it may fall at any time (one sample), and rises only through an unlimited
