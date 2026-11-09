@@ -393,3 +393,22 @@ The 2026-11-09 router round showed 1-stream down 50 / 66 Mbit against plain 129;
 Floor bits on wander 40 (job 105, three runs each, Mbit): default 106 / 106 / 108, bit 512 94 / 105 / 97, bit 1024 106 / 107 / 93: no variant is better than the default, the 85 of the gate run is spread, not a regression. The default stays.
 
 OPEN POINT (23e): under a wandering path delay 0.0.55 gave 21-23 Mbit, 0.0.56 gives 85-109, but the delay is NOT held down (p50 140-224 ms at wander 40 against a 190 ms buffer; plain WireGuard moves between 90 and 172 ms from run to run). A delay threshold that follows the delay variance over seconds is a post-v0.1 cap item; the router round with the fixed script is the real judge.
+
+### 23g. Lane GSO by default, and the single-flow standing queue at 130 Mbit (udp2nlane 0.0.56, sha 4ae2791a; lab jobs 111-118, 2026-11-09)
+
+**Lane GSO.** `-lane-gso` was off by default (only GRO and the WireGuard-side `-udp-gso` were on). On a 2 vCPU host (480 Mbit shaped, 4 streams down) UDP lanes carried 251-258 Mbit by default against 387-396 with `-lane-gso 1` and 383-399 for TCP lanes; the receiver got 1.0 datagram per message by default and 8.7-8.8 with GSO. The tool was below half a core in all arms (31-46 %); the host was 85-88 % busy, mostly kernel and softirq: the deficit was missing sender batching, not the tool and not a policed uplink. On home (20 cores, 450 Mbit) there is no deficit (UDP 393, TCP lanes 390-392). From 0.0.57 `-lane-gso` defaults to 1 (the code falls back for good on EIO, EOPNOTSUPP, EINVAL, ENOPROTOOPT).
+
+| Check with GSO on (0.0.56 binary) | Result |
+|---|---|
+| guard x3, 8 streams, 450 Mbit (job 114) | 388-389 Mbit, p50 31.5-31.8 ms, every-minute p95 38.2-40.8 ms (without GSO two minutes at 42.7-43.7); cuts 400-403 against 610 in 0.0.55: fewer cuts at equal latency |
+| cross traffic at the real rate (job 115) | UDP 171 / 158 Mbit against TCP lanes 128 / 131 |
+| 2 vCPU host, 30 s cells (job 117), GSO UDP against TCP lanes | 8 streams down / up 1.13x / 1.11x, p50 70.5 / 71.7 against 97.4 / 96.1 ms; 1 stream down / up 0.93x / 0.93x (387 / 389 against 418 Mbit), p50 +3-5 ms |
+
+**Single-flow standing queue at 130 Mbit, bimodal (open, not a GSO question).** One stream down on a 130 Mbit link with 20 ms path delay and a 3 MB buffer, rule 4 (jobs 116 and 118, 60 s runs): the loaded p50 is either about 50 ms (the floor plus a few ms) or 110-226 ms (a standing queue the cap does not remove), run to run, in both arms. Goodput is 110-115 Mbit in every run.
+
+| Runs (116 + 118) | p50 about 50 ms | p50 110-226 ms |
+|---|---|---|
+| lane GSO off | 5 of 14 | 9 of 14 |
+| lane GSO on | 9 of 14 | 5 of 14 |
+
+Ten-run job 118 alone: GSO off 3 of 10 in the low mode (median p50 148 ms), GSO on 7 of 10 (median 50.6 ms). The direction favours GSO, but the mode is not set by GSO (both arms show both modes); it joins the wander-latency item (23e) after v0.1.
