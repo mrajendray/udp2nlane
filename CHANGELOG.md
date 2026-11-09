@@ -1,0 +1,271 @@
+# Changelog
+
+One line of versions, `0.0.N`, each tagged `v0.0.N`. New behaviour arrives behind a flag and becomes a default only with the
+measurement that justifies it. Results below come from the version commits and the development notes in `.agent/`;
+"netns" means the network-namespace suites in `tests/netns/`, "real link" a WireGuard + iperf3 run over an actual internet
+path (a ~520 Mbit fibre line with a lossy uplink, idle RTT about 20 ms, unless stated). Where a version says both ends must
+match, the wire format changed.
+
+The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
+(0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
+
+## 0.0.56 (2026-11-09)
+- **What:** the UDP lane cap restores a delay cut that did not lower the delay within its drain time (the queue was not
+  ours); after two such cuts, and only with real loss on some lane, a 30 s loss-only mode stops delay cuts and ends at once
+  when the shared queue grows past twice its entry value; the cap's loss judgement counts retransmits minus spurious ones;
+  the git short hash is in `--version`; experimental mask bits 512..8192.
+- **Why:** with cross traffic through the same bottleneck the cap kept cutting against a queue other flows built, and
+  spurious retransmits under wandering delay were read as loss.
+- **Result (netns, five-gate repeat on one build):** guard 388 Mbit, p50 31.1 / p95 38.6 ms; cross traffic UDP lanes
+  203 / 181 Mbit against TCP lanes 110 / 133; up-then-down 388 Mbit 31.6 / 40.4 ms; wander (one stream) 21-23 -> 85-109 Mbit
+  from the spurious-retransmit fix; fault suites 9/9 on UDP and TCP lanes; 40 unit tests. Latency under wandering delay is
+  still open.
+
+## 0.0.55 (2026-11-08)
+- **What:** lane cap rule 4 without the stale-floor blind spot: the floor falls any time and rises only through an unlimited
+  5 s slot or a drain probe; every cap timing in floor-RTT units; a session-wide shared cut is built but off by default; re-dial
+  share without spurious retransmits (new counters `lane_udp_spurious_total`, `_bytes_total`), no strike while the lane's queue
+  estimate is above its threshold.
+- **Why:** a floor learnt once could stay stale for 60 s and let a standing queue build.
+- **Result (netns, 450 Mbit, 8 streams):** 180 s download 388 Mbit, p50 31.1 / p95 38.3 ms flat over the three minutes (the
+  old rule drifted from 31.4 / 42.8 to 67.9 / 113.0); fault suites 9/9 on UDP and TCP lanes. The shared cut left a standing
+  queue in a bisect, hence off.
+
+## 0.0.54 (2026-11-08)
+- **What:** `-udp-wait-auto` (off by default): reorder wait = clamp(6 x max RTT, 120..500 ms) when every live lane is UDP.
+- **Result (netns, 1 % loss, 200 Mbit):** wait 0.12 s, p50/p95 unchanged (39.4/48.4 against 39.3/48.8 ms), 2 skipped.
+
+## 0.0.53 (2026-11-08)
+- **What:** lane cap rule 4 (default): a jitter-robust delay signal (3 windows above max(5 ms, 2 x jitter)), a mute after a cut
+  takes effect, floor 0.5 x delivery rate, growth bounded to 1.1 x delivery rate; queue, jitter, threshold and bandwidth
+  estimate metrics.
+- **Result (netns):** tbf 395 Mbit at p50 34 ms; wandering delay 241 Mbit where rule 2 gave 35. On an aarch64 router over 5G
+  the 8-stream download matched plain WireGuard in the same minutes (373 against 368-378 Mbit).
+
+## 0.0.52 (2026-11-08)
+- **What:** UDP lane security: a stateless cookie (SipHash) as the challenge, an ephemeral X25519 exchange bound into the
+  Ed25519 transcripts, a SipHash-2-4 tag on every datagram header verified before parsing. Both ends must match.
+- **Why:** a public UDP port must not let unauthenticated packets cost signature checks or state, and the lane token, acks and
+  migration must not be forgeable.
+- **Result:** fault suites 9/9 on TCP and UDP lanes; 40 unit tests; CPU at 200 Mbit unchanged; handshake floods at 50 kpps
+  leave a 200 Mbit session untouched (+11 points of one core).
+
+## 0.0.51 (2026-11-08)
+- **What:** the cap cuts on loss only together with a delay rise or above 10 % loss (`-cap-rule 2`, default; 1 = fast climb
+  after any cut; 0 = the 0.0.50 rule), with a fast climb back after loss cuts.
+- **Result:** fault suites 9/9 on TCP and UDP lanes.
+
+## 0.0.50 (2026-11-08)
+- **What:** acks sent at once on a gap and on a 2 ms timer; lane counters stay monotonic across re-dials; frames that arrive
+  after their gap was skipped are attributed (`late_after_skip_*`). **Result:** fault suites pass.
+
+## 0.0.49 (2026-11-08)
+- **What:** a lane re-dialed 3 times in 5 minutes without a cure is parked for 10 minutes (with metrics).
+- **Result:** fault suites 9/9 on TCP and UDP lanes.
+
+## 0.0.48 (2026-11-08)
+- **What:** UDP joins the transport tiers (udp > tcp > ws > wss, with a UDP probe; `-transport udp|auto`); mixed sessions
+  (`-lanes-udp K`); the cap's loss rule needs 1 MB and two judgements in a row above 2 %.
+- **Result:** fault suites 9/9 on TCP and UDP lanes; with UDP blocked the session moves to TCP without a dip and back to UDP
+  when it returns; on a healthy 1 % line no loss cuts at 200 Mbit.
+
+## 0.0.47 (2026-11-08)
+- **What:** per-lane send-rate cap for UDP lanes (loss/delay rule with a raw-RTT floor, x1.2 growth, session bucket = sum of
+  caps, default on, queue bounded to `-queue-ms`); a missed wake-up fixed.
+- **Why:** without TCP's congestion control a UDP lane fills the bottleneck queue. **Result (netns):** tbf 100 Mbit loaded
+  ping 29 ms against 161 ms; 1 Gbit, 8 streams 840 Mbit against 903 for plain WireGuard.
+
+## 0.0.46 (2026-11-08)
+- **What:** UDP lanes report sent, acked and retransmitted bytes, so the lane-weight and re-dial rules of TCP lanes run on
+  them. **Result (netns):** 1 % loss 205 Mbit (1 stream), 200 (8 streams); a bad lane re-dialed with 0 skipped.
+
+## 0.0.45 (2026-11-08)
+- **What:** a skip notice for frames given up (control channel 255), so the receiver does not wait for them. Both ends must
+  match. **Result:** fault suites over UDP 9/9; 34 unit tests.
+
+## 0.0.44 (2026-11-08)
+- **What:** loss repair for the UDP lane: inflight store, 256-bit ack window, loss judging (packet threshold 3, time threshold
+  9/8 RTT), retransmission on another lane charged to the bucket, a probe timeout for tail loss, hand-over when a lane
+  ends; adaptive gather; `-lane-retx-cap` (off). Both ends must match.
+- **Result (netns, 200 Mbit offered):** 1 % loss per direction 209 Mbit; 8 streams 211 against TCP lanes 199; one lane at
+  30 % loss 210 Mbit; fault suites over UDP 9/9.
+
+## 0.0.43 (2026-11-08)
+- **What:** repair step one: a per-lane inflight store (frames kept until judged, freed on ack), no retransmission yet.
+- **Result (x86, 200 Mbit):** tool CPU ticks 478 / 511 against 492 / 541 for 0.0.42.
+
+## 0.0.42 (2026-11-08)
+- **What:** `-lane-gather-us`: on thin flowing traffic the UDP lane writer waits up to N us or 8 datagrams to batch (off).
+- **Result (x86 netns, 30 Mbit):** datagrams per sendmmsg 1.41 -> 3.19 at 1000 us, ping +1.6 ms.
+
+## 0.0.41 (2026-11-08)
+- **What:** `-udp-gso` on by default (GSO towards the local WireGuard socket, falls back by itself).
+- **Result (aarch64 router):** busy time per Mbit 0.50 -> 0.36 %; the loopback hop to WireGuard was the cost.
+
+## 0.0.40 (2026-11-07)
+- **What:** received frames reuse pooled buffers, no allocation per frame in steady state.
+
+## 0.0.39 (2026-11-07)
+- **What:** `-lane-gro` (UDP_GRO on the lane sockets, segments split in user space), batch counters.
+- **Result (router):** 1.9-2.0 datagrams per message, 5-8 % of the tool's CPU saved.
+
+## 0.0.38 (2026-11-07)
+- **What:** `-lane-gso` falls back to plain sendmmsg on kernels without UDP_SEGMENT.
+- **Result (router CPU gate):** the datagram lane without repair cost 2.4x plain WireGuard per Mbit; this started the CPU work
+  of 0.0.39-0.0.42.
+
+## 0.0.37 (2026-11-07)
+- **What:** UDP lanes, step 2: a lane carried in UDP datagrams without repair (`-listen-udp`, `-connect-udp`, `-lane-gso`),
+  sendmmsg/recvmmsg batches, reset, metrics. **Result:** the fault suite runs over UDP lanes (recovery tests not expected to
+  pass before repair).
+
+## 0.0.36 (2026-11-07)
+- **What:** process CPU and WireGuard packet counters in the metrics, as the baseline for the UDP lane.
+
+## 0.0.35 (2026-11-07)
+- **What:** `-transport auto`: fallback after two failed connects and probe-back to the better transport; `-behind-proxy 1`;
+  transport and ws overhead metrics.
+- **Result:** fault suite 9/9 over ws; netns: tcp blocked -> ws -> wss and back, 20,000 frames/s received in every phase. Real link:
+  ws lanes as fast and as cheap per packet as TCP lanes; a per-flow WebSocket tunnel collapsed to 50 / 119 Mbit upload on the
+  same lossy line.
+
+## 0.0.34 (2026-11-07)
+- **What:** wss transport (rustls with ring, pinned self-signed certificate or CA), `-listen-wss`, `-connect-wss`.
+- **Result (real link):** wss holds the TCP-lane numbers; TLS costs about 10-15 % CPU per packet on the download side.
+
+## 0.0.33 (2026-11-07)
+- **What:** generic lane I/O and the ws transport (`-listen-ws`, `-connect-ws`), tested through a reverse proxy.
+- **Result:** 120,000 / 120,000 packets direct, through the proxy and with a lane reset through the proxy; the proxy adds about
+  0.3 ms to the median.
+
+## 0.0.32 (2026-11-07)
+- **What:** `-threads` default 1; the reader reads into one buffer; `-rcvlowat`; `-udp-gso`.
+- **Why:** on the real link one worker cost 15-17 us per received packet against 20-33 with two. **Result:** fault suite 9/9.
+
+## 0.0.31 (2026-11-07)
+- **What:** `-listen-chan K:PORT[:HOST:WGPORT]`: a relay client can send frames to its WireGuard before WireGuard has sent
+  anything; `-udp-gso` code (not yet on); the reader without a buffered wrapper.
+
+## 0.0.30 (2026-11-07)
+- **What:** `route_down` counts frames for a site whose lanes are all down; relay test scripts for the second-hop cost and
+  relay faults (relay restart, site client kill, black-holed lane).
+
+## 0.0.29 (2026-11-07)
+- **What:** device ports: a dual-stack public UDP port per site on the relay, dynamic channels 64..255, `-device-forward`,
+  roaming by new source address, per-source bucket and allocation limiter, per-port metrics; `-threads N`.
+- **Result:** fault suite check 9 (device ports and roaming) passes.
+
+## 0.0.28 (2026-11-07)
+- **What:** `-metrics` endpoint (Prometheus text, histograms, per-lane labels, relay counters, site addresses); static
+  aarch64 musl build. **Result:** fault suite checks 7 (relay) and 8 (metrics) pass.
+
+## 0.0.27 (2026-11-07)
+- **What:** Ed25519 identities (U2N4 handshake; `-key-file`, `-server-key`, `-peers`; `genkey`, `pubkey`); relay mode with
+  static routes (`-listen-chan`, per-site rate and intake, takeover log); a client can hold a list of sessions. Both ends must
+  match.
+- **Result:** identity checks pass (unknown key 0 delivered, wrong server key 0); relay routes 3000 / 3000 in order.
+
+## 0.0.26 (2026-11-07)
+- **What:** renamed udp2ntcp -> udp2nlane; per-client keys (U2N3 handshake with key id, `-keys FILE`, `-key-id N`); a channel
+  byte reserved in the frame header (bit 14); `chan_drop` counter. Both ends must match.
+
+## 0.0.25 (2026-11-07)
+- **What:** `-rate-law 4`, an experimental rate controller (cruise / probe / emergency) with simulator tests, `-delay-target`.
+- **Result:** fails against the netns policer; kept experimental.
+
+## 0.0.24 (2026-11-07)
+- **What:** re-dial and lane weight need at least 2 MB in a window of up to 15 s and at least 30 retransmitted segments.
+- **Why:** at 20 Mbit the re-dial fired about once a minute on noise.
+
+## 0.0.23 (2026-11-07)
+- **What:** an epoch reset also clears the lossless ring, parked frames and the channels of unconnected lanes.
+- **Why:** since 0.0.16, a server restart under load with `-lossless 1` replayed the old session's frames into the new one and
+  lost most of the traffic for seconds. **Result:** server restart under load 70,016 / 70,016 delivered.
+
+## 0.0.22 (2026-11-07)
+- **What:** cleanup: defaults = the reference recipe; `-psk-file`; queue and lowat sized from the smoothed delivery rate; one
+  loss-share estimator; bounded fast path; `udp_out_drop` and `fast_drop` counters; `-qdelay` and `-qmax` removed.
+
+## 0.0.21 (2026-11-07)
+- **What:** `-lane-weight`: traffic leaves a degrading lane before a re-dial fires.
+- **Result (netns):** p50 back to the clean value with the weight alone.
+
+## 0.0.20 (2026-11-07)
+- **What:** the rate-auto law back to v2; the `-rtt-auto` reorder-wait floor raised to 500 ms.
+- **Why:** a 200 ms floor caused skips and slow single streams during BBR ProbeRTT stalls (200-290 ms).
+
+## 0.0.19 (2026-11-07) - failed experiment
+- **What:** rate-auto law v3 with a ceiling at the last bad rate. **Result:** failed in netns; reverted in 0.0.20.
+
+## 0.0.18 (2026-11-07)
+- **What:** rate-auto law v2 (500 ms steps, +2 % / +5 %).
+
+## 0.0.17 (2026-11-07)
+- **What:** sizes as time: `-queue-ms`, `-lowat-ms`, `-udpbuf-ms`, `-rtt-auto`; the reorder ring grows with the packet rate
+  (`-hold` overrides).
+- **Why:** fixed-size queues meant latency rose as the rate fell.
+
+## 0.0.16 (2026-11-06)
+- **What:** `-lane-redial 1`: a lane whose retransmitted share over 3 s is above 1 % and 3x the others' median twice in a row is
+  reset and dialled again from a new source port. **Result (netns):** 3 % loss on one lane gone in about 3 s, 0 skipped.
+
+## 0.0.15 (2026-11-06)
+- **What:** `-lossless 1`: a per-lane ring of written frames trimmed by the bytes TCP has acknowledged, replayed on lane death;
+  `-test-kill-rst`. **Result:** hard lane kill: 0 lost.
+
+## 0.0.14 (2026-11-06)
+- **What:** session epoch, handshake nonce and client reset (`-epoch 1`), `-test-seq-start`.
+- **Result:** sequence wrap 30,016 / 30,016; a server restart under load resumes in under 1 s.
+
+## 0.0.13 (2026-11-06)
+- **What:** `-lane-rest 1`: a lane rests (gets no new frames) across its BBR min-RTT probe. Tagged after 0.0.14 and 0.0.15,
+  whose code it contains behind flags.
+- **Result (later, netns):** p99 one-way delay 194 -> 40 ms.
+
+## 0.0.12 (2026-11-06)
+- **What:** `-rate-auto MIN:MAX` with `-loss-target`: the bucket follows the lanes' retransmitted share. A limiter, not a tuner.
+
+## 0.0.11 (2026-11-06)
+- **What:** a user-space intake queue with CoDel (`-intake-delay`), the one place where latency is spent on purpose.
+- **Result (netns, 1 % upload loss):** 409/416 Mbit where a 1 MB buffer gave 234-278.
+
+## 0.0.10 (2026-11-06)
+- **What:** `-rate-total MBIT`: one token bucket for all lanes at the intake, so a weak lane's share moves to the others.
+- **Result:** removes the 2-3 s upload collapses of equal per-lane caps.
+
+## 0.0.9 (2026-11-06)
+- **What:** cleanup: removed the features that did not help (soft queue length, replay on recovery, lane health, adaptive
+  wait); defaults = the tested configuration (4 lanes, fast path at 150 bytes, hedge on, batch 32, wait 500 ms). Shares a
+  commit with 0.0.10. A stall-evacuation experiment was rejected (source kept in `.agent/research/experiments/`).
+
+## 0.0.8 (2026-11-06)
+- **What:** robustness: dead-peer detection, one-pass gap expiry, requeue fixes, input checks, session expiry, lane-state
+  counters, allocator limits; parity removed.
+- **Result:** 100 client restarts x 4 rounds without leaking file descriptors or sessions.
+
+## 0.0.7 (2026-11-06)
+- **What:** hold-time histogram, overflow and retransmit counters, `-pacing-total`.
+
+## 0.0.6 (2026-11-06)
+- **What:** experiments behind flags: `-soft-qlen`, `-parity N` (XOR), `-replay-on-recovery`, `-test-drop-every`.
+- **Result:** judged the wrong approach after review and removed in 0.0.8 / 0.0.9 (replay copied the wrong frames, parity
+  cannot repair a lane stall and costs its overhead).
+
+## 0.0.5 (2026-11-06)
+- **What:** backpressure instead of tail drop; never skip a gap by default; late and duplicate datagrams dropped at the receiver.
+- **Result (real link, alternating with per-flow lanes, 36 runs each, medians):** 1 stream 406 / 459 Mbit up / down against
+  294 / 442; loaded ping 24 / 40 ms against 39 / 50.
+
+## 0.0.4 (2026-11-06)
+- **What:** the writer puts frames straight into the socket in batches; the reorder timer is armed from arrival times; requeue
+  on lane death.
+
+## 0.0.3 (2026-11-06)
+- **What:** one tokio channel per lane; the reorder buffer owned by one task (no mutex).
+
+## 0.0.2 (2026-11-06)
+- **What:** buffer reuse, `--version`; lane health, adaptive reorder wait, small-packet fast path, hedging, recvmmsg/sendmmsg.
+- **Result (real link, 4 lanes, 8 streams):** 238 / 370 Mbit up / down with the 0.0.1 flags, 392 / 460 with all features.
+
+## 0.0.1 (2026-11-06)
+- **What:** the Rust port of the Go prototype, wire-compatible with it.
