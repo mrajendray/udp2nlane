@@ -267,6 +267,12 @@ pub struct UState {
     pub ack_jump: [AtomicU64; 5], // by how many pn they advanced: <= 8, <= 16, <= 32, <= 64, > 64
     pub pto_count: AtomicU32,     // probe timeouts fired since the last ack that advanced
     pub pto_total: AtomicU64,
+    pub judged_dg: AtomicU64, // datagrams judged lost (ack sweep and probe), the denominator of the spurious share
+    pub reorder_extra_ns: AtomicI64, // -lane-reorder-adapt: added to the time threshold while the lane's losses prove spurious
+    pub pkt_extra: AtomicU32,        // ... and to the packet threshold
+    rw_t: AtomicI64,                 // start of the current adaptation window
+    rw_judged: AtomicU64,
+    rw_spur: AtomicU64,
     pub handed_over: AtomicU64, // frames of a dead connection's store given to the other lanes
     pub slid: AtomicU64, // frames whose datagram slid out of the ack window unjudged (not repaired)
 }
@@ -298,7 +304,19 @@ const PKT_THRESHOLD: u32 = 3;
 
 /// the loss judgement of one stored datagram against an ack (RFC 9002 section 6.1, pn arithmetic modulo 2^32): None = newer than the largest acked (not judgeable yet).
 /// `d` = largest - pn, `win` bit k = pn (largest - k) was received, `largest_sent` = send time of the largest acked datagram, `thr_ns` = the time threshold.
+#[cfg(test)]
 fn judge_one(d: u32, acked: bool, sent_ns: i64, largest_sent: i64, thr_ns: i64) -> Option<Verdict> {
+    judge_one_pkt(d, acked, sent_ns, largest_sent, thr_ns, PKT_THRESHOLD)
+}
+
+fn judge_one_pkt(
+    d: u32,
+    acked: bool,
+    sent_ns: i64,
+    largest_sent: i64,
+    thr_ns: i64,
+    pkt: u32,
+) -> Option<Verdict> {
     if (d as i32) < 0 {
         return None;
     }
@@ -306,7 +324,7 @@ fn judge_one(d: u32, acked: bool, sent_ns: i64, largest_sent: i64, thr_ns: i64) 
         if acked {
             return Some(Verdict::Acked);
         }
-        if d >= PKT_THRESHOLD || (largest_sent > 0 && largest_sent - sent_ns >= thr_ns) {
+        if d >= pkt || (largest_sent > 0 && largest_sent - sent_ns >= thr_ns) {
             return Some(Verdict::Lost);
         }
         return Some(Verdict::Keep);
@@ -412,6 +430,12 @@ impl UState {
             slid: AtomicU64::new(0),
             pto_count: AtomicU32::new(0),
             pto_total: AtomicU64::new(0),
+            judged_dg: AtomicU64::new(0),
+            reorder_extra_ns: AtomicI64::new(0),
+            pkt_extra: AtomicU32::new(0),
+            rw_t: AtomicI64::new(0),
+            rw_judged: AtomicU64::new(0),
+            rw_spur: AtomicU64::new(0),
             handed_over: AtomicU64::new(0),
             ack_rx: AtomicU64::new(0),
             ack_jump: [
@@ -577,7 +601,8 @@ impl UState {
         } else {
             0
         };
-        let thr_ns = (self.srtt_us.load(Relaxed) as i64).max(latest_rtt_us) * 1000 * 9 / 8;
+        let thr_ns = (self.srtt_us.load(Relaxed) as i64).max(latest_rtt_us) * 1000 * 9 / 8
+            + self.reorder_extra_ns.load(Relaxed);
         let (freed, lost) = self.sweep(largest, &win, sent, thr_ns);
         if !freed.is_empty() {
             l.d_back
@@ -623,8 +648,49 @@ impl UState {
                 }
             }
         }
+        self.adapt_reorder(now);
         if !lost.is_empty() {
             self.repair(s, l, lost, now);
+        }
+    }
+
+    /// -lane-reorder-adapt: every 250 ms compare the datagrams judged lost with those of them that turned out to have arrived: above 20 % spurious (from 20 judged)
+    /// the time threshold grows by srtt/4 (up to +1 x srtt) and the packet threshold by 1 (up to +13); in a quiet window both halve
+    fn adapt_reorder(&self, now: i64) {
+        if !crate::REORDER_ADAPT.load(Relaxed) {
+            return;
+        }
+        let t0 = self.rw_t.load(Relaxed);
+        if t0 == 0 {
+            self.rw_t.store(now, Relaxed);
+            return;
+        }
+        if now - t0 < 250_000_000 {
+            return;
+        }
+        let (j, sp) = (
+            self.judged_dg.load(Relaxed),
+            self.retx_spurious_judged.load(Relaxed),
+        );
+        let (dj, ds) = (
+            j.saturating_sub(self.rw_judged.load(Relaxed)),
+            sp.saturating_sub(self.rw_spur.load(Relaxed)),
+        );
+        self.rw_t.store(now, Relaxed);
+        self.rw_judged.store(j, Relaxed);
+        self.rw_spur.store(sp, Relaxed);
+        let srtt = self.srtt_us.load(Relaxed) as i64 * 1000;
+        let (ex, pk) = (
+            self.reorder_extra_ns.load(Relaxed),
+            self.pkt_extra.load(Relaxed),
+        );
+        if dj >= 20 && ds * 5 > dj {
+            self.reorder_extra_ns
+                .store((ex + srtt / 4).min(srtt.max(5_000_000)), Relaxed);
+            self.pkt_extra.store((pk + 1).min(13), Relaxed);
+        } else if ex > 0 || pk > 0 {
+            self.reorder_extra_ns.store(ex / 2, Relaxed);
+            self.pkt_extra.store(pk / 2, Relaxed);
         }
     }
 
@@ -651,7 +717,9 @@ impl UState {
             // -lane-tail-repair (0.0.58 dev): every stored datagram older than the time threshold (srtt x 9/8 + 5 ms) is judged lost together, at most 512 per probe,
             // so a burst that ends the traffic is repaired at once instead of two datagrams per probe; the repair() age and attempt limits and the session bucket still apply
             let tail = crate::TAIL_REPAIR.load(Relaxed);
-            let thr = self.srtt_us.load(Relaxed) as i64 * 1000 * 9 / 8 + 5_000_000;
+            let thr = self.srtt_us.load(Relaxed) as i64 * 1000 * 9 / 8
+                + 5_000_000
+                + self.reorder_extra_ns.load(Relaxed);
             let mut n_lost = 0usize;
             loop {
                 let more = if tail {
@@ -674,11 +742,13 @@ impl UState {
                 }
                 lp.push_back((e.pn, eb));
             }
+            self.judged_dg.fetch_add(n_lost as u64, Relaxed);
             while lp.len() > 4096 {
                 lp.pop_front();
             }
             self.inflight_n.store(g.ents.len() as u32, Relaxed);
         }
+        self.adapt_reorder(now);
         self.pto_count.fetch_add(1, Relaxed);
         self.pto_total.fetch_add(1, Relaxed);
         l.d_bretx
@@ -717,6 +787,7 @@ impl UState {
         let mut tmp_f = std::mem::take(&mut g.tmp_f);
         tmp_e.clear();
         tmp_f.clear();
+        let pkt = PKT_THRESHOLD + self.pkt_extra.load(Relaxed);
         while let Some(&e) = g.ents.front() {
             if (largest.wrapping_sub(e.pn) as i32) < 0 {
                 break;
@@ -735,7 +806,7 @@ impl UState {
         let mut it = tmp_f.drain(..);
         for e in tmp_e.iter() {
             let dd = largest.wrapping_sub(e.pn);
-            let v = judge_one(dd, win_bit(win, dd), e.sent_ns, largest_sent, thr_ns)
+            let v = judge_one_pkt(dd, win_bit(win, dd), e.sent_ns, largest_sent, thr_ns, pkt)
                 .unwrap_or(Verdict::Keep);
             let mut eb = 0u32;
             for _ in 0..e.n {
@@ -770,6 +841,7 @@ impl UState {
             g.frames.push_front(f);
         }
         if !lost_pn.is_empty() {
+            self.judged_dg.fetch_add(lost_pn.len() as u64, Relaxed);
             let mut lp = self.lostpn.lock().unwrap();
             lp.extend(lost_pn);
             while lp.len() > 4096 {
@@ -1987,6 +2059,39 @@ mod tests {
         assert_eq!(
             judge_one(u32::MAX.wrapping_sub(0).wrapping_sub(1), false, 0, 0, 0),
             None
+        );
+    }
+
+    #[test]
+    fn reorder_adapt_grows_on_spurious_losses_and_decays_when_quiet() {
+        crate::REORDER_ADAPT.store(true, Relaxed);
+        let u = UState::new(1);
+        u.srtt_us.store(40_000, Relaxed); // 40 ms
+        u.adapt_reorder(1_000_000_000); // starts the window
+                                        // 100 datagrams judged lost, 40 of them turned out to have arrived: above 20 %
+        u.judged_dg.store(100, Relaxed);
+        u.retx_spurious_judged.store(40, Relaxed);
+        u.adapt_reorder(1_300_000_000);
+        assert_eq!(u.reorder_extra_ns.load(Relaxed), 10_000_000); // srtt / 4
+        assert_eq!(u.pkt_extra.load(Relaxed), 1);
+        u.judged_dg.store(200, Relaxed);
+        u.retx_spurious_judged.store(80, Relaxed);
+        u.adapt_reorder(1_600_000_000);
+        assert_eq!(u.reorder_extra_ns.load(Relaxed), 20_000_000);
+        assert_eq!(u.pkt_extra.load(Relaxed), 2);
+        // a quiet window (nothing judged) halves both
+        u.adapt_reorder(1_900_000_000);
+        assert_eq!(u.reorder_extra_ns.load(Relaxed), 10_000_000);
+        assert_eq!(u.pkt_extra.load(Relaxed), 1);
+        // the packet threshold in a sweep: with the allowance, a datagram 3 behind is kept
+        u.pkt_extra.store(2, Relaxed);
+        assert_eq!(
+            judge_one_pkt(3, false, 0, 0, i64::MAX, PKT_THRESHOLD + 2),
+            Some(Verdict::Keep)
+        );
+        assert_eq!(
+            judge_one_pkt(5, false, 0, 0, i64::MAX, PKT_THRESHOLD + 2),
+            Some(Verdict::Lost)
         );
     }
 

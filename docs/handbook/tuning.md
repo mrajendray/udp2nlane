@@ -25,6 +25,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-lane-tail-repair` | 1 (since 0.0.58) | UDP lane repair of a burst that ends the traffic: a probe timeout judges every stored datagram older than the time threshold lost together, and a frame that slid out of the ack window is repaired instead of freed; 0 switches it off |
 | `-lane-redial-wait` | 0 (0.0.59) | when a lane ends (a re-dial, a reset), the reorder wait for every gap that opens within three waits of it is doubled once, so frames handed over to the other lanes that arrive late are delivered instead of skipped |
 | `-lane-redial-floor` | 0 (0.0.59) | the re-dial rule's median term is at least the mean recent share of all lanes (60 s) and 0.5 %, so a lane must be clearly worse than the line to be re-dialed |
+| `-lane-reorder-adapt` | 0 (0.0.59) | UDP lane repair on a path that reorders: while more than 20 % of the datagrams a lane judged lost turn out to have arrived (spurious), the lane's time threshold grows by srtt/4 per 250 ms window (up to +1 x srtt) and its packet threshold by 1 (up to +13); both halve in a quiet window. Gauges `udp2nlane_lane_udp_reorder_extra_seconds`, `_pkt_threshold_extra`, `_judged_lost_total` |
 | `-lane-cap`, `-cap-rule` | 1, 4 | UDP lane send-rate cap; keep it on |
 | `-lane-gather-us` | 1000 | UDP lane batching window on thin traffic; 0 = off |
 | `-lane-gro`, `-udp-gso`, `-lane-gso` | 1, 1, 1 | GRO on lane sockets, GSO towards WireGuard, GSO on lane sends |

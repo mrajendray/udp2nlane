@@ -13,6 +13,7 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
 
 - Intake delay default by lane type: 2 ms for TCP and WebSocket lanes, 5 ms when UDP lanes are used (an explicit `-intake-delay` wins).
 - New flags, off by default until their real-line gate: `-lane-redial-wait 1` (a lane end doubles the reorder wait once for every gap that opens within three waits of it) and `-lane-redial-floor 1` (the re-dial rule's median term has a floor).
+- New flag `-lane-reorder-adapt 1` (off by default until its gate): a UDP lane whose judged-lost datagrams turn out more than 20 % spurious raises its time and packet thresholds until the spurious share falls (a router on 5G showed 23-34 % spurious retransmits).
 - The hand-over line now lists the queue depths of the lanes that receive the frames.
 - New gauges `udp2nlane_lane_cap_rtt_slot_00_seconds` ... `_11_seconds` and `udp2nlane_lane_cap_rtt_slot_index`: the twelve 5 s slot minima of the raw ack RTT the cap floor is built from, so the floor's inputs can be read in any round (no behaviour change).
 - **What:** the client logs every lane state change on stderr: `[lane] lane N: dialing ADDR (attempt K)`, `connect or handshake failed on TRANSPORT ADDR: REASON (attempt K, next try in X ms)`, `up on TRANSPORT`, `down after S s on TRANSPORT[: REASON]`; the dialing and failed lines are limited to one per 10 s per lane after the first two attempts. The existing `udp2nlane_lane_up` gauge reports the state per lane.
