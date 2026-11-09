@@ -396,7 +396,7 @@ OPEN POINT (23e): under a wandering path delay 0.0.55 gave 21-23 Mbit, 0.0.56 gi
 
 ### 23g. Lane GSO by default, and the single-flow standing queue at 130 Mbit (udp2nlane 0.0.56, sha 4ae2791a; lab jobs 111-118, 2026-11-09)
 
-**Lane GSO.** `-lane-gso` was off by default (only GRO and the WireGuard-side `-udp-gso` were on). On a 2 vCPU host (480 Mbit shaped, 4 streams down) UDP lanes carried 251-258 Mbit by default against 387-396 with `-lane-gso 1` and 383-399 for TCP lanes; the receiver got 1.0 datagram per message by default and 8.7-8.8 with GSO. The tool was below half a core in all arms (31-46 %); the host was 85-88 % busy, mostly kernel and softirq: the deficit was missing sender batching, not the tool and not a policed uplink. On home (20 cores, 450 Mbit) there is no deficit (UDP 393, TCP lanes 390-392). From 0.0.57 `-lane-gso` defaults to 1 (the code falls back for good on EIO, EOPNOTSUPP, EINVAL, ENOPROTOOPT).
+**Lane GSO.** `-lane-gso` was off by default (only GRO and the WireGuard-side `-udp-gso` were on). On a 2 vCPU host (480 Mbit shaped, 4 streams down) UDP lanes carried 251-258 Mbit by default against 387-396 with `-lane-gso 1` and 383-399 for TCP lanes; the receiver got 1.0 datagram per message by default and 8.7-8.8 with GSO. The tool was below half a core in all arms (31-46 %); the host was 85-88 % busy, mostly kernel and softirq: the deficit was missing sender batching, not the tool and not a policed uplink. On site-a (20 cores, 450 Mbit) there is no deficit (UDP 393, TCP lanes 390-392). From 0.0.57 `-lane-gso` defaults to 1 (the code falls back for good on EIO, EOPNOTSUPP, EINVAL, ENOPROTOOPT).
 
 | Check with GSO on (0.0.56 binary) | Result |
 |---|---|
