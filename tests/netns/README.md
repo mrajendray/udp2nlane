@@ -26,3 +26,10 @@ Environment: `U2N_LOCK` (default `/tmp/u2nbench/lock`) is an exclusive lock some
 namespaces; `/tmp/soak.pause` is created while a suite runs so that a soak on the same host can pause its load.
 `U2N_LABKEYS` points `behind_proxy_test.sh` at a directory with a test certificate. Most scripts take more knobs as
 environment variables, documented in their first lines.
+
+## Test hooks in the binary
+
+These flags exist for the suites only and are never part of a recipe: `-test-drop-every N` (the writer silently skips every Nth
+data frame, to simulate a frame lost on the wire), `-kill-lane0-after` and `-test-kill-rst` (close lane 0 after a time, cleanly
+or with a reset), `-test-seq-start` (first sequence number, to cross the 2^32 wrap) and the `U2N_TEST` environment switch of the
+key and handshake tests. `U2N_CAPX` (a bit mask of lane cap experiment switches, lab only) is covered separately.

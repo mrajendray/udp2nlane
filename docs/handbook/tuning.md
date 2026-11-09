@@ -31,9 +31,22 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-cc` | bbr | TCP congestion control of TCP lanes |
 | `-user-timeout MS` | 5000 | TCP user timeout: how fast a black-holed lane is declared dead |
 | `-session-idle S` | 86400 | session expiry without live lanes |
+| `-rcvbuf BYTES`, `-sndbuf BYTES` | 0 | socket buffers of the lane sockets; 0 = kernel autotune. Set them only on a host whose autotune limits (`net.core.rmem_max`) were measured to be the bottleneck |
 | `-stats DUR` | 10s | stats line interval |
 | `-rate-auto MIN:MAX`, `-loss-target` | off | bucket follows the retransmitted share; a limiter, not a tuner |
 | `-pacing-total MBIT` | off | older per-lane pacing cap (total / lanes); it hurt together with the bucket in measurements |
+
+## Where the three production recipes differ from the defaults
+
+| Setting | Recipe value | Default | Why the default stays |
+|---|---|---|---|
+| `-rate-total` | 520 on the fibre lines | off | the only line-specific setting; re-derive it per line |
+| `-transport auto` | home (UDP, TCP, ws, wss with probe-back) | derived from the addresses given | `auto` needs several addresses to fall back to; a single-address deployment has nothing to switch to |
+| `-lanes 2` | small router (MT7981B, 2 cores) | 4 | a router has two cores; more lanes only add per-lane work |
+| `-hedge 0` | small router | 1 | hedging doubles fast-path datagrams, which costs CPU the router does not have; the default is for hosts with spare cores |
+| `-threads 1` | router | 1 | same as the default |
+
+All other recipe flags (`-lowat 65536 -fast 150 -batch 32 -hedge 1 -cc bbr`) are the defaults, so a recipe line only needs the addresses, the keys and the line-specific rate.
 
 Not adaptive on purpose: lane count, fast threshold, hedge, batch and user timeout (protocol and host properties) and the
 intake target (policy).
