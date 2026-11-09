@@ -9,6 +9,17 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## Toward 0.1 (unreleased)
+Nothing in this section is released. It collects what separates 0.0.57 from a 0.1.0 tag; the plan and the release-notes draft
+are in `.agent/release/v0.1-draft.md`.
+- **Done:** defaults frozen against the three production recipes (home: 4 UDP lanes with automatic transport; router: 2 UDP
+  lanes, `-hedge 0`; fibre line with a UDP police: TCP lanes with `-rate-total`), unused flags and the experimental rate law
+  removed, lane GSO on, formatted and clippy-clean, handbook and how-tos checked against the code.
+- **Open before the tag:** the five gates on the final build in both architectures, the real-line read of the lane-GSO default,
+  the router round on the tag build, the owner's word.
+- **Open after 0.1:** latency under wandering delay, the bimodal single flow at 130 Mbit, a UDP-police detector, FEC behind a
+  flag, per-listener `-behind-proxy`.
+
 ## 0.0.57 (2026-11-09)
 - **What:** `-lane-gso` defaults to 1 (UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message; the code falls
   back for good when the kernel refuses it, `-lane-gso 0` switches it off). Removed: the experimental rate law 4 and
