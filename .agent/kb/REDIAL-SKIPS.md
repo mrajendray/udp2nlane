@@ -14,9 +14,9 @@
 
 ## Design (two flags, off by default until gated)
 1. `-lane-redial-wait` : when the receiver learns that a lane ended (its own re-dial, or the sender's hand-over notice / lane state), the reorder
-   wait for gaps that exist at that moment is 2 x the normal wait, once. Implementation sketch: the reorder state keeps `extend_below` (the
-   highest sequence number seen at the lane end) and `extend_until` (now + 3 x wait); the skip timer uses 2 x wait while the oldest gap is at or
-   below `extend_below` and now is before `extend_until`. Costs nothing when nobody re-dials.
+   wait for gaps that exist at that moment is 2 x the normal wait, once. Implementation sketch: the reorder state keeps `ext_until` (the lane end + 3 x wait); the skip timer uses 2 x wait for a gap whose oldest held frame arrived
+   before `ext_until`. (The first version keyed on the highest sequence held at the lane end and missed the usual case: the gap opens AFTER
+   the lane end, when the frames in flight on the dead connection are found missing; job 201 round 9 skipped 286 frames at 684 ms.) Costs nothing when nobody re-dials.
 2. `-lane-redial-floor` : the median term of the rule becomes max(median of the others, the session's own loss floor over the last 60 s, 0.5 %),
    so a lane must be clearly worse than the line, not only than a median of zero.
    Open: for a download the lane's quality is the sender's direction; the sender can report its per-lane retransmit share on the ack path or in

@@ -1104,8 +1104,7 @@ struct Reorder {
     held: usize,
     oldest: Instant,
     at: Vec<Instant>,           // arrival time per slot
-    ext_until: Option<Instant>, // -lane-redial-wait: until then the wait for gaps at or below ext_below is doubled
-    ext_below: u32,
+    ext_until: Option<Instant>, // -lane-redial-wait: a gap whose oldest held frame arrived before this instant waits twice as long
     pool: Vec<Vec<u8>>, // recycled payload buffers (no allocation per received packet in steady state)
 }
 
@@ -3294,12 +3293,7 @@ impl Session {
                     let ends = self.lane_end_n.load(Relaxed);
                     if ends != seen_ends {
                         seen_ends = ends;
-                        // a lane ended: gaps at or below the highest sequence held now get twice the wait, for three waits from now
-                        let n = rb.slots.len();
-                        if let Some(d) = (0..n).rev().find(|&d| rb.slots[(rb.next.wrapping_add(d as u32) as usize) & (n - 1)].is_some()) {
-                            rb.ext_below = rb.next.wrapping_add(d as u32);
-                            rb.ext_until = Some(Instant::now() + Duration::from_nanos(self.wait_ns.load(Relaxed)) * 3);
-                        }
+                        rb.ext_until = Some(Instant::now() + Duration::from_nanos(self.wait_ns.load(Relaxed)) * 3);
                     }
                     self.expire(&mut rb, &mut out);
                     self.drain_out(&mut out, &mut rb.pool);
@@ -3315,10 +3309,13 @@ impl Session {
         loop {
             let mut wait = base;
             if let Some(u) = rb.ext_until {
-                // -lane-redial-wait: a lane ended; a gap that existed then may be a frame handed over to a loaded lane, so it waits twice as long (once)
-                if Instant::now() < u && rb.next.wrapping_sub(rb.ext_below) as i32 <= 0 {
+                // -lane-redial-wait: a lane ended; the frames it carried are handed over to the other lanes and may arrive late, so a gap that
+                // opened before the window closes (the lane end plus three waits; the gap often opens AFTER the lane end, when the frames
+                // in flight on the dead connection are found missing) waits twice as long (once)
+                if rb.oldest <= u {
                     wait = base * 2;
-                } else {
+                }
+                if Instant::now() > u + base * 2 {
                     rb.ext_until = None;
                 }
             }
@@ -3516,7 +3513,6 @@ fn new_reorder_n(n: usize) -> Reorder {
         oldest: now0,
         at: vec![now0; n],
         ext_until: None,
-        ext_below: 0,
         pool: Vec::new(),
     }
 }
@@ -5685,8 +5681,7 @@ mod tests {
         let old = Instant::now() - wait * 3 / 2; // waiting for 1.5 x the wait
         rb.at[1] = old;
         rb.oldest = old;
-        // a lane ended: gaps up to seq 1 wait twice as long
-        rb.ext_below = 1;
+        // a lane ended: gaps that opened within three waits wait twice as long
         rb.ext_until = Some(Instant::now() + wait * 3);
         s.expire(&mut rb, &mut out);
         assert_eq!(rb.held, 1, "1.5 x the wait is inside the doubled wait");
