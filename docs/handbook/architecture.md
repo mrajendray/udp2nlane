@@ -15,7 +15,7 @@ the order.
 1. **Intake.** The UDP reader takes datagrams in batches (`recvmmsg`, 32). Datagrams of at most 150 bytes (WireGuard
    keepalives and handshakes, small interactive packets) take the **fast path**: sent at once on the two least loaded lanes
    (hedge; WireGuard's replay window drops the second copy), never waiting for order.
-2. Everything else enters the **intake queue** with CoDel (target `-intake-delay`, default 5 ms; interval max(100 ms, 5 x RTT)).
+2. Everything else enters the **intake queue** with CoDel (target `-intake-delay`, default 2 ms since 0.0.58; interval max(100 ms, 5 x RTT)).
    This is the one place where latency is spent on purpose. A safety cap of 250 ms of the rate (or 16 MB) tail-drops.
 3. The **dispatcher** takes the head, passes the session's **token bucket** (`-rate-total`, 5 ms deep) and queues the frame on
    the lane with the lowest score (queue depth plus a penalty for a lane that retransmits more than the others). Dead and

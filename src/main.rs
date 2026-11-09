@@ -495,7 +495,7 @@ fn parse(args: &[String]) -> Cfg {
         batch: 32,
         kill0: 0,
         testdrop: 0,
-        intake: Duration::from_millis(5),
+        intake: Duration::from_millis(2),
         queue_ms: Duration::from_millis(25),
         lowat_ms: Duration::from_millis(4),
         udpbuf_ms: Duration::ZERO,
@@ -5938,7 +5938,7 @@ mod tests {
                 d.weight
             ),
             (
-                Duration::from_millis(5),
+                Duration::from_millis(2),
                 Duration::from_millis(25),
                 Duration::from_millis(4),
                 true,

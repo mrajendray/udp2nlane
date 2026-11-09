@@ -2,7 +2,7 @@
 
 ## Intake queue
 
-User-space queue in front of all lanes, with CoDel (RFC 8289): target `-intake-delay` (default 5 ms), interval
+User-space queue in front of all lanes, with CoDel (RFC 8289): target `-intake-delay` (default 2 ms since 0.0.58), interval
 max(100 ms, 5 x RTT). Datagrams that stay longer than the target for an interval are dropped gradually, which is the signal the
 inner TCP needs. Fast-path datagrams bypass it. Measured on the real link: full-size ping under load 52 -> 23-27 ms.
 

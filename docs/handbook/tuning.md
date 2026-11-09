@@ -8,7 +8,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-rate-total MBIT` | 0 (off) | the line's usable rate; one bucket for the session |
 | `-lanes N` | 4 | number of lanes (up to 64); 2 is enough on a small router |
 | `-lanes-udp K` | all, when UDP is the tier | K UDP lanes, the rest TCP |
-| `-intake-delay MS` | 5 | CoDel target: the latency budget, a policy choice |
+| `-intake-delay MS` | 2 (5 until 0.0.57) | CoDel target: the latency budget, a policy choice; 2 ms measured about 2 ms lower p50 than 5 ms on UDP lanes (lab and real line) at no clear goodput cost |
 | `-queue-ms MS` | 25 | per-lane queue as time at the lane's delivery rate |
 | `-lowat-ms MS` | 4 | `TCP_NOTSENT_LOWAT` as time at the lane rate (4..256 KB) |
 | `-rtt-auto` | 1 | reorder wait clamp(8 x RTT, 500 ms, 1 s); CoDel interval max(100 ms, 5 x RTT) |
