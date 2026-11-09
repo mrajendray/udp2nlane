@@ -1,0 +1,2 @@
+# the only identity allowed on commits and tags of this repository
+mrajendray <15646140+mrajendray@users.noreply.github.com>

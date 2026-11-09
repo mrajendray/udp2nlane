@@ -21,6 +21,7 @@ Start with the fault suite, which is run on every release:
 | `udp_test.sh`, `repair_test.sh`, `gro_test.sh`, `cpu_gate.sh`, `attack.py` | UDP lanes: loss repair and cap under shaped links, GRO/GSO, CPU per Mbit, handshake flood |
 | `ns_up.sh`, `ns_loss.sh`, `ns_pol.sh`, `ns_wg3.sh` | building blocks: namespaces, loss, policer, WireGuard over the tool |
 | `metrics_test.py` | the Prometheus text format of `-metrics` |
+| `latency_bar.py` | the latency bar: tier T1 / T2 / T3 / DEGRADED / VOID of one cell from B, L, p50, p95 ([limits](../../docs/handbook/limits.md#the-latency-bar)); `--selftest` checks the rules |
 
 Environment: `U2N_LOCK` (default `/tmp/u2nbench/lock`) is an exclusive lock some suites take so that two runs never share the
 namespaces; `/tmp/soak.pause` is created while a suite runs so that a soak on the same host can pause its load.
@@ -33,3 +34,7 @@ These flags exist for the suites only and are never part of a recipe: `-test-dro
 data frame, to simulate a frame lost on the wire), `-kill-lane0-after` and `-test-kill-rst` (close lane 0 after a time, cleanly
 or with a reset), `-test-seq-start` (first sequence number, to cross the 2^32 wrap) and the `U2N_TEST` environment switch of the
 key and handshake tests. `U2N_CAPX` (a bit mask of lane cap experiment switches, lab only) is covered separately.
+
+## The latency bar
+
+Every loaded-ping result is judged by the tier rule of [docs/handbook/limits.md](../../docs/handbook/limits.md#the-latency-bar): the scripts print the raw idle ping B (`idle_raw=`) and the raw line loss L (`line_loss=`) beside the loaded p50/p95, and the verdict names the tier per cell (T1, T2, T3, DEGRADED). T3 or better is the release limit, T2 the goal.

@@ -3,7 +3,7 @@
 # control = site a talking to the relay's own WireGuard (channel 0, ONE hop); relay path = a -> relay -> b over a static route (TWO hops).
 # CT=udp: both sites attach with UDP lanes (-connect-udp, relay -listen-udp 8301). CT=wss: both over wss (relay -listen-wss 8383, client -connect-wss with the pin the relay printed).
 # CHAN_ADDR=1: -listen-chan K:PORT:127.0.0.1:WGPORT, the site client knows its WireGuard from the start (a fully passive site works: use with KA_A=0 KA_B=0).
-# CT_A / CT_B (tcp|udp|wss) set one site each (default: CT, else tcp): mixed run = CT_A=udp CT_B=wss. KA_A / KA_B = WireGuard PersistentKeepalive of the a<->b pair (default 5 on both; cold-start rule: set KA_B=0).
+# CT_A / CT_B (tcp|udp|wss) set one site each (default: CT, else tcp): mixed run = CT_A=udp CT_B=wss. KA_A / KA_B = WireGuard PersistentKeepalive of the a<->b pair (default: 0 on a, 5 on b; one side only, because both ends at 5 s start both initiators and delay the cold start by seconds).
 # usage: [RELAY_FLAGS='-threads 2'] relay_hop.sh BIN [RATE_MBIT=300] [SECS=15]   (prints the relay process CPU seconds over the whole run)
 BIN=$(readlink -f "$1"); RATE=${2:-300}; SECS=${3:-15}; W=/tmp/u2nbench; mkdir -p $W; . $W/keys.env 2>/dev/null
 [ -s $W/srv.key ] || $(dirname $0)/keys_setup.sh $BIN; . $W/keys.env
@@ -36,7 +36,7 @@ kr=$(K); ka0=$(K); ka1=$(K); kb1=$(K)
 pk() { echo "$1" | wg pubkey; }
 X relay bash -c "ip link add wgR0 type wireguard; echo $kr > /tmp/u2nbench/hk_r; wg set wgR0 private-key /tmp/u2nbench/hk_r listen-port 51900 peer $(pk $ka0) allowed-ips 198.18.60.2/32; ip addr add 198.18.60.1/24 dev wgR0; ip link set wgR0 mtu 1380 up"
 X a bash -c "ip link add wgA0 type wireguard; echo $ka0 > /tmp/u2nbench/hk_a0; wg set wgA0 private-key /tmp/u2nbench/hk_a0 peer $(pk $kr) allowed-ips 198.18.60.1/32 endpoint 127.0.0.1:3400 persistent-keepalive 5; ip addr add 198.18.60.2/24 dev wgA0; ip link set wgA0 mtu 1380 up
-ip link add wgA1 type wireguard; echo $ka1 > /tmp/u2nbench/hk_a1; wg set wgA1 private-key /tmp/u2nbench/hk_a1 listen-port 51901 peer $(pk $kb1) allowed-ips 198.18.61.2/32 endpoint 127.0.0.1:3410 persistent-keepalive ${KA_A:-5}; ip addr add 198.18.61.1/24 dev wgA1; ip link set wgA1 mtu 1380 up"
+ip link add wgA1 type wireguard; echo $ka1 > /tmp/u2nbench/hk_a1; wg set wgA1 private-key /tmp/u2nbench/hk_a1 listen-port 51901 peer $(pk $kb1) allowed-ips 198.18.61.2/32 endpoint 127.0.0.1:3410 persistent-keepalive ${KA_A:-0}; ip addr add 198.18.61.1/24 dev wgA1; ip link set wgA1 mtu 1380 up"
 X b bash -c "ip link add wgB1 type wireguard; echo $kb1 > /tmp/u2nbench/hk_b1; wg set wgB1 private-key /tmp/u2nbench/hk_b1 listen-port 51902 peer $(pk $ka1) allowed-ips 198.18.61.1/32 endpoint 127.0.0.1:3410 persistent-keepalive ${KA_B:-5}; ip addr add 198.18.61.2/24 dev wgB1; ip link set wgB1 mtu 1380 up"
 sleep 1
 X relay iperf3 -s -B 198.18.60.1 -D >/dev/null 2>&1; X b iperf3 -s -B 198.18.61.2 -D >/dev/null 2>&1
