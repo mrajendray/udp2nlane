@@ -273,6 +273,7 @@ pub struct UState {
     rw_t: AtomicI64,                 // start of the current adaptation window
     rw_judged: AtomicU64,
     rw_spur: AtomicU64,
+    rw_quiet: AtomicU32,        // consecutive windows without a judged loss
     pub handed_over: AtomicU64, // frames of a dead connection's store given to the other lanes
     pub slid: AtomicU64, // frames whose datagram slid out of the ack window unjudged (not repaired)
 }
@@ -438,6 +439,7 @@ impl UState {
             rw_t: AtomicI64::new(0),
             rw_judged: AtomicU64::new(0),
             rw_spur: AtomicU64::new(0),
+            rw_quiet: AtomicU32::new(0),
             handed_over: AtomicU64::new(0),
             ack_rx: AtomicU64::new(0),
             ack_jump: [
@@ -656,7 +658,7 @@ impl UState {
         }
     }
 
-    /// -lane-reorder-adapt: every 250 ms compare the datagrams judged lost with those of them that turned out to have arrived: above 20 % spurious (from 20 judged)
+    /// -lane-reorder-adapt: every 2 s compare the datagrams judged lost with those of them that turned out to have arrived: above 20 % spurious (from 4 judged)
     /// the time threshold grows by srtt/4 (up to +1 x srtt) and the packet threshold by 1 (up to +13); in a quiet window both halve
     fn adapt_reorder(&self, now: i64) {
         if !crate::REORDER_ADAPT.load(Relaxed) {
@@ -670,7 +672,7 @@ impl UState {
                 .store(self.retx_spurious_judged.load(Relaxed), Relaxed);
             return;
         }
-        if now - t0 < 250_000_000 {
+        if now - t0 < 2_000_000_000 {
             return;
         }
         let (j, sp) = (
@@ -689,12 +691,16 @@ impl UState {
             self.reorder_extra_ns.load(Relaxed),
             self.pkt_extra.load(Relaxed),
         );
-        if dj >= 20 && ds * 5 > dj {
+        if dj >= 4 && ds * 5 > dj {
+            self.rw_quiet.store(0, Relaxed);
             self.reorder_extra_ns
                 .store((ex + srtt / 4).min(srtt.max(5_000_000)), Relaxed);
             self.pkt_extra
                 .store((pk * 2 + 1).min(PKT_EXTRA_MAX), Relaxed); // doubles: a path that reorders by 80 datagrams (10 ms at 8k pps) needs far more than +13
-        } else if ex > 0 || pk > 0 {
+        } else if (dj >= 4 && ds * 10 <= dj)
+            || (dj == 0 && self.rw_quiet.fetch_add(1, Relaxed) >= 2)
+        {
+            // clean evidence (a low spurious share) or three silent windows in a row: both allowances halve
             self.reorder_extra_ns.store(ex / 2, Relaxed);
             self.pkt_extra.store(pk / 2, Relaxed);
         }
@@ -2077,16 +2083,19 @@ mod tests {
                                         // 100 datagrams judged lost, 40 of them turned out to have arrived: above 20 %
         u.judged_dg.store(100, Relaxed);
         u.retx_spurious_judged.store(40, Relaxed);
-        u.adapt_reorder(1_300_000_000);
+        u.adapt_reorder(3_000_000_000);
         assert_eq!(u.reorder_extra_ns.load(Relaxed), 10_000_000); // srtt / 4
         assert_eq!(u.pkt_extra.load(Relaxed), 1);
         u.judged_dg.store(200, Relaxed);
         u.retx_spurious_judged.store(80, Relaxed);
-        u.adapt_reorder(1_600_000_000);
+        u.adapt_reorder(5_000_000_000);
         assert_eq!(u.reorder_extra_ns.load(Relaxed), 20_000_000);
         assert_eq!(u.pkt_extra.load(Relaxed), 3);
-        // a quiet window (nothing judged) halves both
-        u.adapt_reorder(1_900_000_000);
+        // three silent windows halve both (the third one acts)
+        u.adapt_reorder(7_000_000_000);
+        u.adapt_reorder(9_000_000_000);
+        assert_eq!(u.pkt_extra.load(Relaxed), 3, "two silent windows hold");
+        u.adapt_reorder(11_000_000_000);
         assert_eq!(u.reorder_extra_ns.load(Relaxed), 10_000_000);
         assert_eq!(u.pkt_extra.load(Relaxed), 1);
         // the packet threshold in a sweep: with the allowance, a datagram 3 behind is kept
