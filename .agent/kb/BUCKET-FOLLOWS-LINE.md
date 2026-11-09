@@ -42,3 +42,8 @@ Make `-rate-total` a **ceiling** and let the bucket move under it, on the signal
 
 ## Gates before it can ship
 Flag `-rate-follow 1`, default off. Lab: a line that steps 370 <-> 500 Mbit (`STEP`), 60 s cells, 8 streams: p50 within T2, goodput within 3 % of the best static value of each step. Policed uplink and cross-traffic cells as above. Real line: 8 rounds of [plain | TCP lanes | UDP static | UDP following], the line's tiers decide.
+
+## Expectation, written before the build so the gate is honest
+The 400 arm sat **below** the line (goodput 348 Mbit against a line that delivered 400-500) and still read B + 13 ms. A bucket that follows the line is
+therefore expected to land near **T3** on its own, not at T2: the remainder is the intake target and the tool's own path. The T2 candidate is the follower **plus**
+the 2 ms intake target (job 149: about 2 ms of p50 for no clear goodput cost). The gate for the follower alone is T3 or better with goodput within 3 % of the best static value; the gate for follower plus intake 2 ms is T2 on the absolute bars (B + 10 + A), not through the line-limited escape.
