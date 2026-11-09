@@ -27,6 +27,7 @@ jobs:
         run: |
           for f in tests/netns/*.sh tests/realworld/*.sh tests/integration/*.sh tests/*.sh; do bash -n "$f"; done
           python3 -m py_compile tests/netns/*.py tests/integration/*.py
+          python3 tests/netns/latency_bar.py --selftest
           for f in tests/realworld/two_host.sh tests/realworld/relay.sh tests/realworld/measure.sh tests/realworld/soak.sh; do "$f" --help >/dev/null; done
 
   lint:

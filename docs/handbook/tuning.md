@@ -41,7 +41,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | Setting | Recipe value | Default | Why the default stays |
 |---|---|---|---|
 | `-rate-total` | 520 on the fibre lines | off | the only line-specific setting; re-derive it per line |
-| `-transport auto` | home (UDP, TCP, ws, wss with probe-back) | derived from the addresses given | `auto` needs several addresses to fall back to; a single-address deployment has nothing to switch to |
+| `-transport auto` | the fibre site (UDP, TCP, ws, wss with probe-back) | derived from the addresses given | `auto` needs several addresses to fall back to; a single-address deployment has nothing to switch to |
 | `-lanes 2` | small router (MT7981B, 2 cores) | 4 | a router has two cores; more lanes only add per-lane work |
 | `-hedge 0` | small router | 1 | hedging doubles fast-path datagrams, which costs CPU the router does not have; the default is for hosts with spare cores |
 | `-threads 1` | router | 1 | same as the default |
