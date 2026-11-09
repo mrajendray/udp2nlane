@@ -9,6 +9,11 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.0.58 (unreleased, gates run on build 0.0.58dev4)
+- **What:** `-lane-tail-repair` is on by default (`0` switches it off): a probe timeout judges every stored datagram older than srtt x 9/8 + 5 ms lost together (at most 512) instead of probing two, and a datagram that slid out of the 256-bit ack window unjudged is judged lost and repaired instead of freed. New counters `udp_send_eagain`, `udp_send_short`, `udp_send_err`. The test script gets `BURST=MS:EVERY`, `REORDER=PCT` and the raw-line inputs of the latency bar. Tried and not shipped: a shorter first probe (`-lane-pto-fast`), a 120 ms bounded reorder wait as a default, and intake target 2 ms (see the knowledge base, UDPLANE 23g).
+- **Why:** the real line showed stall seconds (more than 20 skipped frames in one second) in a quarter to a half of the UDP download runs: a burst tail loss that nothing repaired in time, and frames that slid out of the ack window unjudged.
+- **Result:** pooled stall rate 0.64 -> 0.17 per run (9 in 14 runs before, 5 in 30 after); the residual is about one stall second per 6 runs, 100-600 frames each, with the line clean. Lab burst (10 ms loss on all four lanes every 3 s): p95 500 -> 54 ms, 0 skipped, goodput 98.5 %. Gates on 0.0.58dev4 (tail repair on, intake 5): guard 389 Mbit T3 (p50 31.8, p95 39.6); up-then-down 389 Mbit T3; fault suites 18/18; cross traffic (paired repeat) no worse than 0.0.57 (ratio to TCP lanes median 0.88 against 0.71), absolute bar of 0.95 not met by either build; wander reported as the open point 23e.
+
 ## 0.0.57 (2026-11-09)
 - **What:** `-lane-gso` defaults to 1 (UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message; the code falls
   back for good when the kernel refuses it, `-lane-gso 0` switches it off). Removed: the experimental rate law 4 and

@@ -116,6 +116,9 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_udp_sendmmsg_calls_total", "sendmmsg calls of the UDP lanes", crate::TX_CALLS.load(Relaxed)),
         ("udp2nlane_udp_send_messages_total", "messages in them (a UDP_SEGMENT run is one message)", crate::TX_MSGS.load(Relaxed)),
         ("udp2nlane_udp_send_datagrams_total", "datagrams in them", crate::TX_DGRAMS.load(Relaxed)),
+        ("udp2nlane_udp_send_eagain_total", "sendmmsg answered WouldBlock (the writer waits and retries the tail)", crate::TX_EAGAIN.load(Relaxed)),
+        ("udp2nlane_udp_send_short_total", "sendmmsg took fewer messages than offered (the writer retries the tail)", crate::TX_SHORT.load(Relaxed)),
+        ("udp2nlane_udp_send_err_total", "sendmmsg failed with another error: the rest of the batch was dropped", crate::TX_ERR.load(Relaxed)),
     ] {
         o.head(name, "counter", help);
         let _ = writeln!(o.s, "{} {}", name, v);
@@ -401,7 +404,7 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_lane_udp_retx_hedged_total", "counter", "lost fast-path frames not retransmitted: the hedge twin is their repair", |u| u.retx_hedged.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_spurious_total", "counter", "datagrams judged lost whose original was acked afterwards (the retransmit was spurious)", |u| u.retx_spurious_judged.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_spurious_bytes_total", "counter", "frame bytes of those datagrams", |u| u.spur_bytes.load(Relaxed) as f64),
-        ("udp2nlane_lane_udp_slid_total", "counter", "frames whose datagram slid out of the 64-bit ack window before it was judged (freed, not repaired)", |u| u.slid.load(Relaxed) as f64),
+        ("udp2nlane_lane_udp_slid_total", "counter", "frames whose datagram slid out of the 256-bit ack window before it was judged (freed, not repaired)", |u| u.slid.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_ack_rx_total", "counter", "acks that advanced the largest acknowledged pn", |u| u.ack_rx.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_ack_jump_8_total", "counter", "acks that advanced the largest pn by this many (bucket)", |u| u.ack_jump[0].load(Relaxed) as f64),
         ("udp2nlane_lane_udp_ack_jump_16_total", "counter", "acks that advanced the largest pn by this many (bucket)", |u| u.ack_jump[1].load(Relaxed) as f64),
