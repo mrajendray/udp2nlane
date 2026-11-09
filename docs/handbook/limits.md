@@ -29,11 +29,11 @@ How much extra delay the tool may add under load is judged by one rule, decided 
 baseline: T2 is where more improvement stops mattering, and T3 is the most we accept.
 
 **Inputs of every run.**
-- **B**: the idle ping of the raw line, no tunnel, the median of 20 full-size pings right before the run.
-- **L**: the raw line loss during the run, in the loaded direction.
+- **B**: the idle ping of the raw line, no tunnel: the median of 50 full-size pings at 10 per second right before the run.
+- **L**: the raw line loss during the run, in the loaded direction, from a full-size ping stream at 10 per second beside the run (150 or more probes per 15 s cell).
 - **W**: plain WireGuard's loaded ping under the same load, when the test has a control arm.
 
-**Loss allowance A.** 0 up to 0.1 % raw loss; +5 ms up to 1 %; +10 ms up to 2 %; above 2 % the run is void.
+**Loss allowance A.** 0 up to 0.1 % raw loss; +5 ms up to 1 %; +10 ms up to 2 %; above 2 % the run is void. The allowance applies only when at least 3 probes were lost: one lost probe in a hundred is noise (`latency_bar.py` takes the count as its ninth argument).
 
 **Tiers, on the p50 of full-size pings.**
 
