@@ -33,3 +33,7 @@ These flags exist for the suites only and are never part of a recipe: `-test-dro
 data frame, to simulate a frame lost on the wire), `-kill-lane0-after` and `-test-kill-rst` (close lane 0 after a time, cleanly
 or with a reset), `-test-seq-start` (first sequence number, to cross the 2^32 wrap) and the `U2N_TEST` environment switch of the
 key and handshake tests. `U2N_CAPX` (a bit mask of lane cap experiment switches, lab only) is covered separately.
+
+## The latency bar
+
+Every loaded-ping result is judged by the medal rule of [docs/handbook/limits.md](../../docs/handbook/limits.md#the-latency-bar): the scripts print the raw idle ping B (`idle_raw=`) and the raw line loss L (`line_loss=`) beside the loaded p50/p95, and the verdict names the medal per cell. Bronze or better is the release limit.
