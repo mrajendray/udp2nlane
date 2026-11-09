@@ -1,6 +1,6 @@
 # Limits
 
-Known limits at 0.0.56. "Open" means there is no fix yet.
+Known limits at 0.0.57. "Open" means there is no fix yet.
 
 - **No flow fairness.** The traffic is encrypted, so the tool cannot tell flows apart. Shape inside WireGuard (CAKE or fq_codel
   on the WireGuard interface) if you need fairness.
@@ -15,9 +15,10 @@ Known limits at 0.0.56. "Open" means there is no fix yet.
   (0.015 %) even with `-lossless`. Open. UDP lanes repair instead.
 - **`-rate-auto` is a limiter only**; set `-rate-total` per line.
 - **Fast-path frames** bypass CoDel and the bucket (they are counted).
+- **CPU on small hosts.** On a 2 vCPU VPS the kernel, not the tool, is the limit: UDP lanes without `-lane-gso 1` carried 0.67-0.70x of TCP lanes at 480 Mbit (the receiver gets 1.0 datagram per message); with it, 387-396 against 383-399 Mbit. The tool itself stays below half a core.
 - **CPU on small routers.** On an MT7981B the UDP lane costs about 1.7x plain WireGuard per Mbit, duplex ceiling about 250-265
   Mbit; user space is at its limit there. An in-kernel (eBPF) data path is a planned item, not built.
 - **Linux only.** `TCP_INFO` field offsets are hard-coded for 6.x/7.0 kernels.
-- **MTU.** No path MTU discovery: UDP lane datagrams are at most 1450 bytes with DF set; keep the WireGuard MTU at 1380.
+- **MTU.** No path MTU discovery: the UDP lane datagram size is a constant (at most 1450 bytes, `MTU` in `ulane.rs`) and the tool does not probe the path; keep the WireGuard MTU at 1380.
 - **Same version on both ends.** The wire format changed in several 0.0.x versions.
 - **Not yet in long production use**; there is no 0.1 release.
