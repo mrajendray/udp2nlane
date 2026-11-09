@@ -35,6 +35,9 @@ is the most a release accepts.
 - **R**, the reference: plain WireGuard's loaded ping under the same load in the same run (the plain arm: its p50 for the
   tiers, its p95 **R95** for the tail). Without a plain arm (production monitors, for example) R = B, and the verdict says so;
   idle through plain WireGuard is B within a millisecond.
+  A plain arm that carries less than half the lane's goodput in the same cell is not a comparable reference (at 1 % loss
+  plain WireGuard crawls at a few Mbit with a low ping): then R = B with the loss allowance, and the verdict says
+  "plain arm not comparable (goodput X vs Y Mbit)".
 - **B**: the idle ping of the raw line, no tunnel: the median of 50 full-size pings at 10 per second right before the run.
 - **L**: the raw line loss during the run, in the loaded direction, from a full-size ping stream at 10 per second beside the
   run (150 or more probes per 15 s cell).
