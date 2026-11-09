@@ -15,6 +15,8 @@ trap cleanup EXIT
 "$BIN" genkey > "$W/srv.key" && "$BIN" genkey > "$W/cli.key" || { echo "FAIL genkey"; exit 1; }
 SPUB=$("$BIN" pubkey < "$W/srv.key"); CPUB=$("$BIN" pubkey < "$W/cli.key")
 echo "site test-client $CPUB" > "$W/peers"
+# TCP lanes ask for BBR; on a kernel without it (some CI runners) use cubic
+CC=""; grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || CC="-cc cubic"
 fail=0
 for tr in $TRS; do
   LANE=$P; FWD=$((P+1)); CIN=$((P+2)); P=$((P+10))
@@ -26,11 +28,11 @@ for tr in $TRS; do
     *) echo "unknown transport $tr"; fail=1; continue;;
   esac
   python3 "$HERE/udp_pump.py" sink $FWD $(( COUNT / PPS + 6 )) > "$W/$tr.sink" & PIDS+=($!)
-  "$BIN" server $SL -forward 127.0.0.1:$FWD -key-file "$W/srv.key" -peers "$W/peers" -stats 1s 2> "$W/$tr.srv" & PIDS+=($!)
+  "$BIN" server $SL -forward 127.0.0.1:$FWD -key-file "$W/srv.key" -peers "$W/peers" $CC -stats 1s 2> "$W/$tr.srv" & PIDS+=($!)
   sleep 0.5
   PIN=""
   if [ $tr = wss ]; then PIN="-tls-pin $(grep 'certificate pin' "$W/$tr.srv" | grep -oE '[0-9a-f]{64}' | head -1)"; fi
-  "$BIN" client -listen 127.0.0.1:$CIN $CL -lanes 4 -key-file "$W/cli.key" -server-key "$SPUB" $PIN -stats 1s 2> "$W/$tr.cli" & PIDS+=($!)
+  "$BIN" client -listen 127.0.0.1:$CIN $CL -lanes 4 -key-file "$W/cli.key" -server-key "$SPUB" $PIN $CC -stats 1s 2> "$W/$tr.cli" & PIDS+=($!)
   sleep 1.5
   python3 "$HERE/udp_pump.py" send $CIN $COUNT 1200 $PPS
   wait "${PIDS[0]}" 2>/dev/null
