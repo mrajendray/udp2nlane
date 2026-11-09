@@ -1472,7 +1472,7 @@ impl Session {
         let xmask: u32 = std::env::var("U2N_CAPX")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(464); // 0.0.56 default 464 = 80+128+256 (restore + loss-only, no synchronised cut). lab bit 128: restore an ineffective cut, 30 s loss-only mode after two, synchronised per-lane cuts (with 16 also set). default 80 = 64 + 16 (bisect 2026-11-08: every cap timing in the floor RTT, session-wide cut OFF; level-up and the age probe ON). Lab only masks: 1 = per-lane mute (no session-wide mute), 2 = no level-up growth, 4 = no hold between shared cuts, 8 = no by-age drain probe, 16 = no shared cut at all, 32 = pure proportional split
+            .unwrap_or(464); // lab bit mask of the lane cap switches, default 464 = 16+64+128+256; bits and results: .agent/kb/CAPX.md
         let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
         let mut lossonly_q0: f64 = 0.0; // shared queue (ms) when loss-only mode was entered
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
@@ -1813,14 +1813,9 @@ impl Session {
                         if sync_cut {
                             cap[j] = (cap[j] * 0.8).max(floor_kbit.max(0.5 * bwj)).min(cap[j]);
                         } else {
-                            cap[j] = (newsum
-                                * (if xmask & 32 != 0 {
-                                    bwj / sbw
-                                } else {
-                                    0.5 / alive.len() as f64 + 0.5 * bwj / sbw
-                                }))
-                            .max(floor_kbit.max(0.5 * bwj))
-                            .min(cap[j]);
+                            cap[j] = (newsum * (0.5 / alive.len() as f64 + 0.5 * bwj / sbw))
+                                .max(floor_kbit.max(0.5 * bwj))
+                                .min(cap[j]);
                         } // half equal, half in proportion to the delivered rate (sync_cut: every lane its own 20 %): a pure proportional split starves the lane that was cut first (its delivered rate shrinks with its cap and it never recovers: lanes 10-20 M against 200-400 M in the 180 s run)
                         self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed);
                         w[j].q_run = 0;
