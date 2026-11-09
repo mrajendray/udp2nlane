@@ -57,8 +57,9 @@ no allowance: plain WireGuard under the same load has already paid for the line'
 - **Standing queue** (3 min or more at the bottleneck): the loaded tiers, and no drift: the last minute within 2 ms of the
   first.
 - **Shared bottleneck (cross traffic):** the same rule; plain WireGuard under the same cross traffic is the reference.
-- **Distance to raw:** every verdict also prints the lane's p50 minus B. It is reported, not gated, and keeps the ambition
-  visible: transparent against the raw line itself.
+- **Distance to raw:** every verdict also prints the lane's p50 minus B. In the maintainer's words: distance to raw is a
+  measurement only, never a gate: better if we can, not blocking if not. It keeps the ambition visible: transparent against
+  the raw line itself.
 - **Goal and floor:** the goal for v0.1 is T2 in every measured cell; a release ships only with T3 or better in every cell;
   T1 is what the cap is tuned toward. Every real-line and release-gate run therefore carries a plain arm in the same run.
 
