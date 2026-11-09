@@ -1,3 +1,8 @@
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
 //! udp2nlane (formerly udp2ntcp): carry one UDP flow over N outbound TCP connections ("lanes"), (the wire format is its own since U2N3; no longer compatible with the Go prototype).
 //!
 //!   client: udp2nlane client -listen 127.0.0.1:3400 -connect relay:8300 -lanes 8 -psk KEY
@@ -6,15 +11,18 @@
 //! Frame: len u16 | seq u32 | payload. Each datagram goes to the least loaded live lane; the receiver restores the order
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
 mod metrics;
+mod ratectl;
 mod tls;
 mod ulane;
 #[allow(dead_code)]
 mod ws;
-mod ratectl;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
+    Ordering::Relaxed,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,7 +40,8 @@ const FLAG_CHAN: u16 = 0x4000; // v0.0.26: one channel byte follows the 6-byte h
 
 /// append one frame: len u16 (bit 15 fast path, bit 14 channel byte present) + seq u32 (0 for fast-path frames) + [channel u8] + payload
 fn build_frame(fr: &mut Vec<u8>, p: &[u8], seq: u32, fast: bool, chan: u8) {
-    let len = p.len() as u16 | if fast { FLAG_FAST } else { 0 } | if chan != 0 { FLAG_CHAN } else { 0 };
+    let len =
+        p.len() as u16 | if fast { FLAG_FAST } else { 0 } | if chan != 0 { FLAG_CHAN } else { 0 };
     fr.extend_from_slice(&len.to_be_bytes());
     fr.extend_from_slice(&seq.to_be_bytes());
     if chan != 0 {
@@ -44,33 +53,37 @@ fn build_frame(fr: &mut Vec<u8>, p: &[u8], seq: u32, fast: bool, chan: u8) {
 /// the header fields of a frame: (fast, has channel byte, payload length, sequence)
 fn parse_header(h: &[u8; HDR]) -> (bool, bool, usize, u32) {
     let raw = u16::from_be_bytes([h[0], h[1]]);
-    (raw & FLAG_FAST != 0, raw & FLAG_CHAN != 0, (raw & 0x3fff) as usize, u32::from_be_bytes([h[2], h[3], h[4], h[5]]))
+    (
+        raw & FLAG_FAST != 0,
+        raw & FLAG_CHAN != 0,
+        (raw & 0x3fff) as usize,
+        u32::from_be_bytes([h[2], h[3], h[4], h[5]]),
+    )
 }
 const MAGIC4: &[u8; 4] = b"U2N4"; // v0.0.27: Ed25519 identities (like WireGuard keys); the lanes still carry WireGuard ciphertext, there is no data-plane crypto
 type PubKey = [u8; 32];
-const CH_LEN: usize = 36;        // server -> client: magic 4 + challenge 32
-const CLI_HS: usize = 122;       // client -> server: public key 32 + session id 8 + lane index 1 + lane count 1 + client nonce 16 + signature 64
-const SRV_ACK: usize = 73;       // server -> client: 1 + epoch 8 + signature 64
+const CH_LEN: usize = 36; // server -> client: magic 4 + challenge 32
+const CLI_HS: usize = 122; // client -> server: public key 32 + session id 8 + lane index 1 + lane count 1 + client nonce 16 + signature 64
+const SRV_ACK: usize = 73; // server -> client: 1 + epoch 8 + signature 64
 static LIVE_SESSIONS: AtomicI64 = AtomicI64::new(0);
-pub static BAD_TAG: AtomicU64 = AtomicU64::new(0);    // UDP lane datagrams dropped because the header tag did not verify (before any parsing)
+pub static BAD_TAG: AtomicU64 = AtomicU64::new(0); // UDP lane datagrams dropped because the header tag did not verify (before any parsing)
 pub static BAD_COOKIE: AtomicU64 = AtomicU64::new(0); // AUTH datagrams dropped because the cookie was not one we issued (before any signature work)
-pub static HELLOS: AtomicU64 = AtomicU64::new(0);     // HELLO datagrams answered with a stateless cookie
+pub static HELLOS: AtomicU64 = AtomicU64::new(0); // HELLO datagrams answered with a stateless cookie
 const MAX_DATAGRAM: usize = 16383; // the frame length field has 14 bits
 const HOLD_SLOTS: usize = 8192; // reorder window (power of two)
-
 
 // ------------------------------------------------------------------ peers and the relay's channel table (v0.0.27)
 struct SiteCfg {
     name: String,
-    rate: u64,         // Mbit/s bucket toward this site (0 = the server's -rate-total)
-    intake: Duration,  // CoDel target of this site's session (zero = the server's -intake-delay)
+    rate: u64,        // Mbit/s bucket toward this site (0 = the server's -rate-total)
+    intake: Duration, // CoDel target of this site's session (zero = the server's -intake-delay)
 }
 
 #[derive(Default)]
 struct RelayTable {
     sites: HashMap<PubKey, SiteCfg>,
     routes: HashMap<(PubKey, u8), (PubKey, u8)>, // (site, channel) -> (site, channel), both directions stored
-    device_ports: Vec<(String, String)>,         // (port, site name): parsed, served from a later version
+    device_ports: Vec<(String, String)>, // (port, site name): parsed, served from a later version
 }
 
 /// the peers file: `site NAME PUBLICKEY [rate MBIT] [intake MS]` (an allowed client), `route A:CHAN B:CHAN` (site names, bidirectional),
@@ -104,7 +117,14 @@ fn parse_peers(text: &str) -> Result<RelayTable, String> {
                 if names.insert(w[1].to_string(), pk).is_some() || t.sites.contains_key(&pk) {
                     return Err(err("duplicate site name or key"));
                 }
-                t.sites.insert(pk, SiteCfg { name: w[1].to_string(), rate, intake });
+                t.sites.insert(
+                    pk,
+                    SiteCfg {
+                        name: w[1].to_string(),
+                        rate,
+                        intake,
+                    },
+                );
             }
             "route" => {
                 if w.len() != 3 {
@@ -112,7 +132,9 @@ fn parse_peers(text: &str) -> Result<RelayTable, String> {
                 }
                 let end = |x: &str| -> Result<(PubKey, u8), String> {
                     let (n, c) = x.split_once(':').ok_or_else(|| err("expected SITE:CHAN"))?;
-                    let id = *names.get(n).ok_or_else(|| err(&format!("unknown site {n} (declare sites first)")))?;
+                    let id = *names
+                        .get(n)
+                        .ok_or_else(|| err(&format!("unknown site {n} (declare sites first)")))?;
                     let c: u8 = c.parse().map_err(|_| err("bad channel"))?;
                     if c == 0 || c >= 64 {
                         return Err(err("static route channels are 1..63"));
@@ -143,7 +165,7 @@ fn parse_peers(text: &str) -> Result<RelayTable, String> {
 
 /// the first channel number of the dynamic range (away devices); 1..63 are static routes
 const DYN_FIRST: u8 = 64;
-const DEV_IDLE: Duration = Duration::from_secs(180);   // a device channel idle this long is freed
+const DEV_IDLE: Duration = Duration::from_secs(180); // a device channel idle this long is freed
 const DEV_REUSE_IDLE: Duration = Duration::from_secs(30); // a full pool reuses the least recently used channel only if it was idle this long
 
 /// a public UDP port on the relay where the away devices of one site connect (dual-stack)
@@ -154,9 +176,9 @@ struct DevPort {
     sock: Arc<UdpSocket>,
     chan_new: AtomicU64,
     chan_expired: AtomicU64,
-    chan_full: AtomicU64,   // a new source found no free channel
-    rate_drop: AtomicU64,   // dropped by the per-source bucket or the allocation limiter
-    no_site: AtomicU64,     // the site is not connected
+    chan_full: AtomicU64, // a new source found no free channel
+    rate_drop: AtomicU64, // dropped by the per-source bucket or the allocation limiter
+    no_site: AtomicU64,   // the site is not connected
     rx_pk: AtomicU64,
     rx_bytes: AtomicU64,
     tx_pk: AtomicU64,
@@ -178,7 +200,12 @@ struct DevState {
 }
 
 /// the channel of a device source, allocated on first sight; Err(true) = rate limited, Err(false) = no free channel
-fn dev_channel(st: &mut DevState, dp: &Arc<DevPort>, from: SocketAddr, now: Instant) -> Result<u8, bool> {
+fn dev_channel(
+    st: &mut DevState,
+    dp: &Arc<DevPort>,
+    from: SocketAddr,
+    now: Instant,
+) -> Result<u8, bool> {
     let key = (dp.site, from);
     if let Some(e) = st.by_addr.get_mut(&key) {
         e.tokens = (e.tokens + now.duration_since(e.t).as_secs_f64() * 5000.0).min(2000.0);
@@ -197,11 +224,21 @@ fn dev_channel(st: &mut DevState, dp: &Arc<DevPort>, from: SocketAddr, now: Inst
         return Err(true);
     }
     // the lowest free dynamic channel of this site, else the least recently used one if it has been idle long enough
-    let used: std::collections::HashSet<u8> = st.by_chan.keys().filter(|(k, _)| *k == dp.site).map(|(_, c)| *c).collect();
+    let used: std::collections::HashSet<u8> = st
+        .by_chan
+        .keys()
+        .filter(|(k, _)| *k == dp.site)
+        .map(|(_, c)| *c)
+        .collect();
     let chan = match (DYN_FIRST..=255u8).find(|c| !used.contains(c)) {
         Some(c) => c,
         None => {
-            let lru = st.by_addr.iter().filter(|((k, _), _)| *k == dp.site).min_by_key(|(_, e)| e.last).map(|((_, a), e)| (*a, e.chan, e.last));
+            let lru = st
+                .by_addr
+                .iter()
+                .filter(|((k, _), _)| *k == dp.site)
+                .min_by_key(|(_, e)| e.last)
+                .map(|((_, a), e)| (*a, e.chan, e.last));
             match lru {
                 Some((addr, c, last)) if now.duration_since(last) > DEV_REUSE_IDLE => {
                     st.by_addr.remove(&(dp.site, addr));
@@ -214,7 +251,15 @@ fn dev_channel(st: &mut DevState, dp: &Arc<DevPort>, from: SocketAddr, now: Inst
         }
     };
     st.alloc_tokens.get_mut(&dp.site).unwrap().0 -= 1.0;
-    st.by_addr.insert(key, DevEntry { chan, last: now, tokens: 2000.0, t: now });
+    st.by_addr.insert(
+        key,
+        DevEntry {
+            chan,
+            last: now,
+            tokens: 2000.0,
+            t: now,
+        },
+    );
     st.by_chan.insert((dp.site, chan), (from, dp.clone()));
     dp.chan_new.fetch_add(1, Relaxed);
     Ok(chan)
@@ -222,7 +267,12 @@ fn dev_channel(st: &mut DevState, dp: &Arc<DevPort>, from: SocketAddr, now: Inst
 
 /// free the channels of devices that have been quiet for DEV_IDLE
 fn dev_expire(st: &mut DevState, now: Instant) {
-    let dead: Vec<(PubKey, SocketAddr, u8)> = st.by_addr.iter().filter(|(_, e)| now.duration_since(e.last) > DEV_IDLE).map(|((k, a), e)| (*k, *a, e.chan)).collect();
+    let dead: Vec<(PubKey, SocketAddr, u8)> = st
+        .by_addr
+        .iter()
+        .filter(|(_, e)| now.duration_since(e.last) > DEV_IDLE)
+        .map(|((k, a), e)| (*k, *a, e.chan))
+        .collect();
     for (k, a, c) in dead {
         st.by_addr.remove(&(k, a));
         if let Some((_, dp)) = st.by_chan.remove(&(k, c)) {
@@ -258,10 +308,10 @@ struct Relay {
     devs: Mutex<DevState>,
     devports: std::sync::OnceLock<Vec<Arc<DevPort>>>,
     sites_pub: Mutex<HashMap<PubKey, String>>, // site -> the public address of its newest lane connection (for the metrics and, later, hole punching)
-    fwd: AtomicU64,        // frames re-framed to another session
-    no_route: AtomicU64,   // frames on a (site, channel) with no route
-    route_down: AtomicU64, // route found, destination site not connected
-    takeover: AtomicU64,   // a session replaced the live session of its key id
+    fwd: AtomicU64,                            // frames re-framed to another session
+    no_route: AtomicU64,                       // frames on a (site, channel) with no route
+    route_down: AtomicU64,                     // route found, destination site not connected
+    takeover: AtomicU64,                       // a session replaced the live session of its key id
 }
 
 impl Relay {
@@ -271,15 +321,25 @@ impl Relay {
     }
 
     fn refresh(&self) {
-        let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let m = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
         let mut last = self.mtime.lock().unwrap();
         if *last == m {
             return;
         }
         *last = m;
-        match std::fs::read_to_string(&self.path).map_err(|e| e.to_string()).and_then(|t| parse_peers(&t)) {
+        match std::fs::read_to_string(&self.path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| parse_peers(&t))
+        {
             Ok(t) => {
-                eprintln!("[peers] reloaded {}: {} sites, {} route ends", self.path, t.sites.len(), t.routes.len());
+                eprintln!(
+                    "[peers] reloaded {}: {} sites, {} route ends",
+                    self.path,
+                    t.sites.len(),
+                    t.routes.len()
+                );
                 *self.cur_table.lock().unwrap() = Arc::new(t);
             }
             Err(e) => eprintln!("[peers] {}: {e}; keeping the previous table", self.path),
@@ -304,38 +364,38 @@ struct ChanSock {
 struct Cfg {
     listen: String,
     connect: String,
-    listen_ws: String,   // -listen-ws ADDR (server): lanes over WebSocket, same session table as -listen
-    transport: String,   // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
-    probe_s: u64,        // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
-    behind_proxy: bool,  // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
-    cap_rule: u8,        // -cap-rule 0|1|2|3 (default 2; 3 = the delay branch anchors the cap on the lane's delivery rate: cap = min(cap, 0.95 x best of the last 8 windows) when delay > floor + 5 ms, 2 windows of hold, growth only below floor + 3 ms): 1 = the cap cuts on loss only with a delay rise (> 2 % and delay > floor + 5 ms over two 1 MB judgements) or on loss > 10 % (policer), and climbs back to the pre-cut level at x1.1 per window after ANY cut (memory 60 s); 2 = the same signal, the fast climb only after a loss cut (a delay cut means the queue was real: no fast climb); 0 = the 0.0.50 rule (> 2 % twice)
-    lanes_udp: usize,    // -lanes-udp K: with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP (default: all lanes UDP while the session is on UDP)
-    lane_cap: bool,      // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
-    retx_cap: u64,       // -lane-retx-cap PERCENT (default 0 = no cap; 10 or 30 collapsed a stream with one bad lane because every capped frame stalls the reorder buffer, see UDPLANE 19): retransmit bytes per lane-second are capped at this share of what the lane sent in the previous second (at least 30 kB)
-    gather_us: u64,      // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
-    lane_gro: bool,      // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
-    lane_gso: bool,      // -lane-gso 1: UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
-    listen_udp: String,  // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
+    listen_ws: String, // -listen-ws ADDR (server): lanes over WebSocket, same session table as -listen
+    transport: String, // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
+    probe_s: u64, // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
+    behind_proxy: bool, // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
+    cap_rule: u8, // -cap-rule 0|1|2|3 (default 2; 3 = the delay branch anchors the cap on the lane's delivery rate: cap = min(cap, 0.95 x best of the last 8 windows) when delay > floor + 5 ms, 2 windows of hold, growth only below floor + 3 ms): 1 = the cap cuts on loss only with a delay rise (> 2 % and delay > floor + 5 ms over two 1 MB judgements) or on loss > 10 % (policer), and climbs back to the pre-cut level at x1.1 per window after ANY cut (memory 60 s); 2 = the same signal, the fast climb only after a loss cut (a delay cut means the queue was real: no fast climb); 0 = the 0.0.50 rule (> 2 % twice)
+    lanes_udp: usize, // -lanes-udp K: with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP (default: all lanes UDP while the session is on UDP)
+    lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
+    retx_cap: u64, // -lane-retx-cap PERCENT (default 0 = no cap; 10 or 30 collapsed a stream with one bad lane because every capped frame stalls the reorder buffer, see UDPLANE 19): retransmit bytes per lane-second are capped at this share of what the lane sent in the previous second (at least 30 kB)
+    gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
+    lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
+    lane_gso: bool, // -lane-gso 1: UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
+    listen_udp: String, // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
     connect_udp: String, // -connect-udp HOST:PORT (client): every lane is a UDP lane
-    listen_wss: String,  // -listen-wss ADDR (server): lanes over WebSocket inside TLS (rustls); -tls-cert/-tls-key or a self-signed certificate next to the key file, pin printed
+    listen_wss: String, // -listen-wss ADDR (server): lanes over WebSocket inside TLS (rustls); -tls-cert/-tls-key or a self-signed certificate next to the key file, pin printed
     connect_wss: String, // -connect-wss HOST:PORT (client): lanes over wss; needs -tls-pin HEX or -tls-ca FILE
     tls_cert: Option<String>,
     tls_key: Option<String>,
     tls_pin: Option<String>,
     tls_ca: Option<String>,
     tls_client: Option<Arc<rustls::ClientConfig>>,
-    connect_ws: String,  // -connect-ws HOST:PORT (client): all lanes over WebSocket (HTTP Upgrade on /u2n)
+    connect_ws: String, // -connect-ws HOST:PORT (client): all lanes over WebSocket (HTTP Upgrade on /u2n)
     forward: String,
     lanes: usize,
-    rcvlowat: usize,                   // -rcvlowat BYTES: ceiling of the adaptive SO_RCVLOWAT on lane sockets (0 = off): one wake-up brings up to ~2 ms of data instead of one segment
-    udp_gso: bool,                     // -udp-gso 1: equal-sized datagrams towards the local UDP socket go out with UDP_SEGMENT (one skb per run)
-    metrics: Option<String>,           // -metrics ADDR: Prometheus text over HTTP (v0.0.28)
-    key_file: Option<String>,          // -key-file PATH: this end's private key (base64 seed; `udp2nlane genkey`)
-    server_key: Option<String>,        // client: -server-key PUBLIC: the server's public key; a server that cannot sign with it is refused
-    peers: Option<String>,             // server: -peers FILE: the allowed clients (public keys) and, in relay mode, the routes
-    ident: Option<Arc<SigningKey>>,    // loaded from key_file at start
+    rcvlowat: usize, // -rcvlowat BYTES: ceiling of the adaptive SO_RCVLOWAT on lane sockets (0 = off): one wake-up brings up to ~2 ms of data instead of one segment
+    udp_gso: bool, // -udp-gso 1: equal-sized datagrams towards the local UDP socket go out with UDP_SEGMENT (one skb per run)
+    metrics: Option<String>, // -metrics ADDR: Prometheus text over HTTP (v0.0.28)
+    key_file: Option<String>, // -key-file PATH: this end's private key (base64 seed; `udp2nlane genkey`)
+    server_key: Option<String>, // client: -server-key PUBLIC: the server's public key; a server that cannot sign with it is refused
+    peers: Option<String>, // server: -peers FILE: the allowed clients (public keys) and, in relay mode, the routes
+    ident: Option<Arc<SigningKey>>, // loaded from key_file at start
     server_pub: Option<PubKey>,
-    device_forward: Option<String>,    // client: -device-forward ADDR: where the frames of dynamic channels go (the site's WireGuard)
+    device_forward: Option<String>, // client: -device-forward ADDR: where the frames of dynamic channels go (the site's WireGuard)
     listen_chans: Vec<(u8, u16, Option<SocketAddr>)>, // client: -listen-chan K:PORT[:HOST:WGPORT] (repeatable): channel K on local UDP port PORT; the optional address is where the site's WireGuard listens (frames go there from the start, so a WireGuard that never sends first still receives)
     cc: String,
     lowat: i32,
@@ -345,36 +405,36 @@ struct Cfg {
     queue: usize,
     wait: Duration,
     stats: Duration,
-    fast: usize,        // datagrams of at most this many bytes take the fast path (0 = off)
-    hedge: bool,        // fast-path datagrams are sent on two lanes (WireGuard drops the duplicate)
-    batch: usize,       // recvmmsg/sendmmsg batch size (1 = off)
-    poll: Duration,     // how often TCP_INFO is read
-    kill0: u64,         // test only: lane 0 closes its connection after writing this many frames (0 = off)
-    user_timeout: u32,  // -user-timeout MS: TCP_USER_TIMEOUT on every lane, a lane with unacknowledged data for this long is closed (0 = off)
+    fast: usize,    // datagrams of at most this many bytes take the fast path (0 = off)
+    hedge: bool,    // fast-path datagrams are sent on two lanes (WireGuard drops the duplicate)
+    batch: usize,   // recvmmsg/sendmmsg batch size (1 = off)
+    poll: Duration, // how often TCP_INFO is read
+    kill0: u64, // test only: lane 0 closes its connection after writing this many frames (0 = off)
+    user_timeout: u32, // -user-timeout MS: TCP_USER_TIMEOUT on every lane, a lane with unacknowledged data for this long is closed (0 = off)
     session_idle: Duration, // server: a session with no live lane and no traffic for this long is removed
     testrest: Option<(usize, i64, i64)>, // test only: -test-rest K:FROM_MS:TO_MS: lane K gets no frames (fast path included) between those times after the first datagram
-    intake: Duration,   // -intake-delay MS: user-space intake queue with CoDel (target = this value, interval 100 ms); zero = off
-    redial: bool,       // -lane-redial 1 (client): a lane whose retransmitted share stays far above the others' is closed with a reset and dialled again from a new source port
+    intake: Duration, // -intake-delay MS: user-space intake queue with CoDel (target = this value, interval 100 ms); zero = off
+    redial: bool, // -lane-redial 1 (client): a lane whose retransmitted share stays far above the others' is closed with a reset and dialled again from a new source port
     queue_ms: Duration, // -queue-ms MS (v0.0.17): per-lane queue limit = lane rate x MS / 1400 frames, floor 16, ceiling 1024 (0 = off)
     lowat_ms: Duration, // -lowat-ms MS: TCP_NOTSENT_LOWAT = lane rate x MS, 16 KB..256 KB, re-applied when the rate moves > 25% (0 = off)
     udpbuf_ms: Duration, // -udpbuf-ms MS: kernel UDP buffer = sum of lane rates x MS, 256 KB..16 MB; only with the intake queue off (0 = off)
     udp_wait_auto: bool, // -udp-wait-auto 1 (default 0): when every live lane is UDP the reorder wait is clamp(6 x largest lane RTT, 120..500 ms) instead of the 500 ms floor that covers TCP lanes' ProbeRTT stalls; UDP lanes have none, and repair needs only ~2.5 RTT
-    rtt_auto: bool,     // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 500..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
+    rtt_auto: bool, // -rtt-auto 1: -wait (when not given) = clamp(8 x largest lane RTT, 500..1000 ms), CoDel interval = max(100 ms, 5 x RTT)
     wait_set: bool,
-    weight: usize,      // -lane-weight K (v0.0.21): pick() adds K x (lane retransmitted share over 3 s relative to the median of the others, capped at 20) frames to a lane's queue depth; 0 = off
-    hold: usize,        // -hold SLOTS: reorder window in packets (0 = grows with the measured packet rate, 0.5 s worth, 8192..65536)
-    lane_rest: bool,    // -lane-rest 1: track each lane's BBR min-RTT timer (TCP_CC_INFO) and rest the lane across its expiry, one lane at a time
-    lossless: bool,     // -lossless 1: keep written frames per lane until the kernel reports them acknowledged; a dying lane re-sends them on the others
-    kill_rst: bool,     // test only: -kill-lane0-after closes with a reset (linger 0) instead of a clean shutdown
-    epoch: bool,        // -epoch 1 (both ends): magic U2N2, server nonce, server epoch in the answer; the client resets once when the epoch changes
-    seq_start: u32,     // test only: first sequence number (both ends), to cross the 2^32 wrap
+    weight: usize, // -lane-weight K (v0.0.21): pick() adds K x (lane retransmitted share over 3 s relative to the median of the others, capped at 20) frames to a lane's queue depth; 0 = off
+    hold: usize, // -hold SLOTS: reorder window in packets (0 = grows with the measured packet rate, 0.5 s worth, 8192..65536)
+    lane_rest: bool, // -lane-rest 1: track each lane's BBR min-RTT timer (TCP_CC_INFO) and rest the lane across its expiry, one lane at a time
+    lossless: bool, // -lossless 1: keep written frames per lane until the kernel reports them acknowledged; a dying lane re-sends them on the others
+    kill_rst: bool, // test only: -kill-lane0-after closes with a reset (linger 0) instead of a clean shutdown
+    epoch: bool, // -epoch 1 (both ends): magic U2N2, server nonce, server epoch in the answer; the client resets once when the epoch changes
+    seq_start: u32, // test only: first sequence number (both ends), to cross the 2^32 wrap
     rate_auto: Option<(u64, u64)>, // -rate-auto MIN:MAX Mbit: the bucket rate follows the lanes' retransmitted share (needs no -rate-total; starts at MAX)
-    rate_law: u32,      // -rate-law 2 (default: the loss-share law) or 4 (the controller in ratectl.rs: probes, ceiling, emergency; needs -rate-auto)
-    delay_target: f64,  // -delay-target MS (law 4): queueing delay above its own floor that counts as a standing queue (default 5)
-    loss_target: f64,   // -loss-target PCT (default 0.5)
-    rate: u64,          // -rate-total MBIT: one token bucket at the intake for all lanes (frame bytes); lanes stay uncapped unless -pacing-total is also given (a loose per-socket cap that only smooths bursts) (0 = off)
-    pacing: u64,        // -pacing-total MBIT: SO_MAX_PACING_RATE on every lane = total / lanes (0 = off)
-    testdrop: u64,      // test only: the writer silently skips every Nth data frame (simulates a frame lost on the wire)
+    rate_law: u32, // -rate-law 2 (default: the loss-share law) or 4 (the controller in ratectl.rs: probes, ceiling, emergency; needs -rate-auto)
+    delay_target: f64, // -delay-target MS (law 4): queueing delay above its own floor that counts as a standing queue (default 5)
+    loss_target: f64,  // -loss-target PCT (default 0.5)
+    rate: u64, // -rate-total MBIT: one token bucket at the intake for all lanes (frame bytes); lanes stay uncapped unless -pacing-total is also given (a loose per-socket cap that only smooths bursts) (0 = off)
+    pacing: u64, // -pacing-total MBIT: SO_MAX_PACING_RATE on every lane = total / lanes (0 = off)
+    testdrop: u64, // test only: the writer silently skips every Nth data frame (simulates a frame lost on the wire)
 }
 
 fn dur(s: &str) -> Duration {
@@ -388,9 +448,81 @@ fn dur(s: &str) -> Duration {
 }
 
 fn parse(args: &[String]) -> Cfg {
-    let mut c = Cfg { listen: String::new(), connect: String::new(), listen_ws: String::new(), connect_ws: String::new(), transport: String::new(), probe_s: 60, behind_proxy: false, cap_rule: 4, lanes_udp: usize::MAX, lane_cap: true, retx_cap: 0, gather_us: 1000, lane_gro: true, lane_gso: false, listen_udp: String::new(), connect_udp: String::new(), listen_wss: String::new(), connect_wss: String::new(), tls_cert: None, tls_key: None, tls_pin: None, tls_ca: None, tls_client: None, forward: String::new(), lanes: 4, rcvlowat: 0, udp_gso: true, metrics: None, key_file: None, server_key: None, peers: None, ident: None, server_pub: None, device_forward: None, listen_chans: Vec::new(), cc: "bbr".into(), lowat: 65536,
-        sndbuf: 0, rcvbuf: 0, udpbuf: 1 << 20, queue: 256, wait: Duration::from_millis(500), stats: Duration::from_secs(10),
-        fast: 150, hedge: true, batch: 32, poll: Duration::from_millis(25), kill0: 0, testdrop: 0, testrest: None, intake: Duration::from_millis(5), queue_ms: Duration::from_millis(25), lowat_ms: Duration::from_millis(4), udpbuf_ms: Duration::ZERO, udp_wait_auto: false, rtt_auto: true, wait_set: false, weight: 16, hold: 0, redial: true, lane_rest: true, lossless: true, kill_rst: false, epoch: true, seq_start: 0, rate_auto: None, rate_law: 2, delay_target: 5.0, loss_target: 0.5, rate: 0, pacing: 0, user_timeout: 5000, session_idle: Duration::from_secs(86_400) };
+    let mut c = Cfg {
+        listen: String::new(),
+        connect: String::new(),
+        listen_ws: String::new(),
+        connect_ws: String::new(),
+        transport: String::new(),
+        probe_s: 60,
+        behind_proxy: false,
+        cap_rule: 4,
+        lanes_udp: usize::MAX,
+        lane_cap: true,
+        retx_cap: 0,
+        gather_us: 1000,
+        lane_gro: true,
+        lane_gso: false,
+        listen_udp: String::new(),
+        connect_udp: String::new(),
+        listen_wss: String::new(),
+        connect_wss: String::new(),
+        tls_cert: None,
+        tls_key: None,
+        tls_pin: None,
+        tls_ca: None,
+        tls_client: None,
+        forward: String::new(),
+        lanes: 4,
+        rcvlowat: 0,
+        udp_gso: true,
+        metrics: None,
+        key_file: None,
+        server_key: None,
+        peers: None,
+        ident: None,
+        server_pub: None,
+        device_forward: None,
+        listen_chans: Vec::new(),
+        cc: "bbr".into(),
+        lowat: 65536,
+        sndbuf: 0,
+        rcvbuf: 0,
+        udpbuf: 1 << 20,
+        queue: 256,
+        wait: Duration::from_millis(500),
+        stats: Duration::from_secs(10),
+        fast: 150,
+        hedge: true,
+        batch: 32,
+        poll: Duration::from_millis(25),
+        kill0: 0,
+        testdrop: 0,
+        testrest: None,
+        intake: Duration::from_millis(5),
+        queue_ms: Duration::from_millis(25),
+        lowat_ms: Duration::from_millis(4),
+        udpbuf_ms: Duration::ZERO,
+        udp_wait_auto: false,
+        rtt_auto: true,
+        wait_set: false,
+        weight: 16,
+        hold: 0,
+        redial: true,
+        lane_rest: true,
+        lossless: true,
+        kill_rst: false,
+        epoch: true,
+        seq_start: 0,
+        rate_auto: None,
+        rate_law: 2,
+        delay_target: 5.0,
+        loss_target: 0.5,
+        rate: 0,
+        pacing: 0,
+        user_timeout: 5000,
+        session_idle: Duration::from_secs(86_400),
+    };
     let mut i = 0;
     let mut udp_set = false;
     while i < args.len() {
@@ -432,14 +564,25 @@ fn parse(args: &[String]) -> Cfg {
             "listen-chan" => {
                 let p: Vec<&str> = v.split(':').collect();
                 let parsed = match p.as_slice() {
-                    [k, port] => k.parse::<u8>().ok().zip(port.parse::<u16>().ok()).map(|(k, port)| (k, port, None)),
-                    [k, port, host, wg] => k.parse::<u8>().ok().zip(port.parse::<u16>().ok()).zip(format!("{host}:{wg}").parse::<SocketAddr>().ok()).map(|((k, port), a)| (k, port, Some(a))),
+                    [k, port] => k
+                        .parse::<u8>()
+                        .ok()
+                        .zip(port.parse::<u16>().ok())
+                        .map(|(k, port)| (k, port, None)),
+                    [k, port, host, wg] => k
+                        .parse::<u8>()
+                        .ok()
+                        .zip(port.parse::<u16>().ok())
+                        .zip(format!("{host}:{wg}").parse::<SocketAddr>().ok())
+                        .map(|((k, port), a)| (k, port, Some(a))),
                     _ => None,
                 };
                 match parsed {
                     Some((k, port, a)) if k != 0 => c.listen_chans.push((k, port, a)),
                     _ => {
-                        eprintln!("-listen-chan K:PORT[:HOST:WGPORT] (K = 1..255, HOST an IP address)");
+                        eprintln!(
+                            "-listen-chan K:PORT[:HOST:WGPORT] (K = 1..255, HOST an IP address)"
+                        );
                         std::process::exit(2);
                     }
                 }
@@ -511,10 +654,14 @@ fn parse(args: &[String]) -> Cfg {
     if !c.intake.is_zero() && !udp_set {
         c.udpbuf = 4 << 20; // the kernel buffer no longer holds a standing queue
     }
-    if std::env::var_os("U2N_TEST_UDP").is_some() && c.connect_udp.is_empty() && !c.connect.is_empty() {
+    if std::env::var_os("U2N_TEST_UDP").is_some()
+        && c.connect_udp.is_empty()
+        && !c.connect.is_empty()
+    {
         c.connect_udp = std::mem::take(&mut c.connect); // test hook (tests/netns/faults.sh over UDP lanes): -connect HOST:PORT is a UDP lane address
     }
-    if std::env::var_os("U2N_TEST_WS").is_some() && c.connect_ws.is_empty() && !c.connect.is_empty() {
+    if std::env::var_os("U2N_TEST_WS").is_some() && c.connect_ws.is_empty() && !c.connect.is_empty()
+    {
         c.connect_ws = std::mem::take(&mut c.connect); // test hook, see run_server
     }
     if c.behind_proxy {
@@ -536,14 +683,22 @@ fn parse(args: &[String]) -> Cfg {
 /// base64 seed of an Ed25519 private key, one line (`udp2nlane genkey`)
 fn load_signing(path: &str) -> Result<SigningKey, String> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let b = B64.decode(t.trim()).map_err(|e| format!("{path}: not base64: {e}"))?;
-    let seed: [u8; 32] = b.try_into().map_err(|_| format!("{path}: a private key is 32 bytes"))?;
+    let b = B64
+        .decode(t.trim())
+        .map_err(|e| format!("{path}: not base64: {e}"))?;
+    let seed: [u8; 32] = b
+        .try_into()
+        .map_err(|_| format!("{path}: a private key is 32 bytes"))?;
     Ok(SigningKey::from_bytes(&seed))
 }
 
 fn parse_pub(s: &str) -> Result<PubKey, String> {
-    let b = B64.decode(s.trim()).map_err(|e| format!("public key {s}: not base64: {e}"))?;
-    let k: PubKey = b.try_into().map_err(|_| format!("public key {s}: 32 bytes expected"))?;
+    let b = B64
+        .decode(s.trim())
+        .map_err(|e| format!("public key {s}: not base64: {e}"))?;
+    let k: PubKey = b
+        .try_into()
+        .map_err(|_| format!("public key {s}: 32 bytes expected"))?;
     VerifyingKey::from_bytes(&k).map_err(|e| format!("public key {s}: {e}"))?;
     Ok(k)
 }
@@ -553,7 +708,15 @@ fn pub_b64(k: &PubKey) -> String {
 }
 
 /// what the client signs: it binds the server's fresh challenge, who the client is, which lane of which session, and its own nonce
-fn hs_msg_client(challenge: &[u8; 32], pk: &PubKey, sid: &[u8; 8], idx: u8, n: u8, cnonce: &[u8; 16], ext: &[u8]) -> Vec<u8> {
+fn hs_msg_client(
+    challenge: &[u8; 32],
+    pk: &PubKey,
+    sid: &[u8; 8],
+    idx: u8,
+    n: u8,
+    cnonce: &[u8; 16],
+    ext: &[u8],
+) -> Vec<u8> {
     let mut m = Vec::with_capacity(5 + 32 + 32 + 8 + 2 + 16 + ext.len());
     m.extend_from_slice(b"U2N4c");
     m.extend_from_slice(challenge);
@@ -566,7 +729,16 @@ fn hs_msg_client(challenge: &[u8; 32], pk: &PubKey, sid: &[u8; 8], idx: u8, n: u
 }
 
 /// what the server signs: the whole transcript plus its epoch, so the client knows it is talking to the holder of the server key it was given
-fn hs_msg_server(challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8; 8], idx: u8, n: u8, epoch: u64, ext: &[u8]) -> Vec<u8> {
+fn hs_msg_server(
+    challenge: &[u8; 32],
+    cnonce: &[u8; 16],
+    pk: &PubKey,
+    sid: &[u8; 8],
+    idx: u8,
+    n: u8,
+    epoch: u64,
+    ext: &[u8],
+) -> Vec<u8> {
     let mut m = Vec::with_capacity(5 + 32 + 16 + 32 + 8 + 2 + 8 + ext.len());
     m.extend_from_slice(b"U2N4s");
     m.extend_from_slice(challenge);
@@ -581,7 +753,13 @@ fn hs_msg_server(challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8
 
 fn setsockopt_int(fd: i32, level: i32, name: i32, val: i32) {
     unsafe {
-        libc::setsockopt(fd, level, name, &val as *const i32 as *const libc::c_void, 4);
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            &val as *const i32 as *const libc::c_void,
+            4,
+        );
     }
 }
 
@@ -590,7 +768,13 @@ fn set_pacing(cfg: &Cfg, fd: i32, lanes: usize) {
     if cfg.pacing > 0 && lanes > 0 && !cfg.behind_proxy {
         let per = (cfg.pacing * 125_000 / lanes as u64).min(u32::MAX as u64) as u32; // bytes per second
         unsafe {
-            libc::setsockopt(fd, libc::SOL_SOCKET, 47, &per as *const u32 as *const libc::c_void, 4); // SO_MAX_PACING_RATE
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                47,
+                &per as *const u32 as *const libc::c_void,
+                4,
+            ); // SO_MAX_PACING_RATE
         }
     }
 }
@@ -600,7 +784,15 @@ fn tune_fd(cfg: &Cfg, fd: i32) {
         setsockopt_int(fd, libc::IPPROTO_TCP, 25, cfg.lowat); // TCP_NOTSENT_LOWAT
     }
     if !cfg.cc.is_empty() && !cfg.behind_proxy {
-        let r = unsafe { libc::setsockopt(fd, libc::IPPROTO_TCP, 13, cfg.cc.as_ptr() as *const libc::c_void, cfg.cc.len() as u32) }; // TCP_CONGESTION
+        let r = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                13,
+                cfg.cc.as_ptr() as *const libc::c_void,
+                cfg.cc.len() as u32,
+            )
+        }; // TCP_CONGESTION
         if r != 0 {
             // a tunnel that silently runs on the wrong congestion control is worse than one that does not start
             eprintln!("error: cannot set congestion control {:?}: {} (use -cc \"\" to run with the system default)", cfg.cc, std::io::Error::last_os_error());
@@ -628,78 +820,171 @@ fn tune_fd(cfg: &Cfg, fd: i32) {
 struct Lane {
     idx: usize,
     fpool: FramePool,
-    room: Arc<Notify>,    // notified when queue space was freed or a lane came up
+    room: Arc<Notify>, // notified when queue space was freed or a lane came up
     killed: AtomicBool,
     alive: AtomicBool,
-    ntx: mpsc::UnboundedSender<Vec<u8>>,  // normal frames
-    ftx: mpsc::UnboundedSender<Vec<u8>>,  // fast-path frames (served first)
-    rxs: TMutex<(mpsc::UnboundedReceiver<Vec<u8>>, mpsc::UnboundedReceiver<Vec<u8>>)>, // held by the lane's current writer
+    ntx: mpsc::UnboundedSender<Vec<u8>>, // normal frames
+    ftx: mpsc::UnboundedSender<Vec<u8>>, // fast-path frames (served first)
+    rxs: TMutex<(
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    )>, // held by the lane's current writer
     qlen: AtomicUsize, // frames queued or being written (counted until the kernel has accepted them)
     pending: Mutex<Vec<Vec<u8>>>, // the batch the writer is putting into the socket (re-queued if the lane dies)
     kick: Notify,
     gen: AtomicU64,
     fd: AtomicI32,
-    cw4_since: AtomicI64,      // start of the current episode with snd_cwnd <= 4 and data outstanding (0 = none): BBR ProbeRTT looks like this
+    cw4_since: AtomicI64, // start of the current episode with snd_cwnd <= 4 and data outstanding (0 = none): BBR ProbeRTT looks like this
     cw4_episodes: AtomicU64,
     cw4_longest_ns: AtomicU64,
-    loss_entries: AtomicU64,   // entries into TCP Loss state (RTO)
-    recov_entries: AtomicU64,  // entries into TCP Recovery state (fast recovery)
+    loss_entries: AtomicU64,  // entries into TCP Loss state (RTO)
+    recov_entries: AtomicU64, // entries into TCP Recovery state (fast recovery)
     ca_prev: AtomicU8,
-    cap: AtomicUsize,      // queue limit in frames (dynamic with -queue-ms)
+    cap: AtomicUsize, // queue limit in frames (dynamic with -queue-ms)
     last_retrans: AtomicU32,
     rtt_us: AtomicU32,
     tx_pk: AtomicU64,
-    wr: AtomicU64,         // diagnostics: write calls and bytes written to this lane's socket
+    wr: AtomicU64, // diagnostics: write calls and bytes written to this lane's socket
     wb: AtomicU64,
     ring: Mutex<VecDeque<(u64, Vec<u8>)>>, // lossless: (cumulative end offset on this connection, frame) for written data frames not yet acknowledged
     woff: AtomicU64,
     cc_min: AtomicU32, // last bbr_min_rtt seen (us); a change = the lane's 10 s timer restarted
     stamp: AtomicI64,  // time of that restart (0 = unknown)
     resting: AtomicBool,
-    rest_due: AtomicI64,  // the min-RTT stamp when the rest began (the live stamp moves while the lane drains)
+    rest_due: AtomicI64, // the min-RTT stamp when the rest began (the live stamp moves while the lane drains)
     rest_t0: AtomicI64,
     rest_rel: AtomicI64, // time of the last release, 0 = already judged
     rest_ep: AtomicU64,  // collapse episodes at release
-    lport: AtomicU64, // local TCP port of the current connection
-    d_ua: AtomicU64, d_ca: AtomicU64, d_ns: AtomicU64, // tcp_info snapshots: unacked packets, congestion-avoidance state, unsent bytes
+    lport: AtomicU64,    // local TCP port of the current connection
+    d_ua: AtomicU64,
+    d_ca: AtomicU64,
+    d_ns: AtomicU64, // tcp_info snapshots: unacked packets, congestion-avoidance state, unsent bytes
     d_bspur: AtomicU64, // UDP lane: bytes of retransmits whose original was acked afterwards (spurious): the re-dial share counts d_bretx - d_bspur
-    d_bsent: AtomicU64, d_bretx: AtomicU64, // tcp_info bytes_sent / bytes_retrans (cumulative per socket)
-    d_back: AtomicU64, // tcp_info bytes_acked (law 4 goodput)
-    d_busy: AtomicU64, d_rwnd: AtomicU64, d_sndl: AtomicU64, d_dr: AtomicU64, d_pr: AtomicU64, d_cw: AtomicU64, // tcp_info snapshots: busy / rwnd-limited / sndbuf-limited ms, delivery and pacing rate (B/s), cwnd
+    d_bsent: AtomicU64,
+    d_bretx: AtomicU64, // tcp_info bytes_sent / bytes_retrans (cumulative per socket)
+    d_back: AtomicU64,  // tcp_info bytes_acked (law 4 goodput)
+    d_busy: AtomicU64,
+    d_rwnd: AtomicU64,
+    d_sndl: AtomicU64,
+    d_dr: AtomicU64,
+    d_pr: AtomicU64,
+    d_cw: AtomicU64, // tcp_info snapshots: busy / rwnd-limited / sndbuf-limited ms, delivery and pacing rate (B/s), cwnd
     rx_pk: AtomicU64,
-    full: AtomicU64,
     reconnects: AtomicU64,
     ustate: Mutex<Option<Arc<ulane::UState>>>, // UDP lane: the state of the current connection (metrics)
-    wsx: AtomicU64,      // bytes the ws/wss framing added to what the writer wrote (message headers, masks, pings, pongs), this connection
+    wsx: AtomicU64, // bytes the ws/wss framing added to what the writer wrote (message headers, masks, pings, pongs), this connection
     transport: AtomicU8, // 0 tcp, 1 ws, 2 wss: the transport of the lane's current connection
-    dr_ewma: AtomicU64,   // smoothed tcpi_delivery_rate (bytes/s): the lane's real share, which -queue-ms / -lowat-ms size against
-    fdrop: AtomicU64,     // fast-path frames dropped because the lane's queue was far over its limit
+    dr_ewma: AtomicU64, // smoothed tcpi_delivery_rate (bytes/s): the lane's real share, which -queue-ms / -lowat-ms size against
+    fdrop: AtomicU64,   // fast-path frames dropped because the lane's queue was far over its limit
     parked_until: AtomicI64, // re-dial rule: after 3 re-dials within 5 min without cure the lane is parked (no more re-dials) until this now_ns() (10 min)
     rtt_min_slot: AtomicU32, // minimum raw ack rtt (us) in the current 5 s slot (the cap rule's floor)
-    cap_kbit: AtomicU64, // UDP lane send-rate cap (kbit/s), moved by lane_cap_loop
+    cap_kbit: AtomicU64,     // UDP lane send-rate cap (kbit/s), moved by lane_cap_loop
     probe_min: AtomicU32, // min raw ack rtt (us) since the last reset by the drain probe (cap rule 4 floor)
-    cap_floor_us: AtomicU64, cap_cand_us: AtomicU64, // cap rule 4: the floor in use and the last drain-probe candidate
-    rtt_raw: AtomicU32,  // latest raw ack rtt (us), for the cap rule's jitter estimate
-    cap_q_us: AtomicU64, cap_jit_us: AtomicU64, cap_thr_us: AtomicU64, cap_bw_kbit: AtomicU64, // cap rule 4 signals, for metrics and the trace
-    cap_w: AtomicUsize,  // pick() weight x256 from the caps (0 = rule off, neutral)
-    cap_allow: AtomicU64, // bytes the lane may take per 10 ms tick (0 = no cap)
-    cap_base: AtomicU64,  // d_bsent at the start of the tick
-    penalty: AtomicUsize, // -lane-weight: extra queue-depth score for a degrading lane
-    lowat_cur: AtomicU64, // last TCP_NOTSENT_LOWAT applied by -lowat-ms
+    cap_floor_us: AtomicU64,
+    cap_cand_us: AtomicU64, // cap rule 4: the floor in use and the last drain-probe candidate
+    rtt_raw: AtomicU32,     // latest raw ack rtt (us), for the cap rule's jitter estimate
+    cap_q_us: AtomicU64,
+    cap_jit_us: AtomicU64,
+    cap_thr_us: AtomicU64,
+    cap_bw_kbit: AtomicU64, // cap rule 4 signals, for metrics and the trace
+    cap_w: AtomicUsize,     // pick() weight x256 from the caps (0 = rule off, neutral)
+    cap_allow: AtomicU64,   // bytes the lane may take per 10 ms tick (0 = no cap)
+    cap_base: AtomicU64,    // d_bsent at the start of the tick
+    penalty: AtomicUsize,   // -lane-weight: extra queue-depth score for a degrading lane
+    lowat_cur: AtomicU64,   // last TCP_NOTSENT_LOWAT applied by -lowat-ms
 }
 
 impl Lane {
     fn new(idx: usize, fpool: FramePool, room: Arc<Notify>) -> Lane {
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
-        Lane { idx, fpool, room, killed: AtomicBool::new(false), alive: AtomicBool::new(false), ntx, ftx, rxs: TMutex::new((nrx, frx)), qlen: AtomicUsize::new(0), pending: Mutex::new(Vec::new()), kick: Notify::new(),
-            gen: AtomicU64::new(0), fd: AtomicI32::new(-1), cw4_since: AtomicI64::new(0), cw4_episodes: AtomicU64::new(0), cw4_longest_ns: AtomicU64::new(0), loss_entries: AtomicU64::new(0), recov_entries: AtomicU64::new(0), ca_prev: AtomicU8::new(0), cap: AtomicUsize::new(16), last_retrans: AtomicU32::new(0), rtt_us: AtomicU32::new(0), tx_pk: AtomicU64::new(0), wr: AtomicU64::new(0), wb: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()), woff: AtomicU64::new(0), cc_min: AtomicU32::new(0), stamp: AtomicI64::new(0), resting: AtomicBool::new(false), rest_due: AtomicI64::new(0), rest_t0: AtomicI64::new(0), rest_rel: AtomicI64::new(0), rest_ep: AtomicU64::new(0), lport: AtomicU64::new(0), d_ua: AtomicU64::new(0), d_ca: AtomicU64::new(0), d_ns: AtomicU64::new(0), d_bsent: AtomicU64::new(0), d_bretx: AtomicU64::new(0), d_bspur: AtomicU64::new(0), d_back: AtomicU64::new(0), d_busy: AtomicU64::new(0), d_rwnd: AtomicU64::new(0), d_sndl: AtomicU64::new(0), d_dr: AtomicU64::new(0), d_pr: AtomicU64::new(0), d_cw: AtomicU64::new(0), rx_pk: AtomicU64::new(0), full: AtomicU64::new(0), reconnects: AtomicU64::new(0), transport: AtomicU8::new(0), wsx: AtomicU64::new(0), ustate: Mutex::new(None), dr_ewma: AtomicU64::new(0), fdrop: AtomicU64::new(0), parked_until: AtomicI64::new(0), rtt_min_slot: AtomicU32::new(u32::MAX), cap_kbit: AtomicU64::new(0), rtt_raw: AtomicU32::new(0), probe_min: AtomicU32::new(u32::MAX), cap_floor_us: AtomicU64::new(0), cap_cand_us: AtomicU64::new(0), cap_q_us: AtomicU64::new(0), cap_jit_us: AtomicU64::new(0), cap_thr_us: AtomicU64::new(0), cap_bw_kbit: AtomicU64::new(0), cap_w: AtomicUsize::new(0), cap_allow: AtomicU64::new(0), cap_base: AtomicU64::new(0), penalty: AtomicUsize::new(0), lowat_cur: AtomicU64::new(0) }
+        Lane {
+            idx,
+            fpool,
+            room,
+            killed: AtomicBool::new(false),
+            alive: AtomicBool::new(false),
+            ntx,
+            ftx,
+            rxs: TMutex::new((nrx, frx)),
+            qlen: AtomicUsize::new(0),
+            pending: Mutex::new(Vec::new()),
+            kick: Notify::new(),
+            gen: AtomicU64::new(0),
+            fd: AtomicI32::new(-1),
+            cw4_since: AtomicI64::new(0),
+            cw4_episodes: AtomicU64::new(0),
+            cw4_longest_ns: AtomicU64::new(0),
+            loss_entries: AtomicU64::new(0),
+            recov_entries: AtomicU64::new(0),
+            ca_prev: AtomicU8::new(0),
+            cap: AtomicUsize::new(16),
+            last_retrans: AtomicU32::new(0),
+            rtt_us: AtomicU32::new(0),
+            tx_pk: AtomicU64::new(0),
+            wr: AtomicU64::new(0),
+            wb: AtomicU64::new(0),
+            ring: Mutex::new(VecDeque::new()),
+            woff: AtomicU64::new(0),
+            cc_min: AtomicU32::new(0),
+            stamp: AtomicI64::new(0),
+            resting: AtomicBool::new(false),
+            rest_due: AtomicI64::new(0),
+            rest_t0: AtomicI64::new(0),
+            rest_rel: AtomicI64::new(0),
+            rest_ep: AtomicU64::new(0),
+            lport: AtomicU64::new(0),
+            d_ua: AtomicU64::new(0),
+            d_ca: AtomicU64::new(0),
+            d_ns: AtomicU64::new(0),
+            d_bsent: AtomicU64::new(0),
+            d_bretx: AtomicU64::new(0),
+            d_bspur: AtomicU64::new(0),
+            d_back: AtomicU64::new(0),
+            d_busy: AtomicU64::new(0),
+            d_rwnd: AtomicU64::new(0),
+            d_sndl: AtomicU64::new(0),
+            d_dr: AtomicU64::new(0),
+            d_pr: AtomicU64::new(0),
+            d_cw: AtomicU64::new(0),
+            rx_pk: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+            transport: AtomicU8::new(0),
+            wsx: AtomicU64::new(0),
+            ustate: Mutex::new(None),
+            dr_ewma: AtomicU64::new(0),
+            fdrop: AtomicU64::new(0),
+            parked_until: AtomicI64::new(0),
+            rtt_min_slot: AtomicU32::new(u32::MAX),
+            cap_kbit: AtomicU64::new(0),
+            rtt_raw: AtomicU32::new(0),
+            probe_min: AtomicU32::new(u32::MAX),
+            cap_floor_us: AtomicU64::new(0),
+            cap_cand_us: AtomicU64::new(0),
+            cap_q_us: AtomicU64::new(0),
+            cap_jit_us: AtomicU64::new(0),
+            cap_thr_us: AtomicU64::new(0),
+            cap_bw_kbit: AtomicU64::new(0),
+            cap_w: AtomicUsize::new(0),
+            cap_allow: AtomicU64::new(0),
+            cap_base: AtomicU64::new(0),
+            penalty: AtomicUsize::new(0),
+            lowat_cur: AtomicU64::new(0),
+        }
     }
 }
 
 /// the -rate-auto law (kbit/s in, kbit/s out): share = retransmitted bytes in % of sent bytes over the last second
 /// `clean_run` = consecutive clean steps so far: up to 9 the climb is 2% of MAX per step, from 10 it is 5%
-fn auto_next(cur: u64, share: f64, target: f64, binding: f64, min: u64, max: u64, clean_run: u32) -> u64 {
+fn auto_next(
+    cur: u64,
+    share: f64,
+    target: f64,
+    binding: f64,
+    min: u64,
+    max: u64,
+    clean_run: u32,
+) -> u64 {
     let next = if share > 2.0 * target {
         (cur as f64 * 0.85) as u64
     } else if share > target {
@@ -750,7 +1035,15 @@ struct Codel {
 
 impl Codel {
     fn new(target_ns: i64) -> Codel {
-        Codel { target: target_ns, interval: 100_000_000, first_above: 0, drop_next: 0, count: 0, lastcount: 0, dropping: false }
+        Codel {
+            target: target_ns,
+            interval: 100_000_000,
+            first_above: 0,
+            drop_next: 0,
+            count: 0,
+            lastcount: 0,
+            dropping: false,
+        }
     }
     fn law(&self, t: i64, count: u32) -> i64 {
         t + (self.interval as f64 / (count.max(1) as f64).sqrt()) as i64
@@ -777,10 +1070,16 @@ impl Codel {
             } else {
                 false
             }
-        } else if ok && (now - self.drop_next < self.interval || now - self.first_above >= self.interval) {
+        } else if ok
+            && (now - self.drop_next < self.interval || now - self.first_above >= self.interval)
+        {
             self.dropping = true;
             let delta = self.count.saturating_sub(self.lastcount);
-            self.count = if delta > 1 && now - self.drop_next < 16 * self.interval { delta } else { 1 };
+            self.count = if delta > 1 && now - self.drop_next < 16 * self.interval {
+                delta
+            } else {
+                1
+            };
             self.lastcount = self.count;
             self.drop_next = self.law(now, self.count);
             true
@@ -805,7 +1104,7 @@ struct Reorder {
     slots: Vec<Option<Vec<u8>>>,
     held: usize,
     oldest: Instant,
-    at: Vec<Instant>, // arrival time per slot
+    at: Vec<Instant>,   // arrival time per slot
     pool: Vec<Vec<u8>>, // recycled payload buffers (no allocation per received packet in steady state)
 }
 
@@ -816,10 +1115,10 @@ struct Session {
     lanes: Vec<Arc<Lane>>,
     fpool: FramePool,
     parked_total: AtomicU64, // lanes parked by the re-dial rule (3 re-dials within 5 min without cure)
-    cap_on: AtomicBool,    // the UDP lane caps are in force (the bucket is the sum of the caps)
-    cap_cuts_loss: AtomicU64,  // ... of which because the loss share exceeded 2 %
+    cap_on: AtomicBool,      // the UDP lane caps are in force (the bucket is the sum of the caps)
+    cap_cuts_loss: AtomicU64, // ... of which because the loss share exceeded 2 %
     cap_cuts_delay: AtomicU64, // ... of which because of the queueing delay
-    cap_cuts: AtomicU64,   // lane cap cuts (loss > 2 % or queueing delay)
+    cap_cuts: AtomicU64,     // lane cap cuts (loss > 2 % or queueing delay)
     cap_grows: AtomicU64,
     cap_shared: AtomicU64, // cap rule 4: session cuts because every lane showed the same queue (a shared bottleneck)
     cap_drains: AtomicU64, // cap rule 4: drain probes run (bucket at half the delivered rate for 2 x queue + 2 x srtt)
@@ -833,10 +1132,10 @@ struct Session {
     overflow_skips: AtomicU64,
     bucket: Mutex<(f64, Instant)>, // token bucket: bytes available (negative = reserved by waiting senders), last refill
     bucket_blocked_ns: AtomicU64,
-    first_tx: AtomicI64, // time of the first datagram (test-rest clock)
-    epoch_mine: u64,      // server: random per session object (0 = epoch mode off)
+    first_tx: AtomicI64,   // time of the first datagram (test-rest clock)
+    epoch_mine: u64,       // server: random per session object (0 = epoch mode off)
     epoch_seen: AtomicU64, // client: the epoch of the server session we are talking to (0 = none yet)
-    reset_gen: AtomicU64, // bumped on every reset: writers drop what they hold
+    reset_gen: AtomicU64,  // bumped on every reset: writers drop what they hold
     resets: AtomicU64,
     rate_kbit: AtomicU64, // current bucket rate (-rate-auto moves it), kbit/s
     ra_min: AtomicU64,
@@ -856,7 +1155,7 @@ struct Session {
     iq_hist: Vec<AtomicU64>,
     oversize: AtomicU64,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>, // background tasks of the session, aborted when the server removes it
-    wg_in: AtomicU64,       // datagrams taken from the local WireGuard socket (with delivered: per-packet CPU from the tool's own metrics)
+    wg_in: AtomicU64, // datagrams taken from the local WireGuard socket (with delivered: per-packet CPU from the tool's own metrics)
     late_dropped: AtomicU64,
     dup_dropped: AtomicU64,
     udp: Arc<UdpSocket>,
@@ -867,15 +1166,15 @@ struct Session {
     wait_ns: AtomicU64,
     relay: std::sync::OnceLock<Arc<Relay>>, // server in relay mode
     chan_socks: Mutex<HashMap<u8, Arc<ChanSock>>>, // client: the local ports of -listen-chan
-    dyn_socks: Mutex<HashMap<u8, Arc<DynSock>>>,   // client: one socket per dynamic channel (-device-forward)
+    dyn_socks: Mutex<HashMap<u8, Arc<DynSock>>>, // client: one socket per dynamic channel (-device-forward)
     me: std::sync::OnceLock<std::sync::Weak<Session>>,
-    src: Mutex<String>,  // server: the TCP source address of the first lane (for the takeover log)
+    src: Mutex<String>, // server: the TCP source address of the first lane (for the takeover log)
     site: std::sync::OnceLock<PubKey>, // server: the public key this session's first lane authenticated with
     chan_drop: AtomicU64, // frames for a channel this build does not serve (channel != 0)
     udp_out_drop: AtomicU64, // datagrams the local UDP socket refused on delivery
-    gso_off: AtomicBool,     // -udp-gso: set when the kernel refused a GSO send (the plain sendmmsg path takes over)
+    gso_off: AtomicBool, // -udp-gso: set when the kernel refused a GSO send (the plain sendmmsg path takes over)
     max_rtt_us: AtomicU64, // largest live lane RTT (-rtt-auto)
-    ub_cur: AtomicUsize,   // kernel UDP buffer applied by -udpbuf-ms
+    ub_cur: AtomicUsize, // kernel UDP buffer applied by -udpbuf-ms
     fast_tx: AtomicU64,
     fast_rx: AtomicU64,
     rtx: mpsc::Sender<Msg>, // lane readers -> the reorder task (it owns the reorder buffer: no lock)
@@ -901,15 +1200,107 @@ impl Session {
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
         let s = Arc::new(Session {
-            cfg: cfg.clone(), lanes: (0..n).map(|i| { let l = Lane::new(i, fpool.clone(), room.clone()); l.cap.store(cfg.queue, Relaxed); Arc::new(l) }).collect(), fpool: fpool.clone(), parked_total: AtomicU64::new(0), cap_on: AtomicBool::new(false), cap_cuts_loss: AtomicU64::new(0), cap_cuts_delay: AtomicU64::new(0), cap_cuts: AtomicU64::new(0), cap_grows: AtomicU64::new(0), cap_drains: AtomicU64::new(0), cap_shared: AtomicU64::new(0), late_skip: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)], skip_applied: AtomicU64::new(0), skip_sent: AtomicU64::new(0), retx_meta: Mutex::new(HashMap::new()), room: room.clone(), hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), hold_max_ns: AtomicU64::new(0), overflow_skips: AtomicU64::new(0), bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())), bucket_blocked_ns: AtomicU64::new(0), first_tx: AtomicI64::new(0), epoch_mine: if cfg.epoch { let mut b = [0u8; 8]; getrandom::getrandom(&mut b).unwrap(); u64::from_le_bytes(b) | 1 } else { 0 }, epoch_seen: AtomicU64::new(0), reset_gen: AtomicU64::new(0), resets: AtomicU64::new(0), rate_kbit: AtomicU64::new(cfg.rate * 1000), ra_min: AtomicU64::new(cfg.rate * 1000), ra_max: AtomicU64::new(cfg.rate * 1000), ra_changes: AtomicU64::new(0), redials: AtomicU64::new(0), rests: AtomicU64::new(0), rest_ok: AtomicU64::new(0), rest_bad: AtomicU64::new(0), rest_ms: AtomicU64::new(0), iq: Mutex::new(VecDeque::new()), iq_bytes: AtomicUsize::new(0), iq_wake: Notify::new(), iq_codel: AtomicU64::new(0), iq_cap: AtomicU64::new(0), iq_peak: AtomicUsize::new(0), iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(), oversize: AtomicU64::new(0), tasks: Mutex::new(Vec::new()), late_dropped: AtomicU64::new(0), wg_in: AtomicU64::new(0), dup_dropped: AtomicU64::new(0), udp, connected, peer: Mutex::new(None),
-            seq: AtomicU32::new(cfg.seq_start), rr: AtomicUsize::new(0), wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set { 500_000_000 } else { cfg.wait.as_nanos() as u64 }), relay: std::sync::OnceLock::new(), chan_socks: Mutex::new(HashMap::new()), dyn_socks: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new(), src: Mutex::new(String::new()), site: std::sync::OnceLock::new(), chan_drop: AtomicU64::new(0), udp_out_drop: AtomicU64::new(0), gso_off: AtomicBool::new(false), max_rtt_us: AtomicU64::new(0), ub_cur: AtomicUsize::new(0), fast_tx: AtomicU64::new(0), fast_rx: AtomicU64::new(0),
-            rtx, held: AtomicUsize::new(0),
-            delivered: AtomicU64::new(0), late: AtomicU64::new(0), skipped: AtomicU64::new(0), reordered: AtomicU64::new(0), drops: AtomicU64::new(0),
+            cfg: cfg.clone(),
+            lanes: (0..n)
+                .map(|i| {
+                    let l = Lane::new(i, fpool.clone(), room.clone());
+                    l.cap.store(cfg.queue, Relaxed);
+                    Arc::new(l)
+                })
+                .collect(),
+            fpool: fpool.clone(),
+            parked_total: AtomicU64::new(0),
+            cap_on: AtomicBool::new(false),
+            cap_cuts_loss: AtomicU64::new(0),
+            cap_cuts_delay: AtomicU64::new(0),
+            cap_cuts: AtomicU64::new(0),
+            cap_grows: AtomicU64::new(0),
+            cap_drains: AtomicU64::new(0),
+            cap_shared: AtomicU64::new(0),
+            late_skip: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            skip_applied: AtomicU64::new(0),
+            skip_sent: AtomicU64::new(0),
+            retx_meta: Mutex::new(HashMap::new()),
+            room: room.clone(),
+            hold_hist: (0..10).map(|_| AtomicU64::new(0)).collect(),
+            hold_max_ns: AtomicU64::new(0),
+            overflow_skips: AtomicU64::new(0),
+            bucket: Mutex::new((cfg.rate as f64 * 125_000.0 * 0.005, Instant::now())),
+            bucket_blocked_ns: AtomicU64::new(0),
+            first_tx: AtomicI64::new(0),
+            epoch_mine: if cfg.epoch {
+                let mut b = [0u8; 8];
+                getrandom::getrandom(&mut b).unwrap();
+                u64::from_le_bytes(b) | 1
+            } else {
+                0
+            },
+            epoch_seen: AtomicU64::new(0),
+            reset_gen: AtomicU64::new(0),
+            resets: AtomicU64::new(0),
+            rate_kbit: AtomicU64::new(cfg.rate * 1000),
+            ra_min: AtomicU64::new(cfg.rate * 1000),
+            ra_max: AtomicU64::new(cfg.rate * 1000),
+            ra_changes: AtomicU64::new(0),
+            redials: AtomicU64::new(0),
+            rests: AtomicU64::new(0),
+            rest_ok: AtomicU64::new(0),
+            rest_bad: AtomicU64::new(0),
+            rest_ms: AtomicU64::new(0),
+            iq: Mutex::new(VecDeque::new()),
+            iq_bytes: AtomicUsize::new(0),
+            iq_wake: Notify::new(),
+            iq_codel: AtomicU64::new(0),
+            iq_cap: AtomicU64::new(0),
+            iq_peak: AtomicUsize::new(0),
+            iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(),
+            oversize: AtomicU64::new(0),
+            tasks: Mutex::new(Vec::new()),
+            late_dropped: AtomicU64::new(0),
+            wg_in: AtomicU64::new(0),
+            dup_dropped: AtomicU64::new(0),
+            udp,
+            connected,
+            peer: Mutex::new(None),
+            seq: AtomicU32::new(cfg.seq_start),
+            rr: AtomicUsize::new(0),
+            wait_ns: AtomicU64::new(if cfg.rtt_auto && !cfg.wait_set {
+                500_000_000
+            } else {
+                cfg.wait.as_nanos() as u64
+            }),
+            relay: std::sync::OnceLock::new(),
+            chan_socks: Mutex::new(HashMap::new()),
+            dyn_socks: Mutex::new(HashMap::new()),
+            me: std::sync::OnceLock::new(),
+            src: Mutex::new(String::new()),
+            site: std::sync::OnceLock::new(),
+            chan_drop: AtomicU64::new(0),
+            udp_out_drop: AtomicU64::new(0),
+            gso_off: AtomicBool::new(false),
+            max_rtt_us: AtomicU64::new(0),
+            ub_cur: AtomicUsize::new(0),
+            fast_tx: AtomicU64::new(0),
+            fast_rx: AtomicU64::new(0),
+            rtx,
+            held: AtomicUsize::new(0),
+            delivered: AtomicU64::new(0),
+            late: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            reordered: AtomicU64::new(0),
+            drops: AtomicU64::new(0),
             last_rx: AtomicI64::new(now_ns()),
         });
         let h = tokio::spawn(s.clone().reorder_task(rrx));
         s.tasks.lock().unwrap().push(h.abort_handle());
-        {   // the poll task always runs now: it also keeps the lane-state counters
+        {
+            // the poll task always runs now: it also keeps the lane-state counters
             let t = s.clone();
             let h = tokio::spawn(async move { t.poll_lanes().await });
             s.tasks.lock().unwrap().push(h.abort_handle());
@@ -931,7 +1322,11 @@ impl Session {
         }
         if s.cfg.rate_auto.is_some() {
             let t = s.clone();
-            let h = if s.cfg.rate_law == 4 { tokio::spawn(async move { t.rate_auto4_loop().await }) } else { tokio::spawn(async move { t.rate_auto_loop().await }) };
+            let h = if s.cfg.rate_law == 4 {
+                tokio::spawn(async move { t.rate_auto4_loop().await })
+            } else {
+                tokio::spawn(async move { t.rate_auto_loop().await })
+            };
             s.tasks.lock().unwrap().push(h.abort_handle());
         }
         if !s.cfg.intake.is_zero() {
@@ -961,7 +1356,15 @@ impl Session {
                     l.penalty.store(0, Relaxed);
                     continue;
                 }
-                if let Some((sh, rb)) = window_share(&mut hist[i], (l.d_bretx.load(Relaxed).saturating_sub(l.d_bspur.load(Relaxed)), l.d_bsent.load(Relaxed))) {
+                if let Some((sh, rb)) = window_share(
+                    &mut hist[i],
+                    (
+                        l.d_bretx
+                            .load(Relaxed)
+                            .saturating_sub(l.d_bspur.load(Relaxed)),
+                        l.d_bsent.load(Relaxed),
+                    ),
+                ) {
                     share[i] = Some(sh);
                     retxb[i] = rb;
                 }
@@ -969,9 +1372,16 @@ impl Session {
             for i in 0..n {
                 let pen = match share[i] {
                     Some(sh) if sh > 0.3 && retxb[i] >= MIN_RETX_BYTES => {
-                        let mut others: Vec<f64> = (0..n).filter(|&j| j != i).filter_map(|j| share[j]).collect();
+                        let mut others: Vec<f64> = (0..n)
+                            .filter(|&j| j != i)
+                            .filter_map(|j| share[j])
+                            .collect();
                         others.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                        let med = if others.is_empty() { 0.0 } else { others[others.len() / 2] };
+                        let med = if others.is_empty() {
+                            0.0
+                        } else {
+                            others[others.len() / 2]
+                        };
                         ((sh - med).max(0.0) / med.max(0.1)).min(20.0) * self.cfg.weight as f64
                     }
                     _ => 0.0,
@@ -993,7 +1403,14 @@ impl Session {
     /// pick() weights lanes by their caps and a lane's queue is bounded to queue-ms at its cap. Only while every live lane is a UDP lane (mixed sessions: step 4b iii).
     async fn lane_cap_loop(self: Arc<Self>) {
         let n = self.lanes.len();
-        let (ceiling, start): (f64, f64) = if self.cfg.rate > 0 { (self.cfg.rate as f64 * 1000.0, self.cfg.rate as f64 * 1000.0 / n as f64) } else { (2_000_000.0, 100_000.0) };
+        let (ceiling, start): (f64, f64) = if self.cfg.rate > 0 {
+            (
+                self.cfg.rate as f64 * 1000.0,
+                self.cfg.rate as f64 * 1000.0 / n as f64,
+            )
+        } else {
+            (2_000_000.0, 100_000.0)
+        };
         let floor_kbit = 5_000.0f64;
         let mut cap = vec![start; n];
         let mut clean = vec![0u32; n];
@@ -1011,35 +1428,77 @@ impl Session {
             cong_run: u32,
             pol_run: u32,
             delay_hi: bool,
-            back0: u64,        // d_back at the start of the window (acked frame bytes)
-            bw: [f64; 8],      // the lane's delivery rate (kbit/s) of the last 8 windows: its own bottleneck-bandwidth estimate
+            back0: u64,   // d_back at the start of the window (acked frame bytes)
+            bw: [f64; 8], // the lane's delivery rate (kbit/s) of the last 8 windows: its own bottleneck-bandwidth estimate
             bw_i: usize,
-            qh: [f64; 4],      // -cap-rule 4: queue estimate (srtt - base) of the last 4 windows
+            qh: [f64; 4], // -cap-rule 4: queue estimate (srtt - base) of the last 4 windows
             qi: usize,
-            fkeep_t: Instant,  // when the floor last saw a sample at or near it (its youngest evidence)
-            fkeep: f64,        // -cap-rule 4: the floor (path RTT without our queue): falls at any time, rises only through an unlimited slot or a drain probe
-            slot_unlim: bool,  // no window of the current slot was cap-limited
-            fm_cur: f64, fm_prev: f64, fm_t: Instant, // 0.0.56 lab bit 1024: floor = min of the raw samples of the last 1-2 s (follows a wandering path delay)
-            cap_pre: f64,      // 0.0.56: the cap before this lane's last delay cut (restored if the cut proves ineffective)
-            eff_left: u32,     // -cap-rule 4: windows until a delay cut is checked for effect
+            fkeep_t: Instant, // when the floor last saw a sample at or near it (its youngest evidence)
+            fkeep: f64, // -cap-rule 4: the floor (path RTT without our queue): falls at any time, rises only through an unlimited slot or a drain probe
+            slot_unlim: bool, // no window of the current slot was cap-limited
+            fm_cur: f64,
+            fm_prev: f64,
+            fm_t: Instant, // 0.0.56 lab bit 1024: floor = min of the raw samples of the last 1-2 s (follows a wandering path delay)
+            cap_pre: f64, // 0.0.56: the cap before this lane's last delay cut (restored if the cut proves ineffective)
+            eff_left: u32, // -cap-rule 4: windows until a delay cut is checked for effect
             eff_q: f64,
-            mute: Instant,     // delay cuts are off until then: the last cut did not lower the delay, so the delay is the path's, not our queue
-            q_run: u32,        // consecutive windows with the 4-window minimum above the threshold
-            jit: [f64; 20],    // |raw rtt - previous raw rtt| per window (ms)
+            mute: Instant, // delay cuts are off until then: the last cut did not lower the delay, so the delay is the path's, not our queue
+            q_run: u32,    // consecutive windows with the 4-window minimum above the threshold
+            jit: [f64; 20], // |raw rtt - previous raw rtt| per window (ms)
             ji: usize,
             prev_raw: f64,
-            hold: u8,          // -cap-rule 3: windows left in which the cap may not grow after a delay cut
+            hold: u8, // -cap-rule 3: windows left in which the cap may not grow after a delay cut
             slots: [f64; 12],
             slot_t0: Instant,
             slot_i: usize,
         }
         let now0 = Instant::now();
-        let mut w: Vec<Win> = (0..n).map(|_| Win { t0: now0, sent0: 0, lost0: 0, blocked0: 0, acc_sent: 0, acc_lost: 0, last_loss: 0.0, loss_run: 0, cong_run: 0, pol_run: 0, delay_hi: false, back0: 0, bw: [0.0; 8], bw_i: 0, qh: [0.0; 4], qi: 0, fkeep: f64::INFINITY, fkeep_t: now0, slot_unlim: true, eff_left: 0, eff_q: 0.0, mute: now0, q_run: 0, jit: [0.0; 20], ji: 0, prev_raw: 0.0, hold: 0, slots: [f64::INFINITY; 12], slot_t0: now0, slot_i: 0, cap_pre: 0.0, fm_cur: f64::INFINITY, fm_prev: f64::INFINITY, fm_t: now0 }).collect();
+        let mut w: Vec<Win> = (0..n)
+            .map(|_| Win {
+                t0: now0,
+                sent0: 0,
+                lost0: 0,
+                blocked0: 0,
+                acc_sent: 0,
+                acc_lost: 0,
+                last_loss: 0.0,
+                loss_run: 0,
+                cong_run: 0,
+                pol_run: 0,
+                delay_hi: false,
+                back0: 0,
+                bw: [0.0; 8],
+                bw_i: 0,
+                qh: [0.0; 4],
+                qi: 0,
+                fkeep: f64::INFINITY,
+                fkeep_t: now0,
+                slot_unlim: true,
+                eff_left: 0,
+                eff_q: 0.0,
+                mute: now0,
+                q_run: 0,
+                jit: [0.0; 20],
+                ji: 0,
+                prev_raw: 0.0,
+                hold: 0,
+                slots: [f64::INFINITY; 12],
+                slot_t0: now0,
+                slot_i: 0,
+                cap_pre: 0.0,
+                fm_cur: f64::INFINITY,
+                fm_prev: f64::INFINITY,
+                fm_t: now0,
+            })
+            .collect();
         for (i, l) in self.lanes.iter().enumerate() {
             l.cap_kbit.store(cap[i] as u64, Relaxed);
         }
         let mut last_trace = Instant::now();
-        let xmask: u32 = std::env::var("U2N_CAPX").ok().and_then(|v| v.parse().ok()).unwrap_or(464); // 0.0.56 default 464 = 80+128+256 (restore + loss-only, no synchronised cut). lab bit 128: restore an ineffective cut, 30 s loss-only mode after two, synchronised per-lane cuts (with 16 also set). default 80 = 64 + 16 (bisect 2026-11-08: every cap timing in the floor RTT, session-wide cut OFF; level-up and the age probe ON). Lab only masks: 1 = per-lane mute (no session-wide mute), 2 = no level-up growth, 4 = no hold between shared cuts, 8 = no by-age drain probe, 16 = no shared cut at all, 32 = pure proportional split
+        let xmask: u32 = std::env::var("U2N_CAPX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(464); // 0.0.56 default 464 = 80+128+256 (restore + loss-only, no synchronised cut). lab bit 128: restore an ineffective cut, 30 s loss-only mode after two, synchronised per-lane cuts (with 16 also set). default 80 = 64 + 16 (bisect 2026-11-08: every cap timing in the floor RTT, session-wide cut OFF; level-up and the age probe ON). Lab only masks: 1 = per-lane mute (no session-wide mute), 2 = no level-up growth, 4 = no hold between shared cuts, 8 = no by-age drain probe, 16 = no shared cut at all, 32 = pure proportional split
         let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
         let mut lossonly_q0: f64 = 0.0; // shared queue (ms) when loss-only mode was entered
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
@@ -1049,7 +1508,12 @@ impl Session {
         loop {
             sleep(Duration::from_millis(10)).await;
             let up = self.lanes.iter().filter(|l| l.alive.load(Relaxed)).count();
-            let all_udp = up > 0 && self.lanes.iter().filter(|l| l.alive.load(Relaxed)).all(|l| l.transport.load(Relaxed) == 3);
+            let all_udp = up > 0
+                && self
+                    .lanes
+                    .iter()
+                    .filter(|l| l.alive.load(Relaxed))
+                    .all(|l| l.transport.load(Relaxed) == 3);
             if !all_udp {
                 self.cap_on.store(false, Relaxed);
                 for l in &self.lanes {
@@ -1074,13 +1538,21 @@ impl Session {
                 }
                 let sent = l.d_bsent.load(Relaxed);
                 l.cap_base.store(sent, Relaxed);
-                l.cap_allow.store(((cap[i] * 125.0 * 0.02) as u64).max(3000), Relaxed); // two ticks of burst
-                // the lane's queue holds at most queue-ms of data at its cap, so a cut never becomes head-of-line delay
+                l.cap_allow
+                    .store(((cap[i] * 125.0 * 0.02) as u64).max(3000), Relaxed); // two ticks of burst
+                                                                                 // the lane's queue holds at most queue-ms of data at its cap, so a cut never becomes head-of-line delay
                 let frames = (cap[i] * 125.0 * self.cfg.queue_ms.as_secs_f64() / 1400.0) as usize;
-                l.cap.store(frames.clamp(16, self.cfg.queue.max(16)), Relaxed);
+                l.cap
+                    .store(frames.clamp(16, self.cfg.queue.max(16)), Relaxed);
                 let srtt = l.rtt_us.load(Relaxed) as f64 / 1000.0; // ms
-                let win = if xmask & 64 != 0 && w[i].fkeep.is_finite() { Duration::from_millis(50).max(Duration::from_micros((w[i].fkeep * 1000.0) as u64)) } else { Duration::from_millis(50).max(Duration::from_micros(l.rtt_us.load(Relaxed) as u64)) }; // mask 64: every timing in the floor RTT (base), not in the srtt the queue inflates
-                // floor: minimum of the raw ack rtt samples over 60 s
+                let win = if xmask & 64 != 0 && w[i].fkeep.is_finite() {
+                    Duration::from_millis(50)
+                        .max(Duration::from_micros((w[i].fkeep * 1000.0) as u64))
+                } else {
+                    Duration::from_millis(50)
+                        .max(Duration::from_micros(l.rtt_us.load(Relaxed) as u64))
+                }; // mask 64: every timing in the floor RTT (base), not in the srtt the queue inflates
+                   // floor: minimum of the raw ack rtt samples over 60 s
                 let si = w[i].slot_i;
                 let raw = l.rtt_min_slot.load(Relaxed);
                 if raw != u32::MAX {
@@ -1090,7 +1562,11 @@ impl Session {
                     }
                     if xmask & 1024 != 0 {
                         // lab: the floor is the minimum of the last 1-2 s of raw samples (a wandering delay moves it, a queue of ours older than 2 s becomes the floor: the drain probe corrects)
-                        if now.duration_since(w[i].fm_t) >= Duration::from_secs(1) { w[i].fm_prev = w[i].fm_cur; w[i].fm_cur = f64::INFINITY; w[i].fm_t = now; }
+                        if now.duration_since(w[i].fm_t) >= Duration::from_secs(1) {
+                            w[i].fm_prev = w[i].fm_cur;
+                            w[i].fm_cur = f64::INFINITY;
+                            w[i].fm_t = now;
+                        }
                         w[i].fm_cur = w[i].fm_cur.min(raw as f64 / 1000.0);
                         w[i].fkeep = w[i].fm_cur.min(w[i].fm_prev);
                     } else if xmask & 512 == 0 || w[i].slot_unlim {
@@ -1112,17 +1588,34 @@ impl Session {
                 if el < win {
                     continue;
                 }
-                let lost = if xmask & 128 != 0 { l.d_bretx.load(Relaxed).saturating_sub(l.d_bspur.load(Relaxed)) } else { l.d_bretx.load(Relaxed) }; // 0.0.56: retransmits whose original arrived after all are no loss
-                let (ds, dl) = (sent.saturating_sub(w[i].sent0), lost.saturating_sub(w[i].lost0));
+                let lost = if xmask & 128 != 0 {
+                    l.d_bretx
+                        .load(Relaxed)
+                        .saturating_sub(l.d_bspur.load(Relaxed))
+                } else {
+                    l.d_bretx.load(Relaxed)
+                }; // 0.0.56: retransmits whose original arrived after all are no loss
+                let (ds, dl) = (
+                    sent.saturating_sub(w[i].sent0),
+                    lost.saturating_sub(w[i].lost0),
+                );
                 let secs = el.as_secs_f64();
                 w[i].t0 = now;
                 w[i].sent0 = sent;
                 w[i].lost0 = lost;
-                let floor = if self.cfg.cap_rule == 4 { w[i].fkeep } else { w[i].slots.iter().cloned().fold(f64::INFINITY, f64::min) };
+                let floor = if self.cfg.cap_rule == 4 {
+                    w[i].fkeep
+                } else {
+                    w[i].slots.iter().cloned().fold(f64::INFINITY, f64::min)
+                };
                 if floor.is_finite() {
                     l.cap_floor_us.store((floor * 1000.0) as u64, Relaxed);
                 }
-                let delay = if srtt > 0.0 && floor.is_finite() { (srtt - floor).max(0.0) } else { 0.0 };
+                let delay = if srtt > 0.0 && floor.is_finite() {
+                    (srtt - floor).max(0.0)
+                } else {
+                    0.0
+                };
                 // loss is judged over at least 300 kB of sent data (about 200 datagrams): a 50 ms window of a slow lane holds a handful of datagrams and a random 2 % of noise would cut the cap
                 w[i].acc_sent += ds;
                 w[i].acc_lost += dl;
@@ -1132,10 +1625,22 @@ impl Session {
                     w[i].acc_sent = 0;
                     w[i].acc_lost = 0;
                     loss_eval = true;
-                    w[i].loss_run = if w[i].last_loss > 2.0 { w[i].loss_run + 1 } else { 0 };
+                    w[i].loss_run = if w[i].last_loss > 2.0 {
+                        w[i].loss_run + 1
+                    } else {
+                        0
+                    };
                     // congestion signature: loss above 2 % together with a delay rise (> floor + 5 ms in some window since the last judgement); policer: loss above 10 %
-                    w[i].cong_run = if w[i].last_loss > 2.0 && w[i].delay_hi { w[i].cong_run + 1 } else { 0 };
-                    w[i].pol_run = if w[i].last_loss > 10.0 { w[i].pol_run + 1 } else { 0 };
+                    w[i].cong_run = if w[i].last_loss > 2.0 && w[i].delay_hi {
+                        w[i].cong_run + 1
+                    } else {
+                        0
+                    };
+                    w[i].pol_run = if w[i].last_loss > 10.0 {
+                        w[i].pol_run + 1
+                    } else {
+                        0
+                    };
                     w[i].delay_hi = false;
                 }
                 let loss = w[i].last_loss;
@@ -1159,10 +1664,20 @@ impl Session {
                     w[i].slot_unlim = false;
                 }
                 let prev_cap = cap[i];
-                let by_loss = loss_eval && if self.cfg.cap_rule == 0 { w[i].loss_run >= 2 } else { w[i].cong_run >= 2 || w[i].pol_run >= 2 }; // 0.0.50: two judgements of 1 MB above 2 %; rule 1: the same with a delay rise, or above 10 % (random burst loss with flat delay is left to repair and the weight rule)
-                // rule 4: jitter-robust queue signal. q = srtt - base per window; threshold = max(5 ms, 2 x median jitter); a cut needs the minimum of the last 4 q above the threshold for 3 consecutive windows AND the lane cap-limited; the floor is half of the best delivery rate of the last 8 windows
+                let by_loss = loss_eval
+                    && if self.cfg.cap_rule == 0 {
+                        w[i].loss_run >= 2
+                    } else {
+                        w[i].cong_run >= 2 || w[i].pol_run >= 2
+                    }; // 0.0.50: two judgements of 1 MB above 2 %; rule 1: the same with a delay rise, or above 10 % (random burst loss with flat delay is left to repair and the weight rule)
+                       // rule 4: jitter-robust queue signal. q = srtt - base per window; threshold = max(5 ms, 2 x median jitter); a cut needs the minimum of the last 4 q above the threshold for 3 consecutive windows AND the lane cap-limited; the floor is half of the best delivery rate of the last 8 windows
+                #[allow(unused_assignments)] // the defaults apply when cap_rule != 4
                 let (mut thr4, mut jitter4, mut trend_ok) = (5.0f64, 0.0f64, true);
-                let floor_eff = if self.cfg.cap_rule == 4 { floor_kbit.max(0.5 * bwmax) } else { floor_kbit };
+                let floor_eff = if self.cfg.cap_rule == 4 {
+                    floor_kbit.max(0.5 * bwmax)
+                } else {
+                    floor_kbit
+                };
                 if self.cfg.cap_rule == 4 {
                     let raw = l.rtt_raw.load(Relaxed) as f64 / 1000.0;
                     if w[i].prev_raw > 0.0 && raw > 0.0 {
@@ -1188,54 +1703,151 @@ impl Session {
                     l.cap_bw_kbit.store(bwmax as u64, Relaxed);
                 }
                 // lab bit 2048: the effect of a cut is judged on the queue of ALL live lanes (one shared bottleneck), not on this lane alone
-                let qsum_ms: f64 = self.lanes.iter().filter(|l| l.alive.load(Relaxed)).map(|l| l.cap_q_us.load(Relaxed) as f64 / 1000.0).sum();
-                if xmask & 128 != 0 && now < lossonly_until && qsum_ms > 2.0 * lossonly_q0.max(5.0) { lossonly_until = now; } // the queue grew while we stopped cutting: it is ours, leave loss-only mode
-                let qcur = if xmask & 2048 != 0 { self.lanes.iter().filter(|l| l.alive.load(Relaxed)).map(|l| l.cap_q_us.load(Relaxed) as f64 / 1000.0).sum::<f64>() } else { w[i].qh.iter().sum::<f64>() / 4.0 };
+                let qsum_ms: f64 = self
+                    .lanes
+                    .iter()
+                    .filter(|l| l.alive.load(Relaxed))
+                    .map(|l| l.cap_q_us.load(Relaxed) as f64 / 1000.0)
+                    .sum();
+                if xmask & 128 != 0 && now < lossonly_until && qsum_ms > 2.0 * lossonly_q0.max(5.0)
+                {
+                    lossonly_until = now;
+                } // the queue grew while we stopped cutting: it is ours, leave loss-only mode
+                let qcur = if xmask & 2048 != 0 {
+                    self.lanes
+                        .iter()
+                        .filter(|l| l.alive.load(Relaxed))
+                        .map(|l| l.cap_q_us.load(Relaxed) as f64 / 1000.0)
+                        .sum::<f64>()
+                } else {
+                    w[i].qh.iter().sum::<f64>() / 4.0
+                };
                 // bit 2048: judge the cut after the time its own 20 % needs to drain the shared queue (queue bytes / rate removed, 10..40 windows = at most 2 s) and call it effective only if the shared delay fell by half of what a full drain would remove
                 let (eff_n, eff_f) = if xmask & 2048 != 0 {
-                    let sbw: f64 = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).map(|j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum();
+                    let sbw: f64 = (0..n)
+                        .filter(|&j| self.lanes[j].alive.load(Relaxed))
+                        .map(|j| w[j].bw.iter().cloned().fold(0.0f64, f64::max))
+                        .sum();
                     let bwi = w[i].bw.iter().cloned().fold(0.0f64, f64::max);
-                    let drain_ms = if bwi > 1000.0 { qcur * sbw / (0.2 * bwi) } else { 0.0 };
-                    (((drain_ms / (win.as_secs_f64() * 1000.0)).ceil().max(10.0)).min(40.0) as u32, 0.5)
-                } else { (10u32, 0.9) };
+                    let drain_ms = if bwi > 1000.0 {
+                        qcur * sbw / (0.2 * bwi)
+                    } else {
+                        0.0
+                    };
+                    (
+                        (drain_ms / (win.as_secs_f64() * 1000.0))
+                            .ceil()
+                            .clamp(10.0, 40.0) as u32,
+                        0.5,
+                    )
+                } else {
+                    (10u32, 0.9)
+                };
                 if self.cfg.cap_rule == 4 && w[i].eff_left > 0 {
                     w[i].eff_left -= 1;
-                    if w[i].eff_left == 0 && xmask & 128 != 0 && qcur <= eff_f * w[i].eff_q { inef = 0; }
+                    if w[i].eff_left == 0 && xmask & 128 != 0 && qcur <= eff_f * w[i].eff_q {
+                        inef = 0;
+                    }
                     if w[i].eff_left == 0 && qcur > eff_f * w[i].eff_q {
                         if xmask & 128 != 0 {
                             // the cut did not lower the delay: give the share back (every lane that was cut), and after two such cuts stop cutting by delay for 30 s
-                            for j in 0..n { if xmask & 8192 == 0 && w[j].cap_pre > cap[j] { cap[j] = w[j].cap_pre; self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed); } w[j].cap_pre = 0.0; w[j].q_run = 0; }
+                            for j in 0..n {
+                                if xmask & 8192 == 0 && w[j].cap_pre > cap[j] {
+                                    cap[j] = w[j].cap_pre;
+                                    self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed);
+                                }
+                                w[j].cap_pre = 0.0;
+                                w[j].q_run = 0;
+                            }
                             inef += 1;
-                            if inef >= 2 && xmask & 4096 == 0 && w.iter().any(|x| x.last_loss > 0.0) { lossonly_until = now + Duration::from_secs(30); lossonly_q0 = qsum_ms; inef = 0; } // entry needs real loss (retransmits minus spurious ones) on some lane: a shared buffer under cross traffic drops, our own standing queue does not
+                            if inef >= 2 && xmask & 4096 == 0 && w.iter().any(|x| x.last_loss > 0.0)
+                            {
+                                lossonly_until = now + Duration::from_secs(30);
+                                lossonly_q0 = qsum_ms;
+                                inef = 0;
+                            } // entry needs real loss (retransmits minus spurious ones) on some lane: a shared buffer under cross traffic drops, our own standing queue does not
                         }
-                        let mute_for = if xmask & 64 != 0 && floor.is_finite() { Duration::from_millis(((20.0 * floor) as u64).max(1000)) } else { Duration::from_secs(5) };
-                        for j in 0..n { if xmask & 1 != 0 && j != i { continue; } w[j].mute = now + mute_for; } // the cut did not lower the delay: the queue is not ours, for EVERY lane of the shared bottleneck (a per-lane mute lets the next lane's cut through)
+                        let mute_for = if xmask & 64 != 0 && floor.is_finite() {
+                            Duration::from_millis(((20.0 * floor) as u64).max(1000))
+                        } else {
+                            Duration::from_secs(5)
+                        };
+                        for j in 0..n {
+                            if xmask & 1 != 0 && j != i {
+                                continue;
+                            }
+                            w[j].mute = now + mute_for;
+                        } // the cut did not lower the delay: the queue is not ours, for EVERY lane of the shared bottleneck (a per-lane mute lets the next lane's cut through)
                     }
                 }
-                let by_delay = if self.cfg.cap_rule == 4 { w[i].q_run >= 3 && limited && now >= w[i].mute && now >= lossonly_until } else if self.cfg.cap_rule == 3 { delay > 5.0 } else { delay > 10.0f64.max(0.5 * if floor.is_finite() { floor } else { 0.0 }) };
+                let by_delay = if self.cfg.cap_rule == 4 {
+                    w[i].q_run >= 3 && limited && now >= w[i].mute && now >= lossonly_until
+                } else if self.cfg.cap_rule == 3 {
+                    delay > 5.0
+                } else {
+                    delay > 10.0f64.max(0.5 * if floor.is_finite() { floor } else { 0.0 })
+                };
                 // rule 4, correlated queue: when EVERY live lane shows the queue (q above its threshold), the bottleneck is shared and cutting the lane that happens to qualify (then the next, then the next) starves the lane that is cut again while the lanes causing the queue barely notice; cut the session total by 20 % instead, distributed in proportion to each lane's delivered rate. A lone lane with a queue (its own path) is cut alone as before.
-                let smax_ms = self.lanes.iter().map(|l| l.rtt_us.load(Relaxed) as u64).max().unwrap_or(0);
+                let smax_ms = self
+                    .lanes
+                    .iter()
+                    .map(|l| l.rtt_us.load(Relaxed) as u64)
+                    .max()
+                    .unwrap_or(0);
                 let fmin_ms = w.iter().map(|x| x.fkeep).fold(f64::INFINITY, f64::min);
-                let hold_us = if xmask & 64 != 0 && fmin_ms.is_finite() { ((2.0 * fmin_ms * 1000.0) as u64).max(100_000) } else { (2 * smax_ms).max(400_000) };
-                let hold_ok = xmask & 4 != 0 || now.duration_since(last_shared) >= Duration::from_micros(hold_us);
+                let hold_us = if xmask & 64 != 0 && fmin_ms.is_finite() {
+                    ((2.0 * fmin_ms * 1000.0) as u64).max(100_000)
+                } else {
+                    (2 * smax_ms).max(400_000)
+                };
+                let hold_ok = xmask & 4 != 0
+                    || now.duration_since(last_shared) >= Duration::from_micros(hold_us);
                 let shared_cond = self.cfg.cap_rule == 4 && by_delay && !by_loss && {
-                    let alive: Vec<usize> = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).collect();
-                    alive.len() >= 2 && alive.iter().all(|&j| { let (q, t) = (self.lanes[j].cap_q_us.load(Relaxed), self.lanes[j].cap_thr_us.load(Relaxed)); t > 0 && q > t })
-                        && alive.iter().map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum::<f64>() > 1000.0
+                    let alive: Vec<usize> = (0..n)
+                        .filter(|&j| self.lanes[j].alive.load(Relaxed))
+                        .collect();
+                    alive.len() >= 2
+                        && alive.iter().all(|&j| {
+                            let (q, t) = (
+                                self.lanes[j].cap_q_us.load(Relaxed),
+                                self.lanes[j].cap_thr_us.load(Relaxed),
+                            );
+                            t > 0 && q > t
+                        })
+                        && alive
+                            .iter()
+                            .map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max))
+                            .sum::<f64>()
+                            > 1000.0
                 };
                 let sync_cut = xmask & 128 != 0 && xmask & 256 == 0; // bit 256 = restore + loss-only without the synchronised cut
                 let shared = shared_cond && hold_ok && (xmask & 16 == 0 || sync_cut);
                 if shared_cond && !hold_ok && (xmask & 16 == 0 || sync_cut) {
                     // a session-wide cut was made less than 2 srtt ago: wait for its effect, and do not cut one lane alone either
                 } else if shared {
-                    let alive: Vec<usize> = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).collect();
+                    let alive: Vec<usize> = (0..n)
+                        .filter(|&j| self.lanes[j].alive.load(Relaxed))
+                        .collect();
                     let newsum = 0.8 * alive.iter().map(|&j| cap[j]).sum::<f64>();
-                    let sbw: f64 = alive.iter().map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max)).sum();
+                    let sbw: f64 = alive
+                        .iter()
+                        .map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max))
+                        .sum();
                     for &j in &alive {
                         let bwj = w[j].bw.iter().cloned().fold(0.0f64, f64::max);
                         w[j].cap_pre = cap[j];
-                        if sync_cut { cap[j] = (cap[j] * 0.8).max(floor_kbit.max(0.5 * bwj)).min(cap[j]); } else {
-                        cap[j] = (newsum * (if xmask & 32 != 0 { bwj / sbw } else { 0.5 / alive.len() as f64 + 0.5 * bwj / sbw })).max(floor_kbit.max(0.5 * bwj)).min(cap[j]); } // half equal, half in proportion to the delivered rate (sync_cut: every lane its own 20 %): a pure proportional split starves the lane that was cut first (its delivered rate shrinks with its cap and it never recovers: lanes 10-20 M against 200-400 M in the 180 s run)
+                        if sync_cut {
+                            cap[j] = (cap[j] * 0.8).max(floor_kbit.max(0.5 * bwj)).min(cap[j]);
+                        } else {
+                            cap[j] = (newsum
+                                * (if xmask & 32 != 0 {
+                                    bwj / sbw
+                                } else {
+                                    0.5 / alive.len() as f64 + 0.5 * bwj / sbw
+                                }))
+                            .max(floor_kbit.max(0.5 * bwj))
+                            .min(cap[j]);
+                        } // half equal, half in proportion to the delivered rate (sync_cut: every lane its own 20 %): a pure proportional split starves the lane that was cut first (its delivered rate shrinks with its cap and it never recovers: lanes 10-20 M against 200-400 M in the 180 s run)
                         self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed);
                         w[j].q_run = 0;
                         peak[j] = 0.0;
@@ -1278,7 +1890,9 @@ impl Session {
                     } else {
                         peak[i] = 0.0;
                     }
-                    if by_delay && !by_loss { w[i].cap_pre = cap[i]; }
+                    if by_delay && !by_loss {
+                        w[i].cap_pre = cap[i];
+                    }
                     cap[i] = (cap[i] * 0.8).max(floor_eff);
                     if self.cfg.cap_rule == 4 && by_delay && !by_loss && w[i].eff_left == 0 {
                         w[i].eff_left = eff_n;
@@ -1289,9 +1903,20 @@ impl Session {
                     self.cap_cuts.fetch_add(1, Relaxed);
                 } else if w[i].hold > 0 {
                     w[i].hold -= 1;
-                } else if loss < 0.5 && (if self.cfg.cap_rule == 4 { trend_ok } else { delay < (if self.cfg.cap_rule == 3 { 3.0 } else { 5.0 }) }) && limited {
+                } else if loss < 0.5
+                    && (if self.cfg.cap_rule == 4 {
+                        trend_ok
+                    } else {
+                        delay < (if self.cfg.cap_rule == 3 { 3.0 } else { 5.0 })
+                    })
+                    && limited
+                {
                     clean[i] += 1;
-                    cap[i] = if self.cfg.cap_rule != 0 && peak[i] > 0.0 && now.duration_since(peak_t[i]) <= Duration::from_secs(60) && cap[i] < 0.95 * peak[i] {
+                    cap[i] = if self.cfg.cap_rule != 0
+                        && peak[i] > 0.0
+                        && now.duration_since(peak_t[i]) <= Duration::from_secs(60)
+                        && cap[i] < 0.95 * peak[i]
+                    {
                         (cap[i] * 1.1).min(peak[i])
                     } else if clean[i] > 10 {
                         cap[i] * 1.2
@@ -1300,10 +1925,23 @@ impl Session {
                     }
                     .min(ceiling);
                     if self.cfg.cap_rule == 4 && bwmax > 1000.0 {
-                        let alive_n = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).count().max(1) as f64;
-                        let mean = (0..n).filter(|&j| self.lanes[j].alive.load(Relaxed)).map(|j| cap[j]).sum::<f64>() / alive_n;
+                        let alive_n = (0..n)
+                            .filter(|&j| self.lanes[j].alive.load(Relaxed))
+                            .count()
+                            .max(1) as f64;
+                        let mean = (0..n)
+                            .filter(|&j| self.lanes[j].alive.load(Relaxed))
+                            .map(|j| cap[j])
+                            .sum::<f64>()
+                            / alive_n;
                         // the cap stays within 10 % of what the lane has delivered (no overshoot into a queue); a lane BELOW the session mean may rise to the mean: lanes of one bottleneck can level up without adding queue (the total is what the shared cut controls), otherwise a lane cut small delivers little, its ceiling stays small and it never recovers
-                        cap[i] = cap[i].min((1.1 * bwmax).max(prev_cap).max(if prev_cap < mean && self.cfg.cap_rule == 4 && xmask & 2 == 0 { mean } else { 0.0 }));
+                        cap[i] = cap[i].min((1.1 * bwmax).max(prev_cap).max(
+                            if prev_cap < mean && self.cfg.cap_rule == 4 && xmask & 2 == 0 {
+                                mean
+                            } else {
+                                0.0
+                            },
+                        ));
                     }
                     self.cap_grows.fetch_add(1, Relaxed);
                 }
@@ -1313,10 +1951,19 @@ impl Session {
                 // drain probe (BBR's min_rtt idea scaled to our window): a standing queue that outlives the 60 s slots must not become the floor. While some lane has had its queue estimate above the threshold for 3 windows, at most every 10 s the bucket is paced at half the delivered rate for 2 x queue + 2 x srtt (half rate drains a queue of q in 2 q); the minimum ack rtt of the last srtt of the probe is the candidate: near the floor = the queue was ours (the cuts go on), well above = the path rtt moved and the candidate becomes the floor
                 match probe {
                     None => {
-                        let by_q = (0..n).any(|i| self.lanes[i].alive.load(Relaxed) && w[i].q_run >= 3);
+                        let by_q =
+                            (0..n).any(|i| self.lanes[i].alive.load(Relaxed) && w[i].q_run >= 3);
                         // BBR's PROBE_RTT: also unconditionally while a lane is limited and its floor has had no sample at or near it for 10 s (an inflated floor hides the queue, so q stays near 0 and the first trigger never fires)
-                        let by_age = xmask & 8 == 0 && (0..n).any(|i| self.lanes[i].alive.load(Relaxed) && !w[i].slot_unlim && now.duration_since(w[i].fkeep_t) >= Duration::from_secs(10));
-                        if now.duration_since(last_probe) >= Duration::from_secs(10) && (by_q || by_age) && now >= lossonly_until {
+                        let by_age = xmask & 8 == 0
+                            && (0..n).any(|i| {
+                                self.lanes[i].alive.load(Relaxed)
+                                    && !w[i].slot_unlim
+                                    && now.duration_since(w[i].fkeep_t) >= Duration::from_secs(10)
+                            });
+                        if now.duration_since(last_probe) >= Duration::from_secs(10)
+                            && (by_q || by_age)
+                            && now >= lossonly_until
+                        {
                             let (mut qmax, mut smax) = (0.0f64, 0.0f64);
                             for i in 0..n {
                                 if self.lanes[i].alive.load(Relaxed) {
@@ -1327,7 +1974,9 @@ impl Session {
                                     }
                                 }
                             }
-                            let d_drain = Duration::from_micros((2.0 * qmax.max(if by_q { 0.0 } else { 200.0 }) * 1000.0) as u64); // by age the queue is unknown: drain for 400 ms at half rate (a queue of up to 200 ms)
+                            let d_drain = Duration::from_micros(
+                                (2.0 * qmax.max(if by_q { 0.0 } else { 200.0 }) * 1000.0) as u64,
+                            ); // by age the queue is unknown: drain for 400 ms at half rate (a queue of up to 200 ms)
                             let sm = Duration::from_micros((smax.max(20.0) * 1000.0) as u64);
                             probe = Some((now, now + d_drain + sm, now + d_drain + sm + sm, false));
                             last_probe = now;
@@ -1362,13 +2011,19 @@ impl Session {
             }
             let sum: f64 = cap.iter().sum();
             for (i, l) in self.lanes.iter().enumerate() {
-                l.cap_w.store(((sum * 256.0 / (n as f64 * cap[i])) as usize).clamp(64, 4096), Relaxed);
+                l.cap_w.store(
+                    ((sum * 256.0 / (n as f64 * cap[i])) as usize).clamp(64, 4096),
+                    Relaxed,
+                );
             }
             let mut want = (sum.min(ceiling) as u64).max(floor_kbit as u64);
             if probe.is_some() {
-                let dsum: f64 = (0..n).map(|i| w[i].bw.iter().cloned().fold(0.0f64, f64::max)).sum();
+                let dsum: f64 = (0..n)
+                    .map(|i| w[i].bw.iter().cloned().fold(0.0f64, f64::max))
+                    .sum();
                 if dsum > 1000.0 {
-                    want = ((0.5 * dsum) as u64).max(floor_kbit as u64).min(want); // the drain: half of what was delivered
+                    want = ((0.5 * dsum) as u64).max(floor_kbit as u64).min(want);
+                    // the drain: half of what was delivered
                 }
             }
             if want != self.rate_kbit.load(Relaxed) {
@@ -1378,7 +2033,7 @@ impl Session {
             if last_trace.elapsed() >= Duration::from_secs(1) {
                 last_trace = Instant::now();
                 if std::path::Path::new("/tmp/u2n-trace-cap").exists() {
-                eprintln!("lane_cap {} q/jit/thr/bw {} floor/cand {} drains={} shared={} bucket={}Mbit cuts={} grows={} codel={} icap={}", (0..n).map(|i| format!("L{}={:.0}M", i, cap[i] / 1000.0)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}/{:.1}/{}", l.cap_q_us.load(Relaxed) as f64 / 1000.0, l.cap_jit_us.load(Relaxed) as f64 / 1000.0, l.cap_thr_us.load(Relaxed) as f64 / 1000.0, l.cap_bw_kbit.load(Relaxed) / 1000)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}", l.cap_floor_us.load(Relaxed) as f64 / 1000.0, l.cap_cand_us.load(Relaxed) as f64 / 1000.0)).collect::<Vec<_>>().join(" "), self.cap_drains.load(Relaxed), self.cap_shared.load(Relaxed), want / 1000, self.cap_cuts.load(Relaxed), self.cap_grows.load(Relaxed), self.iq_codel.load(Relaxed), self.iq_cap.load(Relaxed));
+                    eprintln!("lane_cap {} q/jit/thr/bw {} floor/cand {} drains={} shared={} bucket={}Mbit cuts={} grows={} codel={} icap={}", (0..n).map(|i| format!("L{}={:.0}M", i, cap[i] / 1000.0)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}/{:.1}/{}", l.cap_q_us.load(Relaxed) as f64 / 1000.0, l.cap_jit_us.load(Relaxed) as f64 / 1000.0, l.cap_thr_us.load(Relaxed) as f64 / 1000.0, l.cap_bw_kbit.load(Relaxed) / 1000)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}", l.cap_floor_us.load(Relaxed) as f64 / 1000.0, l.cap_cand_us.load(Relaxed) as f64 / 1000.0)).collect::<Vec<_>>().join(" "), self.cap_drains.load(Relaxed), self.cap_shared.load(Relaxed), want / 1000, self.cap_cuts.load(Relaxed), self.cap_grows.load(Relaxed), self.iq_codel.load(Relaxed), self.iq_cap.load(Relaxed));
                 }
             }
         }
@@ -1401,19 +2056,36 @@ impl Session {
                     hist[i].clear();
                     continue;
                 }
-                if let Some((sh, rb)) = window_share(&mut hist[i], (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed))) {
+                if let Some((sh, rb)) = window_share(
+                    &mut hist[i],
+                    (l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed)),
+                ) {
                     share[i] = Some(sh);
                     retxb[i] = rb;
                 }
             }
             let mut weak: Option<(usize, f64, f64)> = None;
             for i in 0..n {
-                let Some(sh) = share[i] else { strikes[i] = 0; continue };
-                let mut others: Vec<f64> = (0..n).filter(|&j| j != i).filter_map(|j| share[j]).collect();
+                let Some(sh) = share[i] else {
+                    strikes[i] = 0;
+                    continue;
+                };
+                let mut others: Vec<f64> = (0..n)
+                    .filter(|&j| j != i)
+                    .filter_map(|j| share[j])
+                    .collect();
                 others.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let med = if others.is_empty() { 0.0 } else { others[others.len() / 2] };
+                let med = if others.is_empty() {
+                    0.0
+                } else {
+                    others[others.len() / 2]
+                };
                 // a standing queue (the cap rule's queue estimate above its threshold) is the cap's to cure, not a reason to throw the lane away; spurious retransmits are already out of the share
-                let queued = { let l = &self.lanes[i]; let (q, t) = (l.cap_q_us.load(Relaxed), l.cap_thr_us.load(Relaxed)); t > 0 && q > t };
+                let queued = {
+                    let l = &self.lanes[i];
+                    let (q, t) = (l.cap_q_us.load(Relaxed), l.cap_thr_us.load(Relaxed));
+                    t > 0 && q > t
+                };
                 if sh > 1.0 && sh > 3.0 * med && retxb[i] >= MIN_RETX_BYTES && !queued {
                     strikes[i] += 1;
                     if strikes[i] >= 2 && weak.map(|w| sh > w.1).unwrap_or(true) {
@@ -1423,19 +2095,53 @@ impl Session {
                     strikes[i] = 0;
                 }
             }
-            eprintln!("lane_share {}", (0..n).map(|i| format!("L{}={}", i, share[i].map(|x| format!("{x:.2}%")).unwrap_or_else(|| "-".into()))).collect::<Vec<_>>().join(" "));
-            while minute.front().map(|&t| now - t > 60_000_000_000).unwrap_or(false) {
+            eprintln!(
+                "lane_share {}",
+                (0..n)
+                    .map(|i| format!(
+                        "L{}={}",
+                        i,
+                        share[i]
+                            .map(|x| format!("{x:.2}%"))
+                            .unwrap_or_else(|| "-".into())
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            while minute
+                .front()
+                .map(|&t| now - t > 60_000_000_000)
+                .unwrap_or(false)
+            {
                 minute.pop_front();
             }
             if let Some((i, sh, med)) = weak {
-                if now - last_redial[i] > 5_000_000_000 && minute.len() < 10 && self.lanes[i].parked_until.load(Relaxed) <= now {
+                if now - last_redial[i] > 5_000_000_000
+                    && minute.len() < 10
+                    && self.lanes[i].parked_until.load(Relaxed) <= now
+                {
                     let l = &self.lanes[i];
-                    eprintln!("redial lane={} port={} share={:.2}% others_median={:.2}%", i, l.lport.load(Relaxed), sh, med);
-                    let lg = libc::linger { l_onoff: 1, l_linger: 0 };
+                    eprintln!(
+                        "redial lane={} port={} share={:.2}% others_median={:.2}%",
+                        i,
+                        l.lport.load(Relaxed),
+                        sh,
+                        med
+                    );
+                    let lg = libc::linger {
+                        l_onoff: 1,
+                        l_linger: 0,
+                    };
                     let fd = l.fd.load(Relaxed);
                     if fd >= 0 {
                         unsafe {
-                            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER, &lg as *const libc::linger as *const libc::c_void, std::mem::size_of::<libc::linger>() as u32);
+                            libc::setsockopt(
+                                fd,
+                                libc::SOL_SOCKET,
+                                libc::SO_LINGER,
+                                &lg as *const libc::linger as *const libc::c_void,
+                                std::mem::size_of::<libc::linger>() as u32,
+                            );
                         }
                     }
                     l.kick.notify_waiters();
@@ -1446,7 +2152,11 @@ impl Session {
                     hist[i].clear();
                     // a lane that is re-dialed 3 times within 5 minutes and still qualifies as weak is the path, not the slot: park it for 10 minutes (the weight rule keeps working)
                     hist5[i].push_back(now);
-                    while hist5[i].front().map(|&t| now - t > 300_000_000_000).unwrap_or(false) {
+                    while hist5[i]
+                        .front()
+                        .map(|&t| now - t > 300_000_000_000)
+                        .unwrap_or(false)
+                    {
                         hist5[i].pop_front();
                     }
                     if hist5[i].len() >= 3 {
@@ -1489,10 +2199,30 @@ impl Session {
             let binding = (blocked - prev_blocked) as f64 / 1e9;
             prev_blocked = blocked;
             let cur = self.rate_kbit.load(Relaxed);
-            let share = if ds > 50_000 { dr as f64 / ds as f64 * 100.0 } else { f64::NAN };
-            let next = if up > 0 && share.is_finite() { auto_next(cur, share, self.cfg.loss_target, binding * 2.0, min, max, clean_run) } else { cur };
+            let share = if ds > 50_000 {
+                dr as f64 / ds as f64 * 100.0
+            } else {
+                f64::NAN
+            };
+            let next = if up > 0 && share.is_finite() {
+                auto_next(
+                    cur,
+                    share,
+                    self.cfg.loss_target,
+                    binding * 2.0,
+                    min,
+                    max,
+                    clean_run,
+                )
+            } else {
+                cur
+            };
             if share.is_finite() {
-                clean_run = if share <= self.cfg.loss_target { clean_run + 1 } else { 0 };
+                clean_run = if share <= self.cfg.loss_target {
+                    clean_run + 1
+                } else {
+                    0
+                };
             }
             if next != cur {
                 self.rate_kbit.store(next, Relaxed);
@@ -1505,7 +2235,13 @@ impl Session {
                         let fd = l.fd.load(Relaxed);
                         if fd >= 0 {
                             unsafe {
-                                libc::setsockopt(fd, libc::SOL_SOCKET, 47, &per as *const u32 as *const libc::c_void, 4);
+                                libc::setsockopt(
+                                    fd,
+                                    libc::SOL_SOCKET,
+                                    47,
+                                    &per as *const u32 as *const libc::c_void,
+                                    4,
+                                );
                             }
                         }
                     }
@@ -1519,7 +2255,17 @@ impl Session {
     async fn rate_auto4_loop(self: Arc<Self>) {
         let (min, max) = self.cfg.rate_auto.unwrap();
         let n = self.lanes.len();
-        let mut ctl = ratectl::RateCtl::new(min, max, if self.cfg.rate > 0 { self.cfg.rate } else { max }, self.cfg.loss_target, self.cfg.delay_target);
+        let mut ctl = ratectl::RateCtl::new(
+            min,
+            max,
+            if self.cfg.rate > 0 {
+                self.cfg.rate
+            } else {
+                max
+            },
+            self.cfg.loss_target,
+            self.cfg.delay_target,
+        );
         let mut prev = vec![(0u64, 0u64, 0u64); n];
         let mut lane_min = vec![f64::INFINITY; n];
         let mut prev_blocked = 0u64;
@@ -1535,7 +2281,11 @@ impl Session {
                     prev[i] = (0, 0, 0);
                     continue;
                 }
-                let (s_now, r_now, a_now) = (l.d_bsent.load(Relaxed), l.d_bretx.load(Relaxed), l.d_back.load(Relaxed));
+                let (s_now, r_now, a_now) = (
+                    l.d_bsent.load(Relaxed),
+                    l.d_bretx.load(Relaxed),
+                    l.d_back.load(Relaxed),
+                );
                 if prev[i].0 > 0 && s_now >= prev[i].0 && r_now >= prev[i].1 && a_now >= prev[i].2 {
                     ds += s_now - prev[i].0;
                     dr += r_now - prev[i].1;
@@ -1552,9 +2302,23 @@ impl Session {
             let blocked = self.bucket_blocked_ns.load(Relaxed);
             let binding = ((blocked.saturating_sub(prev_blocked)) as f64 / 1e8).min(1.0);
             prev_blocked = blocked;
-            let sig = ratectl::Sig { sent: ds as f64, retx: dr as f64, g_kbit: da as f64 * 0.08, d_ms: if dn > 0 { dsum / dn as f64 } else { 0.0 }, binding };
+            let sig = ratectl::Sig {
+                sent: ds as f64,
+                retx: dr as f64,
+                g_kbit: da as f64 * 0.08,
+                d_ms: if dn > 0 { dsum / dn as f64 } else { 0.0 },
+                binding,
+            };
             if trace100 {
-                eprintln!("tick100 t={} sent={} retx={} g={:.0} d={:.1} bind={:.2}", t0.elapsed().as_millis(), ds, dr, sig.g_kbit / 1000.0, sig.d_ms, binding);
+                eprintln!(
+                    "tick100 t={} sent={} retx={} g={:.0} d={:.1} bind={:.2}",
+                    t0.elapsed().as_millis(),
+                    ds,
+                    dr,
+                    sig.g_kbit / 1000.0,
+                    sig.d_ms,
+                    binding
+                );
             }
             let cur = self.rate_kbit.load(Relaxed);
             let before = ctl.events;
@@ -1569,7 +2333,13 @@ impl Session {
                         let fd = l.fd.load(Relaxed);
                         if fd >= 0 {
                             unsafe {
-                                libc::setsockopt(fd, libc::SOL_SOCKET, 47, &per as *const u32 as *const libc::c_void, 4);
+                                libc::setsockopt(
+                                    fd,
+                                    libc::SOL_SOCKET,
+                                    47,
+                                    &per as *const u32 as *const libc::c_void,
+                                    4,
+                                );
                             }
                         }
                     }
@@ -1578,7 +2348,7 @@ impl Session {
             if ctl.events != before {
                 self.ra_changes.fetch_add(ctl.events - before, Relaxed); // ceiling / emergency events
             }
-            if tick % 10 == 0 {
+            if tick.is_multiple_of(10) {
                 eprintln!("rate_trace t={:.0}s law=4 state={:?} rate={}Mbit ceil={:.0}Mbit g={:.0}Mbit l={:.2}% l_base={:.2}% d={:.1}ms d_base={:.1}ms binding={:.2}", t0.elapsed().as_secs_f64(), ctl.state, next / 1000, ctl.c / 1000.0, sig.g_kbit / 1000.0,
                     if ds > 0 { dr as f64 / ds as f64 * 100.0 } else { 0.0 }, ctl.l_base, sig.d_ms, ctl.d_base, binding);
             }
@@ -1592,7 +2362,11 @@ impl Session {
             if old == e {
                 return;
             }
-            if self.epoch_seen.compare_exchange(old, e, Relaxed, Relaxed).is_err() {
+            if self
+                .epoch_seen
+                .compare_exchange(old, e, Relaxed, Relaxed)
+                .is_err()
+            {
                 continue;
             }
             if old != 0 {
@@ -1623,7 +2397,15 @@ impl Session {
     fn lane_rest_step(&self, l: &Lane, fd: i32, now: i64, unacked: u32, notsent: u32) {
         let mut cc = [0u8; 20];
         let mut cl = cc.len() as u32;
-        let r = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, 26, cc.as_mut_ptr() as *mut libc::c_void, &mut cl) };
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                26,
+                cc.as_mut_ptr() as *mut libc::c_void,
+                &mut cl,
+            )
+        };
         if r == 0 && cl >= 12 {
             let min_rtt = u32::from_ne_bytes([cc[8], cc[9], cc[10], cc[11]]);
             if min_rtt != l.cc_min.swap(min_rtt, Relaxed) || l.stamp.load(Relaxed) == 0 {
@@ -1645,13 +2427,20 @@ impl Session {
         if l.resting.load(Relaxed) {
             let t0 = l.rest_t0.load(Relaxed);
             let drained = unacked == 0 && notsent == 0;
-            if (drained && now >= l.rest_due.load(Relaxed) + T + 10_000_000) || now - t0 > 400_000_000 {
+            if (drained && now >= l.rest_due.load(Relaxed) + T + 10_000_000)
+                || now - t0 > 400_000_000
+            {
                 l.resting.store(false, Relaxed);
-                self.rest_ms.fetch_add(((now - t0) / 1_000_000) as u64, Relaxed);
+                self.rest_ms
+                    .fetch_add(((now - t0) / 1_000_000) as u64, Relaxed);
                 l.rest_rel.store(now, Relaxed);
                 l.rest_ep.store(l.cw4_episodes.load(Relaxed), Relaxed);
             }
-        } else if stamp != 0 && now >= stamp + T - 80_000_000 && now < stamp + T + 300_000_000 && !self.lanes.iter().any(|o| o.resting.load(Relaxed)) {
+        } else if stamp != 0
+            && now >= stamp + T - 80_000_000
+            && now < stamp + T + 300_000_000
+            && !self.lanes.iter().any(|o| o.resting.load(Relaxed))
+        {
             l.resting.store(true, Relaxed);
             l.rest_due.store(stamp, Relaxed);
             l.rest_t0.store(now, Relaxed);
@@ -1662,11 +2451,18 @@ impl Session {
     /// reader side of the intake: fast-path datagrams go straight out; the rest wait in the queue (never blocks the reader)
     async fn intake(&self, p: &[u8], chan: u8) {
         self.wg_in.fetch_add(1, Relaxed);
-        if self.cfg.intake.is_zero() || p.len() > MAX_DATAGRAM || (self.cfg.fast > 0 && p.len() <= self.cfg.fast) {
+        if self.cfg.intake.is_zero()
+            || p.len() > MAX_DATAGRAM
+            || (self.cfg.fast > 0 && p.len() <= self.cfg.fast)
+        {
             self.send_wait(p, chan).await;
             return;
         }
-        let cap = (16usize << 20).min(if self.rated() { self.rate_kbit.load(Relaxed) as usize * 125 / 4 } else { 16 << 20 }); // 250 ms of the current rate, or 16 MB
+        let cap = (16usize << 20).min(if self.rated() {
+            self.rate_kbit.load(Relaxed) as usize * 125 / 4
+        } else {
+            16 << 20
+        }); // 250 ms of the current rate, or 16 MB
         if self.iq_bytes.load(Relaxed) + p.len() > cap {
             self.iq_cap.fetch_add(1, Relaxed);
             return;
@@ -1682,7 +2478,10 @@ impl Session {
     /// the same as `intake`, for callers that cannot await (the relay's re-framer runs inside another session's reorder task): fast and
     /// unqueued datagrams are sent without waiting (dropped when every lane is full), the rest join the intake queue
     fn intake_nowait(&self, p: &[u8], chan: u8) {
-        if self.cfg.intake.is_zero() || p.len() > MAX_DATAGRAM || (self.cfg.fast > 0 && p.len() <= self.cfg.fast) {
+        if self.cfg.intake.is_zero()
+            || p.len() > MAX_DATAGRAM
+            || (self.cfg.fast > 0 && p.len() <= self.cfg.fast)
+        {
             if self.rated() {
                 self.bucket_take(p.len() + HDR, true); // counted against the destination's bucket, never waits here
             }
@@ -1697,7 +2496,11 @@ impl Session {
             }
             return;
         }
-        let cap = (16usize << 20).min(if self.rated() { self.rate_kbit.load(Relaxed) as usize * 125 / 4 } else { 16 << 20 });
+        let cap = (16usize << 20).min(if self.rated() {
+            self.rate_kbit.load(Relaxed) as usize * 125 / 4
+        } else {
+            16 << 20
+        });
         if self.iq_bytes.load(Relaxed) + p.len() > cap {
             self.iq_cap.fetch_add(1, Relaxed);
             return;
@@ -1727,7 +2530,17 @@ impl Session {
             }
             let sojourn = now - arr;
             let empty = self.iq.lock().unwrap().is_empty();
-            const B: [i64; 9] = [1_000_000, 2_000_000, 5_000_000, 10_000_000, 20_000_000, 50_000_000, 100_000_000, 200_000_000, 500_000_000];
+            const B: [i64; 9] = [
+                1_000_000,
+                2_000_000,
+                5_000_000,
+                10_000_000,
+                20_000_000,
+                50_000_000,
+                100_000_000,
+                200_000_000,
+                500_000_000,
+            ];
             self.iq_hist[B.iter().position(|&b| sojourn < b).unwrap_or(9)].fetch_add(1, Relaxed);
             if cd.drop_head(now, sojourn, empty) {
                 self.iq_codel.fetch_add(1, Relaxed);
@@ -1749,11 +2562,20 @@ impl Session {
                 }
                 let mut buf = [0u8; 256];
                 let mut len = buf.len() as u32;
-                let r = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, 11, buf.as_mut_ptr() as *mut libc::c_void, &mut len) }; // TCP_INFO
+                let r = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::IPPROTO_TCP,
+                        11,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        &mut len,
+                    )
+                }; // TCP_INFO
                 if r != 0 || len < 104 {
                     continue;
                 }
-                let u32at = |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+                let u32at =
+                    |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
                 let (ca, rtt, total) = (buf[1], u32at(68), u32at(100)); // tcpi_ca_state: 0 open, 1 disorder, 2 cwr, 3 recovery, 4 loss
                 let unacked = u32at(24); // offsets from linux/tcp.h on this kernel
                 {
@@ -1767,7 +2589,12 @@ impl Session {
                         l.cw4_episodes.fetch_add(1, Relaxed);
                         l.cw4_longest_ns.fetch_max((now - since) as u64, Relaxed);
                         let t0 = self.first_tx.load(Relaxed);
-                        eprintln!("cwnd4 lane={} start={:.2}s dur={}ms", l.idx, (since - t0) as f64 / 1e9, (now - since) / 1_000_000);
+                        eprintln!(
+                            "cwnd4 lane={} start={:.2}s dur={}ms",
+                            l.idx,
+                            (since - t0) as f64 / 1e9,
+                            (now - since) / 1_000_000
+                        );
                         l.cw4_since.store(0, Relaxed);
                         l.stamp.store(now, Relaxed);
                     }
@@ -1787,7 +2614,18 @@ impl Session {
                 l.last_retrans.store(total, Relaxed);
                 l.rtt_us.store(rtt, Relaxed);
                 if len >= 192 {
-                    let u64at = |o: usize| u64::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]]);
+                    let u64at = |o: usize| {
+                        u64::from_ne_bytes([
+                            buf[o],
+                            buf[o + 1],
+                            buf[o + 2],
+                            buf[o + 3],
+                            buf[o + 4],
+                            buf[o + 5],
+                            buf[o + 6],
+                            buf[o + 7],
+                        ])
+                    };
                     l.d_back.store(u64at(120), Relaxed);
                     l.d_busy.store(u64at(168) / 1000, Relaxed);
                     l.d_rwnd.store(u64at(176) / 1000, Relaxed);
@@ -1797,10 +2635,14 @@ impl Session {
                     l.d_cw.store(u32at(80) as u64, Relaxed);
                     l.d_ua.store(unacked as u64, Relaxed);
                     l.d_ca.store(ca as u64, Relaxed);
-                    l.d_ns.store(if len >= 148 { u32at(144) as u64 } else { 0 }, Relaxed);
+                    l.d_ns
+                        .store(if len >= 148 { u32at(144) as u64 } else { 0 }, Relaxed);
                 }
                 if self.cfg.lossless && len >= 128 {
-                    let acked = u64::from_ne_bytes([buf[120], buf[121], buf[122], buf[123], buf[124], buf[125], buf[126], buf[127]]);
+                    let acked = u64::from_ne_bytes([
+                        buf[120], buf[121], buf[122], buf[123], buf[124], buf[125], buf[126],
+                        buf[127],
+                    ]);
                     let mut ring = l.ring.lock().unwrap();
                     let mut pool = l.fpool.lock().unwrap();
                     while ring.front().map(|f| f.0 <= acked).unwrap_or(false) {
@@ -1811,25 +2653,60 @@ impl Session {
                     }
                 }
                 if len >= 216 {
-                    let u64at = |o: usize| u64::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]]);
+                    let u64at = |o: usize| {
+                        u64::from_ne_bytes([
+                            buf[o],
+                            buf[o + 1],
+                            buf[o + 2],
+                            buf[o + 3],
+                            buf[o + 4],
+                            buf[o + 5],
+                            buf[o + 6],
+                            buf[o + 7],
+                        ])
+                    };
                     l.d_bsent.store(u64at(200), Relaxed);
                     l.d_bretx.store(u64at(208), Relaxed);
                 }
                 if len >= 112 && (!self.cfg.queue_ms.is_zero() || !self.cfg.lowat_ms.is_zero()) {
-                    let pr = u64::from_ne_bytes([buf[104], buf[105], buf[106], buf[107], buf[108], buf[109], buf[110], buf[111]]);
-                    let dr = if len >= 168 { u64::from_ne_bytes([buf[160], buf[161], buf[162], buf[163], buf[164], buf[165], buf[166], buf[167]]) } else { 0 };
+                    let pr = u64::from_ne_bytes([
+                        buf[104], buf[105], buf[106], buf[107], buf[108], buf[109], buf[110],
+                        buf[111],
+                    ]);
+                    let dr = if len >= 168 {
+                        u64::from_ne_bytes([
+                            buf[160], buf[161], buf[162], buf[163], buf[164], buf[165], buf[166],
+                            buf[167],
+                        ])
+                    } else {
+                        0
+                    };
                     let old = l.dr_ewma.load(Relaxed);
-                    let ew = if dr == 0 { old } else if old == 0 { dr } else { (old * 7 + dr * 3) / 10 }; // EWMA 0.3
+                    let ew = if dr == 0 {
+                        old
+                    } else if old == 0 {
+                        dr
+                    } else {
+                        (old * 7 + dr * 3) / 10
+                    }; // EWMA 0.3
                     l.dr_ewma.store(ew, Relaxed);
                     // BBR's pacing rate sits far above a lane's real share when the bucket limits the total: use the delivery rate, never more than the pacing rate
-                    let rate = (if ew > 0 && pr > 0 { ew.min(pr) } else if ew > 0 { ew } else { pr }) as f64; // bytes per second
+                    let rate = (if ew > 0 && pr > 0 {
+                        ew.min(pr)
+                    } else if ew > 0 {
+                        ew
+                    } else {
+                        pr
+                    }) as f64; // bytes per second
                     if rate > 0.0 {
                         if !self.cfg.queue_ms.is_zero() {
                             let frames = (rate * self.cfg.queue_ms.as_secs_f64() / 1400.0) as usize;
                             l.cap.store(frames.clamp(4, 1024), Relaxed);
                         }
                         if !self.cfg.lowat_ms.is_zero() {
-                            let want = ((rate * self.cfg.lowat_ms.as_secs_f64()) as i64).clamp(4 << 10, 256 << 10) as u64;
+                            let want = ((rate * self.cfg.lowat_ms.as_secs_f64()) as i64)
+                                .clamp(4 << 10, 256 << 10)
+                                as u64;
                             let cur = l.lowat_cur.load(Relaxed);
                             if cur == 0 || (want as f64 - cur as f64).abs() > 0.25 * cur as f64 {
                                 setsockopt_int(fd, libc::IPPROTO_TCP, 25, want as i32);
@@ -1851,17 +2728,25 @@ impl Session {
                 if self.cfg.rtt_auto && mx > 0 {
                     self.max_rtt_us.store(mx, Relaxed);
                     if !self.cfg.wait_set {
-                        let all_udp = self.lanes.iter().filter(|l| l.alive.load(Relaxed)).all(|l| l.transport.load(Relaxed) == 3);
+                        let all_udp = self
+                            .lanes
+                            .iter()
+                            .filter(|l| l.alive.load(Relaxed))
+                            .all(|l| l.transport.load(Relaxed) == 3);
                         if self.cfg.udp_wait_auto && all_udp {
-                            self.wait_ns.store((6 * mx * 1000).clamp(120_000_000, 500_000_000), Relaxed);
+                            self.wait_ns
+                                .store((6 * mx * 1000).clamp(120_000_000, 500_000_000), Relaxed);
                         } else {
-                            self.wait_ns.store((8 * mx * 1000).clamp(500_000_000, 1_000_000_000), Relaxed); // floor above the 200-290 ms ProbeRTT stalls
+                            self.wait_ns
+                                .store((8 * mx * 1000).clamp(500_000_000, 1_000_000_000), Relaxed);
+                            // floor above the 200-290 ms ProbeRTT stalls
                         }
                     }
                 }
                 if !self.cfg.udpbuf_ms.is_zero() && self.cfg.intake.is_zero() && sum > 0 {
                     // the kernel doubles SO_RCVBUF and charges ~2300 B for a 1400 B packet: value = budget x 0.82 (2 x value x 1400/2300 = budget), so the queue holds the time asked for
-                    let want = ((sum as f64 * self.cfg.udpbuf_ms.as_secs_f64() * 0.82) as usize).clamp(64 << 10, 16 << 20);
+                    let want = ((sum as f64 * self.cfg.udpbuf_ms.as_secs_f64() * 0.82) as usize)
+                        .clamp(64 << 10, 16 << 20);
                     let cur = self.ub_cur.load(Relaxed);
                     if cur == 0 || (want as f64 - cur as f64).abs() > 0.25 * cur as f64 {
                         set_udp_bufs(&self.udp, want);
@@ -1894,11 +2779,22 @@ impl Session {
                 continue;
             }
             let allow = l.cap_allow.load(Relaxed);
-            if !fast && allow > 0 && l.d_bsent.load(Relaxed).saturating_sub(l.cap_base.load(Relaxed)) + q as u64 * 1400 > allow {
+            if !fast
+                && allow > 0
+                && l.d_bsent
+                    .load(Relaxed)
+                    .saturating_sub(l.cap_base.load(Relaxed))
+                    + q as u64 * 1400
+                    > allow
+            {
                 continue; // the lane's cap for this tick is used up (UDP lane cap rule)
             }
             let w = l.cap_w.load(Relaxed);
-            let score = if w == 0 { q + l.penalty.load(Relaxed) } else { (q + l.penalty.load(Relaxed)) * w / 256 };
+            let score = if w == 0 {
+                q + l.penalty.load(Relaxed)
+            } else {
+                (q + l.penalty.load(Relaxed)) * w / 256
+            };
             if score < bs {
                 best = Some(l);
                 bs = score;
@@ -1934,7 +2830,9 @@ impl Session {
         }
         // subtract what was taken out; a frame another thread queued meanwhile stays counted
         let n = frames.len();
-        let _ = l.qlen.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+        let _ = l
+            .qlen
+            .try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
         for fr in frames {
             match self.pick(Some(l.idx), true) {
                 Some(o) => Self::enqueue(o, fr, false),
@@ -1944,7 +2842,12 @@ impl Session {
     }
 
     fn frame(&self) -> Vec<u8> {
-        let mut v = self.fpool.lock().unwrap().pop().unwrap_or_else(|| Vec::with_capacity(2048));
+        let mut v = self
+            .fpool
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(2048));
         v.clear();
         v
     }
@@ -1973,7 +2876,11 @@ impl Session {
             return;
         }
         l.qlen.fetch_add(1, Relaxed);
-        let _ = if front { l.ftx.send(fr) } else { l.ntx.send(fr) };
+        let _ = if front {
+            l.ftx.send(fr)
+        } else {
+            l.ntx.send(fr)
+        };
     }
 
     /// frame one datagram and queue it on the least loaded live lane; drop it when every lane is full
@@ -2010,7 +2917,9 @@ impl Session {
             return false;
         };
         if self.cfg.testrest.is_some() && self.first_tx.load(Relaxed) == 0 {
-            let _ = self.first_tx.compare_exchange(0, now_ns(), Relaxed, Relaxed);
+            let _ = self
+                .first_tx
+                .compare_exchange(0, now_ns(), Relaxed, Relaxed);
         }
         let seq = self.seq.fetch_add(1, Relaxed);
         let mut fr = self.frame();
@@ -2036,7 +2945,8 @@ impl Session {
         if self.rated() {
             let w = self.bucket_take(p.len() + HDR, false);
             if !w.is_zero() {
-                self.bucket_blocked_ns.fetch_add(w.as_nanos() as u64, Relaxed);
+                self.bucket_blocked_ns
+                    .fetch_add(w.as_nanos() as u64, Relaxed);
                 sleep(w).await;
             }
         }
@@ -2106,7 +3016,13 @@ impl Session {
             };
             if chan >= DYN_FIRST {
                 // an away device of this site: out of the device port it came in on, to its address
-                let ent = relay.devs.lock().unwrap().by_chan.get(&(me, chan)).map(|(a, dp)| (*a, dp.clone()));
+                let ent = relay
+                    .devs
+                    .lock()
+                    .unwrap()
+                    .by_chan
+                    .get(&(me, chan))
+                    .map(|(a, dp)| (*a, dp.clone()));
                 match ent {
                     Some((addr, dp)) => {
                         if dp.sock.try_send_to(body, addr).is_ok() {
@@ -2176,7 +3092,10 @@ impl Session {
                 let Some(me) = self.me.get().and_then(|w| w.upgrade()) else {
                     return;
                 };
-                let std_sock = match std::net::UdpSocket::bind("127.0.0.1:0").and_then(|x| x.connect(fwd.as_str()).map(|_| x)).and_then(|x| x.set_nonblocking(true).map(|_| x)) {
+                let std_sock = match std::net::UdpSocket::bind("127.0.0.1:0")
+                    .and_then(|x| x.connect(fwd.as_str()).map(|_| x))
+                    .and_then(|x| x.set_nonblocking(true).map(|_| x))
+                {
                     Ok(x) => x,
                     Err(_) => {
                         self.chan_drop.fetch_add(1, Relaxed);
@@ -2187,7 +3106,10 @@ impl Session {
                     return;
                 };
                 let sock = Arc::new(sock);
-                let ds = Arc::new(DynSock { sock: sock.clone(), last: AtomicI64::new(now) });
+                let ds = Arc::new(DynSock {
+                    sock: sock.clone(),
+                    last: AtomicI64::new(now),
+                });
                 self.dyn_socks.lock().unwrap().insert(chan, ds.clone());
                 let (ds2, me2) = (ds.clone(), me.clone());
                 let h = tokio::spawn(async move {
@@ -2203,7 +3125,14 @@ impl Session {
         };
         ds.last.store(now, Relaxed);
         // straight on the descriptor: a socket created a moment ago is not yet marked writable by the runtime, and try_send would refuse the first datagrams
-        let r = unsafe { libc::send(ds.sock.as_raw_fd(), body.as_ptr() as *const libc::c_void, body.len(), libc::MSG_DONTWAIT) };
+        let r = unsafe {
+            libc::send(
+                ds.sock.as_raw_fd(),
+                body.as_ptr() as *const libc::c_void,
+                body.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
         if r < 0 {
             self.udp_out_drop.fetch_add(1, Relaxed);
         }
@@ -2279,13 +3208,23 @@ impl Session {
         while i < out.len() {
             let len = out[i].len() - 1;
             let mut j = i + 1;
-            while j < out.len() && out[j].len() - 1 == len && j - i < 64 && (j - i + 1) * len <= 60_000 {
+            while j < out.len()
+                && out[j].len() - 1 == len
+                && j - i < 64
+                && (j - i + 1) * len <= 60_000
+            {
                 j += 1;
             }
             runs.push((i, j - i));
             i = j;
         }
-        let mut iov: Vec<libc::iovec> = out.iter().map(|p| libc::iovec { iov_base: p.as_ptr() as *mut libc::c_void, iov_len: p.len() - 1 }).collect();
+        let mut iov: Vec<libc::iovec> = out
+            .iter()
+            .map(|p| libc::iovec {
+                iov_base: p.as_ptr() as *mut libc::c_void,
+                iov_len: p.len() - 1,
+            })
+            .collect();
         let space = unsafe { libc::CMSG_SPACE(2) } as usize;
         let mut ctrl: Vec<u64> = vec![0u64; (space / 8 + 1) * runs.len()];
         let words = space / 8 + 1;
@@ -2309,12 +3248,28 @@ impl Session {
                     *(libc::CMSG_DATA(cm) as *mut u16) = (out[first].len() - 1) as u16;
                 }
             }
-            msgs.push(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
+            msgs.push(libc::mmsghdr {
+                msg_hdr: h,
+                msg_len: 0,
+            });
         }
-        let r = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), msgs.len() as _, libc::MSG_DONTWAIT as _) };
+        let r = unsafe {
+            libc::sendmmsg(
+                fd,
+                msgs.as_mut_ptr(),
+                msgs.len() as _,
+                libc::MSG_DONTWAIT as _,
+            )
+        };
         if r < 0 {
             let e = std::io::Error::last_os_error();
-            if matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)) {
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EIO)
+                    | Some(libc::EOPNOTSUPP)
+                    | Some(libc::EINVAL)
+                    | Some(libc::ENOPROTOOPT)
+            ) {
                 self.gso_off.store(true, Relaxed); // this kernel/socket cannot do it
             }
             return false;
@@ -2349,7 +3304,13 @@ impl Session {
             }
         }
         for chunk in out.chunks(64) {
-            let mut iov: Vec<libc::iovec> = chunk.iter().map(|p| libc::iovec { iov_base: p.as_ptr() as *mut libc::c_void, iov_len: p.len() - 1 }).collect(); // the last byte is the channel
+            let mut iov: Vec<libc::iovec> = chunk
+                .iter()
+                .map(|p| libc::iovec {
+                    iov_base: p.as_ptr() as *mut libc::c_void,
+                    iov_len: p.len() - 1,
+                })
+                .collect(); // the last byte is the channel
             let mut msgs: Vec<libc::mmsghdr> = Vec::with_capacity(chunk.len());
             for i in 0..chunk.len() {
                 let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -2359,9 +3320,19 @@ impl Session {
                     h.msg_name = &mut sa as *mut libc::sockaddr_in as *mut libc::c_void;
                     h.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as u32;
                 }
-                msgs.push(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
+                msgs.push(libc::mmsghdr {
+                    msg_hdr: h,
+                    msg_len: 0,
+                });
             }
-            let r = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), msgs.len() as _, libc::MSG_DONTWAIT as _) };
+            let r = unsafe {
+                libc::sendmmsg(
+                    fd,
+                    msgs.as_mut_ptr(),
+                    msgs.len() as _,
+                    libc::MSG_DONTWAIT as _,
+                )
+            };
             let sent = if r > 0 { r as usize } else { 0 };
             self.delivered.fetch_add(sent as u64, Relaxed);
         }
@@ -2369,7 +3340,11 @@ impl Session {
 
     /// the task that owns the reorder buffer: lane readers send (seq, payload) here; it restores the order and delivers
     async fn reorder_task(self: Arc<Self>, mut rx: mpsc::Receiver<Msg>) {
-        let mut rb = new_reorder_n(if self.cfg.hold > 0 { self.cfg.hold.next_power_of_two().clamp(1024, 1 << 20) } else { HOLD_SLOTS });
+        let mut rb = new_reorder_n(if self.cfg.hold > 0 {
+            self.cfg.hold.next_power_of_two().clamp(1024, 1 << 20)
+        } else {
+            HOLD_SLOTS
+        });
         rb.next = self.cfg.seq_start;
         let (mut pk, mut pk_t) = (0u64, Instant::now());
         let mut out: Vec<Vec<u8>> = Vec::new();
@@ -2428,13 +3403,14 @@ impl Session {
                     note_skipped(rb, seq, 1);
                     rb.next = rb.next.wrapping_add(1);
                     self.flush(rb, out);
-                } else if d < 0x8000_0000 && (d as usize) < rb.slots.len() {
-                    if rb.slots[(seq as usize) & (rb.slots.len() - 1)].is_none() {
-                        if rb.dead.len() > 4096 {
-                            rb.dead.clear();
-                        }
-                        rb.dead.insert(seq);
+                } else if d < 0x8000_0000
+                    && (d as usize) < rb.slots.len()
+                    && rb.slots[(seq as usize) & (rb.slots.len() - 1)].is_none()
+                {
+                    if rb.dead.len() > 4096 {
+                        rb.dead.clear();
                     }
+                    rb.dead.insert(seq);
                 } // already past (it arrived or was skipped), or beyond the window: nothing to do
             }
             Msg::Reset => {
@@ -2468,7 +3444,12 @@ impl Session {
                 // an out-of-order or repeated packet; it counts as one loss, which is what it was
                 self.late.fetch_add(1, Relaxed);
                 self.late_dropped.fetch_add(1, Relaxed);
-                let found = rb.skipped_ranges.iter().rev().find(|&&(st, n, _)| seq.wrapping_sub(st) < n).map(|&(_, _, t)| t.elapsed());
+                let found = rb
+                    .skipped_ranges
+                    .iter()
+                    .rev()
+                    .find(|&&(st, n, _)| seq.wrapping_sub(st) < n)
+                    .map(|&(_, _, t)| t.elapsed());
                 let b = match found {
                     Some(e) if e < Duration::from_millis(100) => 0,
                     Some(e) if e < Duration::from_millis(250) => 1,
@@ -2508,7 +3489,9 @@ impl Session {
 
     fn note_hold(&self, d: Duration) {
         let us = d.as_micros() as u64;
-        const B: [u64; 9] = [1000, 2000, 5000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000];
+        const B: [u64; 9] = [
+            1000, 2000, 5000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000,
+        ];
         let i = B.iter().position(|&b| us < b).unwrap_or(9);
         self.hold_hist[i].fetch_add(1, Relaxed);
         self.hold_max_ns.fetch_max(d.as_nanos() as u64, Relaxed);
@@ -2582,7 +3565,17 @@ fn note_skipped(rb: &mut Reorder, start: u32, count: u32) {
 
 fn new_reorder_n(n: usize) -> Reorder {
     let now0 = Instant::now();
-    Reorder { skipped_ranges: VecDeque::new(), dead: std::collections::HashSet::new(), next: 0, started: false, slots: (0..n).map(|_| None).collect(), held: 0, oldest: now0, at: vec![now0; n], pool: Vec::new() }
+    Reorder {
+        skipped_ranges: VecDeque::new(),
+        dead: std::collections::HashSet::new(),
+        next: 0,
+        started: false,
+        slots: (0..n).map(|_| None).collect(),
+        held: 0,
+        oldest: now0,
+        at: vec![now0; n],
+        pool: Vec::new(),
+    }
 }
 
 /// grow the reorder ring to `n` slots (a power of two), keeping every held packet at its place
@@ -2620,7 +3613,15 @@ const CTRL_WORDS: usize = 8; // 64 bytes of control data per message: room for t
 /// ask the kernel to hand up coalesced bursts of equal-size datagrams as one message with a UDP_GRO cmsg (the segment size); false = refused (old kernel)
 fn enable_gro(fd: i32) -> bool {
     let one: libc::c_int = 1;
-    unsafe { libc::setsockopt(fd, SOL_UDP, UDP_GRO, &one as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as u32) == 0 }
+    unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_UDP,
+            UDP_GRO,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as u32,
+        ) == 0
+    }
 }
 
 struct RecvBatch {
@@ -2628,8 +3629,8 @@ struct RecvBatch {
     iov: Vec<libc::iovec>,
     msgs: Vec<libc::mmsghdr>,
     addrs: Vec<libc::sockaddr_storage>,
-    ctrl: Vec<u64>,  // CTRL_WORDS per message, only with gro
-    gsz: Vec<u16>,   // per message: segment size from the UDP_GRO cmsg, 0 = one datagram
+    ctrl: Vec<u64>, // CTRL_WORDS per message, only with gro
+    gsz: Vec<u16>,  // per message: segment size from the UDP_GRO cmsg, 0 = one datagram
     gro: bool,
 }
 
@@ -2648,7 +3649,11 @@ impl<'a> Iterator for Segs<'a> {
         if self.b.is_empty() {
             return None;
         }
-        let n = if self.sz == 0 { self.b.len() } else { self.sz.min(self.b.len()) };
+        let n = if self.sz == 0 {
+            self.b.len()
+        } else {
+            self.sz.min(self.b.len())
+        };
         let (h, t) = self.b.split_at(n);
         self.b = t;
         Some(h)
@@ -2664,9 +3669,24 @@ impl RecvBatch {
     fn with_gro(n: usize, gro_fd: Option<i32>) -> Box<RecvBatch> {
         let gro = gro_fd.map(enable_gro).unwrap_or(false);
         let size = if gro { 65535 } else { 16384 };
-        let mut rb = Box::new(RecvBatch { bufs: (0..n).map(|_| vec![0u8; size]).collect(), iov: Vec::new(), msgs: Vec::new(), addrs: vec![unsafe { std::mem::zeroed() }; n], ctrl: if gro { vec![0u64; CTRL_WORDS * n] } else { Vec::new() }, gsz: vec![0u16; n], gro });
+        let mut rb = Box::new(RecvBatch {
+            bufs: (0..n).map(|_| vec![0u8; size]).collect(),
+            iov: Vec::new(),
+            msgs: Vec::new(),
+            addrs: vec![unsafe { std::mem::zeroed() }; n],
+            ctrl: if gro {
+                vec![0u64; CTRL_WORDS * n]
+            } else {
+                Vec::new()
+            },
+            gsz: vec![0u16; n],
+            gro,
+        });
         for i in 0..n {
-            rb.iov.push(libc::iovec { iov_base: rb.bufs[i].as_mut_ptr() as *mut libc::c_void, iov_len: size });
+            rb.iov.push(libc::iovec {
+                iov_base: rb.bufs[i].as_mut_ptr() as *mut libc::c_void,
+                iov_len: size,
+            });
         }
         for i in 0..n {
             let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -2678,7 +3698,10 @@ impl RecvBatch {
                 h.msg_control = rb.ctrl[i * CTRL_WORDS..].as_mut_ptr() as *mut libc::c_void;
                 h.msg_controllen = (CTRL_WORDS * 8) as _;
             }
-            rb.msgs.push(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
+            rb.msgs.push(libc::mmsghdr {
+                msg_hdr: h,
+                msg_len: 0,
+            });
         }
         rb
     }
@@ -2691,7 +3714,15 @@ impl RecvBatch {
                 self.gsz[i] = 0;
             }
         }
-        let r = unsafe { libc::recvmmsg(fd, self.msgs.as_mut_ptr(), self.msgs.len() as _, libc::MSG_DONTWAIT as _, std::ptr::null_mut()) };
+        let r = unsafe {
+            libc::recvmmsg(
+                fd,
+                self.msgs.as_mut_ptr(),
+                self.msgs.len() as _,
+                libc::MSG_DONTWAIT as _,
+                std::ptr::null_mut(),
+            )
+        };
         if r < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -2707,7 +3738,11 @@ impl RecvBatch {
                         if (*cm).cmsg_level == SOL_UDP && (*cm).cmsg_type == UDP_GRO {
                             let d = libc::CMSG_DATA(cm);
                             let len = (*cm).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
-                            self.gsz[i] = if len >= 4 { std::ptr::read_unaligned(d as *const i32) as u16 } else { std::ptr::read_unaligned(d as *const u16) };
+                            self.gsz[i] = if len >= 4 {
+                                std::ptr::read_unaligned(d as *const i32) as u16
+                            } else {
+                                std::ptr::read_unaligned(d as *const u16)
+                            };
                             break;
                         }
                         cm = libc::CMSG_NXTHDR(h, cm);
@@ -2715,7 +3750,11 @@ impl RecvBatch {
                 }
             }
             let len = self.msgs[i].msg_len as usize;
-            segs += if self.gsz[i] > 0 { ((len + self.gsz[i] as usize - 1) / self.gsz[i] as usize) as u64 } else { 1 };
+            segs += if self.gsz[i] > 0 {
+                len.div_ceil(self.gsz[i] as usize) as u64
+            } else {
+                1
+            };
         }
         RX_CALLS.fetch_add(1, Relaxed);
         RX_MSGS.fetch_add(r as u64, Relaxed);
@@ -2730,14 +3769,21 @@ impl RecvBatch {
 
     /// the datagrams of message i
     fn segs(&self, i: usize) -> Segs<'_> {
-        Segs { b: self.packet(i), sz: self.gsz[i] as usize }
+        Segs {
+            b: self.packet(i),
+            sz: self.gsz[i] as usize,
+        }
     }
 
     fn addr(&self, i: usize) -> Option<SocketAddr> {
         let ss = &self.addrs[i];
         if ss.ss_family as i32 == libc::AF_INET {
-            let sin = unsafe { &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
-            Some(SocketAddr::from((std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)), u16::from_be(sin.sin_port))))
+            let sin =
+                unsafe { &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
+            Some(SocketAddr::from((
+                std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
+                u16::from_be(sin.sin_port),
+            )))
         } else {
             None
         }
@@ -2756,7 +3802,10 @@ async fn read_batch(udp: &UdpSocket, rb: &mut RecvBatch) -> std::io::Result<usiz
 }
 
 fn now_ns() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
 // ------------------------------------------------------------------ lane I/O
@@ -2764,7 +3813,13 @@ fn now_ns() -> i64 {
 /// -rcvlowat: while the lane carries a lot, SO_RCVLOWAT is raised to about 2 ms of data (at most the flag's value) so one wake-up brings a full read;
 /// the read has a 10 ms timeout while the mark is raised, and the mark falls back to 1 when the lane goes quiet, so a lone small frame waits at most 10 ms.
 /// parse and deliver every complete frame in buf[start..end] (the one in-place loop shared by the stream reader and the UDP lane); returns the new start, or None if the session is gone
-async fn consume_frames(s: &Session, l: &Lane, buf: &[u8], mut start: usize, end: usize) -> Option<usize> {
+async fn consume_frames(
+    s: &Session,
+    l: &Lane,
+    buf: &[u8],
+    mut start: usize,
+    end: usize,
+) -> Option<usize> {
     loop {
         if end - start < HDR {
             break;
@@ -2781,8 +3836,12 @@ async fn consume_frames(s: &Session, l: &Lane, buf: &[u8], mut start: usize, end
         l.rx_pk.fetch_add(1, Relaxed);
         if fast && chan == CHAN_SKIP {
             // control frame of the UDP lane repair: a list of sequence numbers (u32, big endian) the sender gave up on
-            for c in buf[body..body + n].chunks_exact(4) {
-                if s.rtx.send(Msg::Skip(u32::from_be_bytes([c[0], c[1], c[2], c[3]]))).await.is_err() {
+            for c in buf[body..body + n].as_chunks::<4>().0 {
+                if s.rtx
+                    .send(Msg::Skip(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+                    .await
+                    .is_err()
+                {
                     return None;
                 }
             }
@@ -2799,7 +3858,12 @@ async fn consume_frames(s: &Session, l: &Lane, buf: &[u8], mut start: usize, end
             }
             start += hl + n;
         } else {
-            let mut p = s.fpool.lock().unwrap().pop().unwrap_or_else(|| Vec::with_capacity(2048)); // recycled by the reorder task (no malloc per received frame in steady state)
+            let mut p = s
+                .fpool
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(2048)); // recycled by the reorder task (no malloc per received frame in steady state)
             p.clear();
             p.extend_from_slice(&buf[body..body + n]);
             p.push(chan); // the channel rides along as the last byte through the reorder buffer
@@ -2819,7 +3883,9 @@ async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
     let (mut start, mut end) = (0usize, 0usize);
     let max_lowat = s.cfg.rcvlowat as i32;
     let (mut win_t, mut win_bytes, mut lowat) = (Instant::now(), 0usize, 1i32);
-    let set_lowat = |l: &Lane, v: i32| setsockopt_int(l.fd.load(Relaxed), libc::SOL_SOCKET, libc::SO_RCVLOWAT, v);
+    let set_lowat = |l: &Lane, v: i32| {
+        setsockopt_int(l.fd.load(Relaxed), libc::SOL_SOCKET, libc::SO_RCVLOWAT, v)
+    };
     loop {
         // every complete frame in the buffer
         match consume_frames(&s, &l, &buf, start, end).await {
@@ -2860,7 +3926,11 @@ async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
                         let per_ms = win_bytes as f64 / (el.as_secs_f64() * 1000.0);
                         let target = ((per_ms * 2.0) as i32).clamp(1, max_lowat);
                         let target = if target < 4096 { 1 } else { target };
-                        if target != lowat && (target == 1 || lowat == 1 || ((target - lowat).abs() as f64) > 0.25 * lowat as f64) {
+                        if target != lowat
+                            && (target == 1
+                                || lowat == 1
+                                || ((target - lowat).abs() as f64) > 0.25 * lowat as f64)
+                        {
                             set_lowat(&l, target);
                             lowat = target;
                         }
@@ -2873,7 +3943,14 @@ async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
     }
 }
 
-async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, kill0: u64, testdrop: u64, wsh: Option<WsHooks>) {
+async fn writer<W: AsyncWrite + Unpin>(
+    mut w: W,
+    l: Arc<Lane>,
+    s: Arc<Session>,
+    kill0: u64,
+    testdrop: u64,
+    wsh: Option<WsHooks>,
+) {
     let (lossless, kill_rst) = (s.cfg.lossless, s.cfg.kill_rst);
     let mut my_gen = s.reset_gen.load(Relaxed);
     let mut dcount: u64 = 0;
@@ -2915,7 +3992,9 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
             while nrx.try_recv().is_ok() {
                 n += 1;
             }
-            let _ = l.qlen.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+            let _ = l
+                .qlen
+                .try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
             l.room.notify_waiters();
             continue;
         }
@@ -2925,7 +4004,11 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
         if testdrop > 0 && first.len() >= HDR && first[0] & 0xc0 == 0 {
             dcount += 1;
         }
-        if !(testdrop > 0 && first.len() >= HDR && first[0] & 0xc0 == 0 && dcount % testdrop == 0) {
+        if !(testdrop > 0
+            && first.len() >= HDR
+            && first[0] & 0xc0 == 0
+            && dcount.is_multiple_of(testdrop))
+        {
             buf.extend_from_slice(&first);
         }
         batch.push(first);
@@ -2939,7 +4022,7 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
             };
             if testdrop > 0 && f.len() >= HDR && f[0] & 0xc0 == 0 {
                 dcount += 1;
-                if dcount % testdrop == 0 {
+                if dcount.is_multiple_of(testdrop) {
                     batch.push(f); // counted as sent, never written
                     continue;
                 }
@@ -2954,7 +4037,8 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
         }
         if let Some(h) = &wsh {
             let now = h.wire.load(Relaxed);
-            l.wsx.fetch_add(now.saturating_sub(wire_prev + buf.len() as u64), Relaxed);
+            l.wsx
+                .fetch_add(now.saturating_sub(wire_prev + buf.len() as u64), Relaxed);
             wire_prev = now;
         }
         // only now are they in the kernel socket
@@ -2967,7 +4051,10 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
         if lossless {
             let mut off = match &wsh {
                 // ws: the offsets are wire bytes (message headers, pongs and pings count), so the end of this write is known exactly and the frames are placed backwards from it
-                Some(h) => l.woff.load(Relaxed) + h.wire.load(Relaxed) - done.iter().map(|f| f.len() as u64).sum::<u64>(),
+                Some(h) => {
+                    l.woff.load(Relaxed) + h.wire.load(Relaxed)
+                        - done.iter().map(|f| f.len() as u64).sum::<u64>()
+                }
                 None => l.woff.load(Relaxed),
             };
             let mut ring = l.ring.lock().unwrap();
@@ -3002,9 +4089,18 @@ async fn writer<W: AsyncWrite + Unpin>(mut w: W, l: Arc<Lane>, s: Arc<Session>, 
             // fault injection (test only): close this lane's connection; run_lane re-queues what is left on the other lanes
             l.killed.store(true, Relaxed);
             if kill_rst {
-                let lg = libc::linger { l_onoff: 1, l_linger: 0 };
+                let lg = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
                 unsafe {
-                    libc::setsockopt(l.fd.load(Relaxed), libc::SOL_SOCKET, libc::SO_LINGER, &lg as *const libc::linger as *const libc::c_void, std::mem::size_of::<libc::linger>() as u32);
+                    libc::setsockopt(
+                        l.fd.load(Relaxed),
+                        libc::SOL_SOCKET,
+                        libc::SO_LINGER,
+                        &lg as *const libc::linger as *const libc::c_void,
+                        std::mem::size_of::<libc::linger>() as u32,
+                    );
                 }
             } else {
                 let _ = w.shutdown().await;
@@ -3031,29 +4127,46 @@ struct CountIo {
 }
 
 impl AsyncRead for CountIo {
-    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        b: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.s).poll_read(cx, b)
     }
 }
 
 impl AsyncWrite for CountIo {
-    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        b: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
         let r = std::pin::Pin::new(&mut self.s).poll_write(cx, b);
         if let std::task::Poll::Ready(Ok(k)) = &r {
             self.n.fetch_add(*k as u64, Relaxed);
         }
         r
     }
-    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.s).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.s).poll_shutdown(cx)
     }
 }
 
 /// handshakes per source address per 10 s on the public ws/wss listeners; false = drop the connection unanswered
-fn accept_allowed(limit: &Mutex<HashMap<std::net::IpAddr, (Instant, u32)>>, ip: std::net::IpAddr) -> bool {
+fn accept_allowed(
+    limit: &Mutex<HashMap<std::net::IpAddr, (Instant, u32)>>,
+    ip: std::net::IpAddr,
+) -> bool {
     let mut m = limit.lock().unwrap();
     if m.len() > 4096 {
         m.retain(|_, v| v.0.elapsed() < Duration::from_secs(10));
@@ -3066,7 +4179,16 @@ fn accept_allowed(limit: &Mutex<HashMap<std::net::IpAddr, (Instant, u32)>>, ip: 
     e.1 <= WS_ACCEPTS_PER_10S
 }
 
-async fn run_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(s: Arc<Session>, l: Arc<Lane>, r: R, w: W, fd: i32, lport: u64, hs_written: u64, wsh: Option<WsHooks>) {
+async fn run_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    s: Arc<Session>,
+    l: Arc<Lane>,
+    r: R,
+    w: W,
+    fd: i32,
+    lport: u64,
+    hs_written: u64,
+    wsh: Option<WsHooks>,
+) {
     l.kick.notify_waiters(); // end a previous connection of this lane
     let my = l.gen.fetch_add(1, Relaxed) + 1;
     s.requeue(&l).await; // frames left by a previous connection of this lane go to the other lanes
@@ -3093,13 +4215,22 @@ fn step(cfg: &Cfg) -> Duration {
 
 /// transport preference, best first: udp (3), then tcp (0), ws (1), wss (2). A lower rank is better.
 fn rank(level: u8) -> u8 {
-    if level == 3 { 0 } else { level + 1 }
+    if level == 3 {
+        0
+    } else {
+        level + 1
+    }
 }
 
 /// transports that have an address, best first (udp, tcp, ws, wss)
 fn levels(cfg: &Cfg) -> Vec<u8> {
     let mut v = Vec::new();
-    for (lvl, has) in [(3u8, !cfg.connect_udp.is_empty()), (0u8, !cfg.connect.is_empty()), (1, !cfg.connect_ws.is_empty()), (2, !cfg.connect_wss.is_empty())] {
+    for (lvl, has) in [
+        (3u8, !cfg.connect_udp.is_empty()),
+        (0u8, !cfg.connect.is_empty()),
+        (1, !cfg.connect_ws.is_empty()),
+        (2, !cfg.connect_wss.is_empty()),
+    ] {
         if has {
             v.push(lvl);
         }
@@ -3128,16 +4259,30 @@ fn start_level(cfg: &Cfg) -> u8 {
 }
 
 async fn dial(cfg: &Cfg, target: &str) -> std::io::Result<TcpStream> {
-    let addr = lookup_host(target).await?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))?;
-    let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    let addr = lookup_host(target)
+        .await?
+        .next()
+        .ok_or_else(|| std::io::Error::other("cannot resolve"))?;
+    let sock = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
     tune_fd(cfg, sock.as_raw_fd());
     set_pacing(cfg, sock.as_raw_fd(), cfg.lanes);
-    Ok(timeout(step(cfg), sock.connect(addr)).await??)
+    timeout(step(cfg), sock.connect(addr)).await?
 }
 
 /// the client side of U2N4 on any byte stream; returns the server's epoch
 /// the client's signed message for `challenge`: (hs bytes, cnonce, own public key)
-fn client_auth_msg(cfg: &Cfg, challenge: &[u8; 32], sid: &[u8; 8], idx: usize, n: usize, ext: &[u8]) -> std::io::Result<(Vec<u8>, [u8; 16], PubKey)> {
+fn client_auth_msg(
+    cfg: &Cfg,
+    challenge: &[u8; 32],
+    sid: &[u8; 8],
+    idx: usize,
+    n: usize,
+    ext: &[u8],
+) -> std::io::Result<(Vec<u8>, [u8; 16], PubKey)> {
     let Some(sk) = cfg.ident.as_ref() else {
         return Err(std::io::Error::other("no key"));
     };
@@ -3158,7 +4303,17 @@ fn client_auth_msg(cfg: &Cfg, challenge: &[u8; 32], sid: &[u8; 8], idx: usize, n
 
 /// check the server's answer: ok flag, epoch, and its signature over the transcript (proves it holds the private key of -server-key); returns the epoch
 #[allow(clippy::too_many_arguments)]
-fn client_check_ack(cfg: &Cfg, ack: &[u8; SRV_ACK], challenge: &[u8; 32], cnonce: &[u8; 16], pk: &PubKey, sid: &[u8; 8], idx: usize, n: usize, ext: &[u8]) -> std::io::Result<u64> {
+fn client_check_ack(
+    cfg: &Cfg,
+    ack: &[u8; SRV_ACK],
+    challenge: &[u8; 32],
+    cnonce: &[u8; 16],
+    pk: &PubKey,
+    sid: &[u8; 8],
+    idx: usize,
+    n: usize,
+    ext: &[u8],
+) -> std::io::Result<u64> {
     let Some(server_pub) = cfg.server_pub.as_ref() else {
         return Err(std::io::Error::other("no key"));
     };
@@ -3166,15 +4321,32 @@ fn client_check_ack(cfg: &Cfg, ack: &[u8; SRV_ACK], challenge: &[u8; 32], cnonce
         return Err(std::io::Error::other("rejected"));
     }
     let epoch = u64::from_le_bytes(ack[1..9].try_into().unwrap());
-    let sig = Signature::from_slice(&ack[9..]).map_err(|_| std::io::Error::other("bad server signature"))?;
-    let vk = VerifyingKey::from_bytes(server_pub).map_err(|_| std::io::Error::other("bad server key"))?;
-    if vk.verify(&hs_msg_server(challenge, cnonce, pk, sid, idx as u8, n as u8, epoch, ext), &sig).is_err() {
-        return Err(std::io::Error::other("server identity does not match -server-key"));
+    let sig = Signature::from_slice(&ack[9..])
+        .map_err(|_| std::io::Error::other("bad server signature"))?;
+    let vk = VerifyingKey::from_bytes(server_pub)
+        .map_err(|_| std::io::Error::other("bad server key"))?;
+    if vk
+        .verify(
+            &hs_msg_server(challenge, cnonce, pk, sid, idx as u8, n as u8, epoch, ext),
+            &sig,
+        )
+        .is_err()
+    {
+        return Err(std::io::Error::other(
+            "server identity does not match -server-key",
+        ));
     }
     Ok(epoch)
 }
 
-async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg, s: &Session, sid: &[u8; 8], idx: usize, r: &mut R, w: &mut W) -> std::io::Result<u64> {
+async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    cfg: &Cfg,
+    s: &Session,
+    sid: &[u8; 8],
+    idx: usize,
+    r: &mut R,
+    w: &mut W,
+) -> std::io::Result<u64> {
     // server -> client: magic + a fresh challenge
     let mut ch = [0u8; CH_LEN];
     timeout(step(cfg), r.read_exact(&mut ch)).await??;
@@ -3187,40 +4359,90 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: &Cfg
     timeout(step(cfg), w.write_all(&hs)).await??;
     let mut ack = [0u8; SRV_ACK];
     timeout(step(cfg), r.read_exact(&mut ack)).await??;
-    client_check_ack(cfg, &ack, &challenge, &cnonce, &pk, sid, idx, s.lanes.len(), &[])
+    client_check_ack(
+        cfg,
+        &ack,
+        &challenge,
+        &cnonce,
+        &pk,
+        sid,
+        idx,
+        s.lanes.len(),
+        &[],
+    )
 }
 
 /// one connection of a client lane: connect (tcp or ws), handshake, run until it ends. Err = it never got to run.
-async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8; 8], level: u8) -> std::io::Result<()> {
+async fn client_lane_once(
+    cfg: &Cfg,
+    s: &Arc<Session>,
+    l: &Arc<Lane>,
+    sid: &[u8; 8],
+    level: u8,
+) -> std::io::Result<()> {
     // a mixed session (-lanes-udp K): the lanes from K on stay on TCP while the session is on UDP
-    let level = if level == 3 && l.idx >= cfg.lanes_udp && !cfg.connect.is_empty() { 0 } else { level };
+    let level = if level == 3 && l.idx >= cfg.lanes_udp && !cfg.connect.is_empty() {
+        0
+    } else {
+        level
+    };
     if level == 3 {
         return ulane::client_lane_once(cfg, s, l, sid).await;
     }
     if level == 2 {
         let c = dial(cfg, &cfg.connect_wss).await?;
-        let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
+        let (fd, lport) = (
+            c.as_raw_fd(),
+            c.local_addr().map(|a| a.port() as u64).unwrap_or(0),
+        );
         let Some(tc) = cfg.tls_client.clone() else {
             return Err(std::io::Error::other("no tls config"));
         };
-        let host = cfg.connect_wss.rsplit_once(':').map(|x| x.0).unwrap_or(&cfg.connect_wss).trim_matches(|c| c == '[' || c == ']').to_string();
-        let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| std::io::Error::other("bad host name for TLS"))?;
+        let host = cfg
+            .connect_wss
+            .rsplit_once(':')
+            .map(|x| x.0)
+            .unwrap_or(&cfg.connect_wss)
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        let name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|_| std::io::Error::other("bad host name for TLS"))?;
         let n = Arc::new(AtomicU64::new(0));
-        let mut t = timeout(step(cfg), tokio_rustls::TlsConnector::from(tc).connect(name, CountIo { s: c, n: n.clone() })).await??;
+        let mut t = timeout(
+            step(cfg),
+            tokio_rustls::TlsConnector::from(tc).connect(name, CountIo { s: c, n: n.clone() }),
+        )
+        .await??;
         timeout(step(cfg), ws::client_upgrade(&mut t, &host, ws::PATH)).await??;
         let (r, w) = tokio::io::split(t);
         let ctl = ws::new_ctl();
-        let (mut r, mut w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, true, ctl.clone()));
+        let (mut r, mut w) = (
+            ws::WsRead::new(r, ctl.clone()),
+            ws::WsWrite::new(w, true, ctl.clone()),
+        );
         let epoch = client_handshake(cfg, s, sid, l.idx, &mut r, &mut w).await?;
         if epoch != 0 {
             s.on_epoch(epoch).await;
         }
         l.reconnects.fetch_add(1, Relaxed);
         l.transport.store(level, Relaxed);
-        run_lane(s.clone(), l.clone(), r, w, fd, lport, 0, Some(WsHooks { wire: n, ctl })).await;
+        run_lane(
+            s.clone(),
+            l.clone(),
+            r,
+            w,
+            fd,
+            lport,
+            0,
+            Some(WsHooks { wire: n, ctl }),
+        )
+        .await;
     } else if level == 0 {
         let c = dial(cfg, &cfg.connect).await?;
-        let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
+        let (fd, lport) = (
+            c.as_raw_fd(),
+            c.local_addr().map(|a| a.port() as u64).unwrap_or(0),
+        );
         let (mut r, mut w) = c.into_split();
         let epoch = client_handshake(cfg, s, sid, l.idx, &mut r, &mut w).await?;
         if epoch != 0 {
@@ -3228,15 +4450,29 @@ async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8;
         }
         l.reconnects.fetch_add(1, Relaxed);
         l.transport.store(level, Relaxed);
-        run_lane(s.clone(), l.clone(), r, w, fd, lport, CLI_HS as u64, None).await; // the client wrote its handshake
+        run_lane(s.clone(), l.clone(), r, w, fd, lport, CLI_HS as u64, None).await;
+    // the client wrote its handshake
     } else {
         let mut c = dial(cfg, &cfg.connect_ws).await?;
-        let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
-        let up = timeout(step(cfg), ws::client_upgrade(&mut c, &cfg.connect_ws, ws::PATH)).await??;
+        let (fd, lport) = (
+            c.as_raw_fd(),
+            c.local_addr().map(|a| a.port() as u64).unwrap_or(0),
+        );
+        let up = timeout(
+            step(cfg),
+            ws::client_upgrade(&mut c, &cfg.connect_ws, ws::PATH),
+        )
+        .await??;
         let (r, w) = c.into_split();
         let ctl = ws::new_ctl();
-        let (mut r, mut w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, true, ctl.clone()));
-        let hooks = WsHooks { wire: w.wire.clone(), ctl };
+        let (mut r, mut w) = (
+            ws::WsRead::new(r, ctl.clone()),
+            ws::WsWrite::new(w, true, ctl.clone()),
+        );
+        let hooks = WsHooks {
+            wire: w.wire.clone(),
+            ctl,
+        };
         let epoch = client_handshake(cfg, s, sid, l.idx, &mut r, &mut w).await?;
         if epoch != 0 {
             s.on_epoch(epoch).await;
@@ -3259,7 +4495,13 @@ struct Fb {
 
 impl Fb {
     fn new(level: u8, base: u64) -> Fb {
-        Fb { level: AtomicU8::new(level), next_probe: AtomicI64::new(0), gap_s: AtomicU64::new(base), base, up_at: AtomicI64::new(0) }
+        Fb {
+            level: AtomicU8::new(level),
+            next_probe: AtomicI64::new(0),
+            gap_s: AtomicU64::new(base),
+            base,
+            up_at: AtomicI64::new(0),
+        }
     }
 
     /// two failures within 10 s on `lvl`: the whole session moves to the next transport that has an address
@@ -3267,20 +4509,40 @@ impl Fb {
         let Some(next) = levels(cfg).into_iter().find(|&x| rank(x) > rank(lvl)) else {
             return;
         };
-        if self.level.fetch_update(Relaxed, Relaxed, |cur| if rank(cur) >= rank(next) { None } else { Some(next) }).is_err() {
+        if self
+            .level
+            .try_update(Relaxed, Relaxed, |cur| {
+                if rank(cur) >= rank(next) {
+                    None
+                } else {
+                    Some(next)
+                }
+            })
+            .is_err()
+        {
             return; // a sibling lane got there first
         }
         let now = now_ns();
         // a switch back up that held for less than 2 minutes does not reset the interval: a transport that connects but then fails must not flap every minute
-        let gap = if now - self.up_at.load(Relaxed) < 2 * self.base as i64 * 1_000_000_000 && self.up_at.load(Relaxed) != 0 { (self.gap_s.load(Relaxed) * 2).min(self.base * 10) } else { self.base };
+        let gap = if now - self.up_at.load(Relaxed) < 2 * self.base as i64 * 1_000_000_000
+            && self.up_at.load(Relaxed) != 0
+        {
+            (self.gap_s.load(Relaxed) * 2).min(self.base * 10)
+        } else {
+            self.base
+        };
         self.gap_s.store(gap, Relaxed);
-        self.next_probe.store(now + gap as i64 * 1_000_000_000, Relaxed);
+        self.next_probe
+            .store(now + gap as i64 * 1_000_000_000, Relaxed);
         eprintln!("[transport] lane {lane}: two failures on {}, the session falls back to {}; next probe of the better transport in {gap} s", tname(lvl), tname(next));
     }
 }
 
 fn tname(level: u8) -> &'static str {
-    ["tcp", "ws", "wss", "udp"].get(level as usize).copied().unwrap_or("?")
+    ["tcp", "ws", "wss", "udp"]
+        .get(level as usize)
+        .copied()
+        .unwrap_or("?")
 }
 
 /// one probe of transport `level`: connect, (TLS), upgrade, and read the server's challenge; nothing is sent after that, so no lane is taken over
@@ -3296,17 +4558,35 @@ async fn probe_once(cfg: &Cfg, level: u8) -> std::io::Result<()> {
         }
         1 => {
             let mut c = dial(cfg, &cfg.connect_ws).await?;
-            timeout(step(cfg), ws::client_upgrade(&mut c, &cfg.connect_ws, ws::PATH)).await??;
+            timeout(
+                step(cfg),
+                ws::client_upgrade(&mut c, &cfg.connect_ws, ws::PATH),
+            )
+            .await??;
             let (r, _w) = c.into_split();
             let mut r = ws::WsRead::new(r, ws::new_ctl());
             timeout(step(cfg), r.read_exact(&mut ch)).await??;
         }
         _ => {
             let c = dial(cfg, &cfg.connect_wss).await?;
-            let tc = cfg.tls_client.clone().ok_or_else(|| std::io::Error::other("no tls config"))?;
-            let host = cfg.connect_wss.rsplit_once(':').map(|x| x.0).unwrap_or(&cfg.connect_wss).trim_matches(|c| c == '[' || c == ']').to_string();
-            let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| std::io::Error::other("bad host name for TLS"))?;
-            let mut t = timeout(step(cfg), tokio_rustls::TlsConnector::from(tc).connect(name, c)).await??;
+            let tc = cfg
+                .tls_client
+                .clone()
+                .ok_or_else(|| std::io::Error::other("no tls config"))?;
+            let host = cfg
+                .connect_wss
+                .rsplit_once(':')
+                .map(|x| x.0)
+                .unwrap_or(&cfg.connect_wss)
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string();
+            let name = rustls::pki_types::ServerName::try_from(host.clone())
+                .map_err(|_| std::io::Error::other("bad host name for TLS"))?;
+            let mut t = timeout(
+                step(cfg),
+                tokio_rustls::TlsConnector::from(tc).connect(name, c),
+            )
+            .await??;
             timeout(step(cfg), ws::client_upgrade(&mut t, &host, ws::PATH)).await??;
             let (r, _w) = tokio::io::split(t);
             let mut r = ws::WsRead::new(r, ws::new_ctl());
@@ -3336,11 +4616,22 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
         };
         match probe_once(&cfg, better).await {
             Ok(()) => {
-                eprintln!("[transport] probe of {} succeeded: lanes move back from {}", tname(better), tname(cur));
+                eprintln!(
+                    "[transport] probe of {} succeeded: lanes move back from {}",
+                    tname(better),
+                    tname(cur)
+                );
                 fb.level.store(better, Relaxed);
                 fb.up_at.store(now_ns(), Relaxed);
                 let more = lv.iter().any(|&x| rank(x) < rank(better));
-                fb.next_probe.store(if more { now_ns() + fb.gap_s.load(Relaxed) as i64 * 1_000_000_000 } else { 0 }, Relaxed);
+                fb.next_probe.store(
+                    if more {
+                        now_ns() + fb.gap_s.load(Relaxed) as i64 * 1_000_000_000
+                    } else {
+                        0
+                    },
+                    Relaxed,
+                );
                 for l in s.lanes.iter() {
                     l.kick.notify_waiters();
                     sleep(Duration::from_millis(300)).await;
@@ -3349,8 +4640,12 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
             Err(e) => {
                 let gap = (fb.gap_s.load(Relaxed) * 2).min(fb.base * 10);
                 fb.gap_s.store(gap, Relaxed);
-                fb.next_probe.store(now_ns() + gap as i64 * 1_000_000_000, Relaxed);
-                eprintln!("[transport] probe of {} failed ({e}); next in {gap} s", tname(better));
+                fb.next_probe
+                    .store(now_ns() + gap as i64 * 1_000_000_000, Relaxed);
+                eprintln!(
+                    "[transport] probe of {} failed ({e}); next in {gap} s",
+                    tname(better)
+                );
             }
         }
     }
@@ -3359,7 +4654,10 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
 /// a client is a set of sessions, each to a far end with its own key, channels and rate; the command line starts one (a second `-connect` group is the
 /// way to a direct site-to-site route later: supported by this structure, not built)
 async fn run_client(cfgs: Vec<Cfg>) {
-    let hs: Vec<_> = cfgs.into_iter().map(|c| tokio::spawn(run_client_session(c))).collect();
+    let hs: Vec<_> = cfgs
+        .into_iter()
+        .map(|c| tokio::spawn(run_client_session(c)))
+        .collect();
     for h in hs {
         let _ = h.await;
     }
@@ -3381,17 +4679,31 @@ async fn run_client_session(cfg: Cfg) {
             loop {
                 sleep(Duration::from_secs(10)).await;
                 let now = now_ns();
-                s2.dyn_socks.lock().unwrap().retain(|_, d| now - d.last.load(Relaxed) < DEV_IDLE.as_nanos() as i64);
+                s2.dyn_socks
+                    .lock()
+                    .unwrap()
+                    .retain(|_, d| now - d.last.load(Relaxed) < DEV_IDLE.as_nanos() as i64);
             }
         });
         s.tasks.lock().unwrap().push(h.abort_handle());
     }
     for &(k, port, wg) in &cfg.listen_chans {
         // one local UDP port per far side (relay mode): what arrives there is sent as channel k, frames of channel k go back out of it
-        let host = cfg.listen.rsplit_once(':').map(|x| x.0).unwrap_or("127.0.0.1");
-        let sock = Arc::new(UdpSocket::bind(format!("{host}:{port}")).await.expect("listen-chan"));
+        let host = cfg
+            .listen
+            .rsplit_once(':')
+            .map(|x| x.0)
+            .unwrap_or("127.0.0.1");
+        let sock = Arc::new(
+            UdpSocket::bind(format!("{host}:{port}"))
+                .await
+                .expect("listen-chan"),
+        );
         set_udp_bufs(&sock, cfg.udpbuf);
-        let cs = Arc::new(ChanSock { sock: sock.clone(), last: Mutex::new(wg) });
+        let cs = Arc::new(ChanSock {
+            sock: sock.clone(),
+            last: Mutex::new(wg),
+        });
         s.chan_socks.lock().unwrap().insert(k, cs.clone());
         let s2 = s.clone();
         let h = tokio::spawn(async move {
@@ -3420,7 +4732,8 @@ async fn run_client_session(cfg: Cfg) {
                     back = Duration::from_millis(300);
                 }
                 // a failure: it never connected, or the lane died within 5 s of connecting (a network that resets after the first bytes)
-                if cfg.transport == "auto" && (r.is_err() || t0.elapsed() < Duration::from_secs(5)) {
+                if cfg.transport == "auto" && (r.is_err() || t0.elapsed() < Duration::from_secs(5))
+                {
                     let now = Instant::now();
                     fails.push_back(now);
                     fails.retain(|t| now.duration_since(*t) < Duration::from_secs(10));
@@ -3488,8 +4801,13 @@ fn set_udp_bufs(u: &UdpSocket, n: usize) {
 // ------------------------------------------------------------------ server
 async fn run_server(cfg: Cfg) {
     let ln = TcpListener::bind(&cfg.listen).await.expect("listen");
-    let fwd: SocketAddr = lookup_host(&cfg.forward).await.expect("forward").next().expect("forward");
-    let sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>> = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let fwd: SocketAddr = lookup_host(&cfg.forward)
+        .await
+        .expect("forward")
+        .next()
+        .expect("forward");
+    let sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>> =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let relay: Option<Arc<Relay>> = cfg.peers.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
             eprintln!("-peers {path}: {e}");
@@ -3505,7 +4823,8 @@ async fn run_server(cfg: Cfg) {
     if let Some(r) = &relay {
         let mut dps = Vec::new();
         for (port, site_name) in r.snapshot().device_ports.clone() {
-            let Some((&pk, _)) = r.snapshot().sites.iter().find(|(_, v)| v.name == site_name) else {
+            let Some((&pk, _)) = r.snapshot().sites.iter().find(|(_, v)| v.name == site_name)
+            else {
                 continue;
             };
             let port: u16 = port.parse().unwrap_or_else(|_| {
@@ -3516,19 +4835,39 @@ async fn run_server(cfg: Cfg) {
                 eprintln!("device-port {port}: {e}");
                 std::process::exit(2);
             });
-            dps.push(Arc::new(DevPort { port, site: pk, site_name, sock: Arc::new(sock), chan_new: AtomicU64::new(0), chan_expired: AtomicU64::new(0), chan_full: AtomicU64::new(0), rate_drop: AtomicU64::new(0), no_site: AtomicU64::new(0), rx_pk: AtomicU64::new(0), rx_bytes: AtomicU64::new(0), tx_pk: AtomicU64::new(0), tx_bytes: AtomicU64::new(0) }));
+            dps.push(Arc::new(DevPort {
+                port,
+                site: pk,
+                site_name,
+                sock: Arc::new(sock),
+                chan_new: AtomicU64::new(0),
+                chan_expired: AtomicU64::new(0),
+                chan_full: AtomicU64::new(0),
+                rate_drop: AtomicU64::new(0),
+                no_site: AtomicU64::new(0),
+                rx_pk: AtomicU64::new(0),
+                rx_bytes: AtomicU64::new(0),
+                tx_pk: AtomicU64::new(0),
+                tx_bytes: AtomicU64::new(0),
+            }));
         }
         for dp in &dps {
-            eprintln!("[relay] device port {} (dual-stack) -> site {}", dp.port, dp.site_name);
+            eprintln!(
+                "[relay] device port {} (dual-stack) -> site {}",
+                dp.port, dp.site_name
+            );
             let (r2, dp2) = (r.clone(), dp.clone());
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 loop {
-                    let Ok((n, from)) = dp2.sock.recv_from(&mut buf).await else { continue };
+                    let Ok((n, from)) = dp2.sock.recv_from(&mut buf).await else {
+                        continue;
+                    };
                     let from = SocketAddr::new(from.ip().to_canonical(), from.port());
                     dp2.rx_pk.fetch_add(1, Relaxed);
                     dp2.rx_bytes.fetch_add(n as u64, Relaxed);
-                    let chan = dev_channel(&mut r2.devs.lock().unwrap(), &dp2, from, Instant::now());
+                    let chan =
+                        dev_channel(&mut r2.devs.lock().unwrap(), &dp2, from, Instant::now());
                     match chan {
                         Ok(c) => {
                             let dest = r2.current.lock().unwrap().get(&dp2.site).cloned();
@@ -3569,7 +4908,14 @@ async fn run_server(cfg: Cfg) {
                     .iter()
                     .map(|(k, v)| {
                         let sid: String = k[..4].iter().map(|b| format!("{b:02x}")).collect();
-                        let site = rl.as_ref().and_then(|r| v.site.get().and_then(|p| r.snapshot().sites.get(p).map(|x| x.name.clone()))).unwrap_or_default();
+                        let site = rl
+                            .as_ref()
+                            .and_then(|r| {
+                                v.site
+                                    .get()
+                                    .and_then(|p| r.snapshot().sites.get(p).map(|x| x.name.clone()))
+                            })
+                            .unwrap_or_default();
                         (format!("session=\"{sid}\",site=\"{site}\""), v.clone())
                     })
                     .collect();
@@ -3582,7 +4928,20 @@ async fn run_server(cfg: Cfg) {
         tokio::spawn(async move {
             loop {
                 sleep(cfg2.stats).await;
-                let list: Vec<_> = ss.lock().await.iter().map(|(k, v)| (k[..4].iter().map(|b| format!("{b:02x}")).collect::<String>(), v.clone())).collect();
+                let list: Vec<_> = ss
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k[..4]
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>(),
+                            v.clone(),
+                        )
+                    })
+                    .collect();
                 for (n, s) in list {
                     print_stats(&n, &s);
                 }
@@ -3597,12 +4956,19 @@ async fn run_server(cfg: Cfg) {
                 sleep(Duration::from_secs(5)).await;
                 let mut map = ss.lock().await;
                 if !cfg2.stats.is_zero() {
-                    eprintln!("[server] sessions_in_map={} sessions_live={}", map.len(), LIVE_SESSIONS.load(Relaxed));
+                    eprintln!(
+                        "[server] sessions_in_map={} sessions_live={}",
+                        map.len(),
+                        LIVE_SESSIONS.load(Relaxed)
+                    );
                 }
                 let idle = cfg2.session_idle.as_nanos() as i64;
                 let dead: Vec<[u8; 8]> = map
                     .iter()
-                    .filter(|(_, s)| !s.lanes.iter().any(|l| l.alive.load(Relaxed)) && now_ns() - s.last_rx.load(Relaxed) > idle)
+                    .filter(|(_, s)| {
+                        !s.lanes.iter().any(|l| l.alive.load(Relaxed))
+                            && now_ns() - s.last_rx.load(Relaxed) > idle
+                    })
                     .map(|(k, _)| *k)
                     .collect();
                 for k in dead {
@@ -3624,34 +4990,57 @@ async fn run_server(cfg: Cfg) {
     if !cfg.listen_ws.is_empty() {
         // lanes over WebSocket: same session table, same handshake inside the stream; a plain 404 for anything that is not the upgrade on /u2n; per-address rate limit
         let wl = TcpListener::bind(&cfg.listen_ws).await.expect("listen-ws");
-        tokio::spawn(ws_accept_loop(wl, cfg.clone(), sessions.clone(), relay.clone(), fwd));
+        tokio::spawn(ws_accept_loop(
+            wl,
+            cfg.clone(),
+            sessions.clone(),
+            relay.clone(),
+            fwd,
+        ));
     }
     if std::env::var_os("U2N_TEST_WS").is_some() {
         // test hook (tests/netns/faults.sh over ws): the plain -listen port speaks WebSocket instead of raw lanes
         ws_accept_loop(ln, cfg.clone(), sessions.clone(), relay.clone(), fwd).await;
         return;
     }
-    let listen_udp = if std::env::var_os("U2N_TEST_UDP").is_some() && cfg.listen_udp.is_empty() { cfg.listen.clone() } else { cfg.listen_udp.clone() }; // test hook: UDP lanes also on the -listen address
+    let listen_udp = if std::env::var_os("U2N_TEST_UDP").is_some() && cfg.listen_udp.is_empty() {
+        cfg.listen.clone()
+    } else {
+        cfg.listen_udp.clone()
+    }; // test hook: UDP lanes also on the -listen address
     if !listen_udp.is_empty() {
         let us = UdpSocket::bind(&listen_udp).await.expect("listen-udp");
         set_udp_bufs(&us, cfg.udpbuf.max(8 << 20));
-        tokio::spawn(ulane::serve(Arc::new(us), cfg.clone(), sessions.clone(), relay.clone(), fwd));
+        tokio::spawn(ulane::serve(
+            Arc::new(us),
+            cfg.clone(),
+            sessions.clone(),
+            relay.clone(),
+            fwd,
+        ));
     }
     if !cfg.listen_wss.is_empty() {
         let key_file = cfg.key_file.clone().unwrap_or_default();
-        let (tcfg, pin) = match tls::server_config(cfg.tls_cert.as_deref(), cfg.tls_key.as_deref(), &key_file) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("-listen-wss: {e}");
-                std::process::exit(2);
-            }
-        };
-        eprintln!("[tls] wss on {}: certificate pin (give it to the clients as -tls-pin): {pin}", cfg.listen_wss);
-        let wl = TcpListener::bind(&cfg.listen_wss).await.expect("listen-wss");
+        let (tcfg, pin) =
+            match tls::server_config(cfg.tls_cert.as_deref(), cfg.tls_key.as_deref(), &key_file) {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("-listen-wss: {e}");
+                    std::process::exit(2);
+                }
+            };
+        eprintln!(
+            "[tls] wss on {}: certificate pin (give it to the clients as -tls-pin): {pin}",
+            cfg.listen_wss
+        );
+        let wl = TcpListener::bind(&cfg.listen_wss)
+            .await
+            .expect("listen-wss");
         let acceptor = tokio_rustls::TlsAcceptor::from(tcfg);
         let (cfg, sessions, relay) = (cfg.clone(), sessions.clone(), relay.clone());
         tokio::spawn(async move {
-            let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
+            let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> =
+                Mutex::new(HashMap::new());
             loop {
                 let (c, from) = match wl.accept().await {
                     Ok(x) => x,
@@ -3660,22 +5049,57 @@ async fn run_server(cfg: Cfg) {
                 if !accept_allowed(&limit, from.ip()) {
                     continue;
                 }
-                let (cfg, sessions, relay, acceptor) = (cfg.clone(), sessions.clone(), relay.clone(), acceptor.clone());
+                let (cfg, sessions, relay, acceptor) = (
+                    cfg.clone(),
+                    sessions.clone(),
+                    relay.clone(),
+                    acceptor.clone(),
+                );
                 tokio::spawn(async move {
                     tune_fd(&cfg, c.as_raw_fd());
-                    let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
+                    let (fd, lport) = (
+                        c.as_raw_fd(),
+                        c.local_addr().map(|a| a.port() as u64).unwrap_or(0),
+                    );
                     let n = Arc::new(AtomicU64::new(0));
-                    let Ok(Ok(mut t)) = timeout(Duration::from_secs(10), acceptor.accept(CountIo { s: c, n: n.clone() })).await else {
+                    let Ok(Ok(mut t)) = timeout(
+                        Duration::from_secs(10),
+                        acceptor.accept(CountIo { s: c, n: n.clone() }),
+                    )
+                    .await
+                    else {
                         return;
                     };
-                    let Ok(Ok(Some(_))) = timeout(Duration::from_secs(10), ws::server_upgrade(&mut t, ws::PATH)).await else {
+                    let Ok(Ok(Some(_))) = timeout(
+                        Duration::from_secs(10),
+                        ws::server_upgrade(&mut t, ws::PATH),
+                    )
+                    .await
+                    else {
                         return;
                     };
                     let (r, w) = tokio::io::split(t);
                     let ctl = ws::new_ctl();
-                    let (r, w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, false, ctl.clone()));
+                    let (r, w) = (
+                        ws::WsRead::new(r, ctl.clone()),
+                        ws::WsWrite::new(w, false, ctl.clone()),
+                    );
                     // offsets are socket bytes: the CountIo counter covers the TLS handshake, the upgrade and every record
-                    serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, from.to_string(), Some(WsHooks { wire: n, ctl }), 0, 2).await;
+                    serve_lane(
+                        cfg,
+                        sessions,
+                        relay,
+                        fwd,
+                        r,
+                        w,
+                        fd,
+                        lport,
+                        from.to_string(),
+                        Some(WsHooks { wire: n, ctl }),
+                        0,
+                        2,
+                    )
+                    .await;
                 });
             }
         });
@@ -3689,14 +5113,37 @@ async fn run_server(cfg: Cfg) {
         tokio::spawn(async move {
             tune_fd(&cfg, c.as_raw_fd());
             let peer_src = c.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-            let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
+            let (fd, lport) = (
+                c.as_raw_fd(),
+                c.local_addr().map(|a| a.port() as u64).unwrap_or(0),
+            );
             let (r, w) = c.into_split();
-            serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, peer_src, None, (CH_LEN + SRV_ACK) as u64, 0).await;
+            serve_lane(
+                cfg,
+                sessions,
+                relay,
+                fwd,
+                r,
+                w,
+                fd,
+                lport,
+                peer_src,
+                None,
+                (CH_LEN + SRV_ACK) as u64,
+                0,
+            )
+            .await;
         });
     }
 }
 
-async fn ws_accept_loop(wl: TcpListener, cfg: Cfg, sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: Option<Arc<Relay>>, fwd: SocketAddr) {
+async fn ws_accept_loop(
+    wl: TcpListener,
+    cfg: Cfg,
+    sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>,
+    relay: Option<Arc<Relay>>,
+    fwd: SocketAddr,
+) {
     let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
     loop {
         let (c, from) = match wl.accept().await {
@@ -3710,15 +5157,43 @@ async fn ws_accept_loop(wl: TcpListener, cfg: Cfg, sessions: Arc<tokio::sync::Mu
         tokio::spawn(async move {
             let mut c = c;
             tune_fd(&cfg, c.as_raw_fd());
-            let Ok(Ok(Some(up))) = timeout(Duration::from_secs(10), ws::server_upgrade(&mut c, ws::PATH)).await else {
+            let Ok(Ok(Some(up))) = timeout(
+                Duration::from_secs(10),
+                ws::server_upgrade(&mut c, ws::PATH),
+            )
+            .await
+            else {
                 return;
             };
-            let (fd, lport) = (c.as_raw_fd(), c.local_addr().map(|a| a.port() as u64).unwrap_or(0));
+            let (fd, lport) = (
+                c.as_raw_fd(),
+                c.local_addr().map(|a| a.port() as u64).unwrap_or(0),
+            );
             let (r, w) = c.into_split();
             let ctl = ws::new_ctl();
-            let (r, w) = (ws::WsRead::new(r, ctl.clone()), ws::WsWrite::new(w, false, ctl.clone()));
-            let hooks = WsHooks { wire: w.wire.clone(), ctl };
-            serve_lane(cfg, sessions, relay, fwd, r, w, fd, lport, from.to_string(), Some(hooks), up, 1).await;
+            let (r, w) = (
+                ws::WsRead::new(r, ctl.clone()),
+                ws::WsWrite::new(w, false, ctl.clone()),
+            );
+            let hooks = WsHooks {
+                wire: w.wire.clone(),
+                ctl,
+            };
+            serve_lane(
+                cfg,
+                sessions,
+                relay,
+                fwd,
+                r,
+                w,
+                fd,
+                lport,
+                from.to_string(),
+                Some(hooks),
+                up,
+                1,
+            )
+            .await;
         });
     }
 }
@@ -3736,7 +5211,16 @@ struct Authed {
 }
 
 /// the server side of U2N4 that does not depend on the transport: parse the client message, check that its public key is listed and its signature over `challenge` verifies, find or create the session
-async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: &Option<Arc<Relay>>, fwd: SocketAddr, hs: &[u8; CLI_HS], challenge: &[u8; 32], peer_src: &str, ext: &[u8]) -> Option<Authed> {
+async fn auth_session(
+    cfg: &Cfg,
+    sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>,
+    relay: &Option<Arc<Relay>>,
+    fwd: SocketAddr,
+    hs: &[u8; CLI_HS],
+    challenge: &[u8; 32],
+    peer_src: &str,
+    ext: &[u8],
+) -> Option<Authed> {
     let mut pk: PubKey = [0u8; 32];
     pk.copy_from_slice(&hs[..32]);
     let mut sid = [0u8; 8];
@@ -3762,7 +5246,13 @@ async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 
     let Ok(sig) = Signature::from_slice(&hs[58..]) else {
         return None;
     };
-    if vk.verify(&hs_msg_client(&challenge, &pk, &sid, idx as u8, n as u8, &cnonce, ext), &sig).is_err() {
+    if vk
+        .verify(
+            &hs_msg_client(challenge, &pk, &sid, idx as u8, n as u8, &cnonce, ext),
+            &sig,
+        )
+        .is_err()
+    {
         return None;
     }
     let key_id = pk;
@@ -3801,12 +5291,21 @@ async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 
                 *s.src.lock().unwrap() = peer_src.to_string();
                 if let Some(r) = relay {
                     let _ = s.relay.set(r.clone());
-                    r.sites_pub.lock().unwrap().insert(key_id, peer_src.to_string());
+                    r.sites_pub
+                        .lock()
+                        .unwrap()
+                        .insert(key_id, peer_src.to_string());
                     let old = r.current.lock().unwrap().insert(key_id, s.clone());
                     if let Some(o) = old {
                         // the newest authenticated session of a key id serves its site: a restarted client, or (if a key leaked) a takeover
                         r.takeover.fetch_add(1, Relaxed);
-                        eprintln!("[relay] site_takeover site={} key={} old_src={} new_src={}", site.name, pub_b64(&key_id), o.src.lock().unwrap(), peer_src);
+                        eprintln!(
+                            "[relay] site_takeover site={} key={} old_src={} new_src={}",
+                            site.name,
+                            pub_b64(&key_id),
+                            o.src.lock().unwrap(),
+                            peer_src
+                        );
                         map.retain(|_, x| {
                             if Arc::ptr_eq(x, &o) {
                                 for h in x.tasks.lock().unwrap().drain(..) {
@@ -3844,13 +5343,29 @@ async fn auth_session(cfg: &Cfg, sessions: &Arc<tokio::sync::Mutex<HashMap<[u8; 
     if idx >= s.lanes.len() {
         return None;
     }
-    Some(Authed { s, pk, sid, idx, n, cnonce })
+    Some(Authed {
+        s,
+        pk,
+        sid,
+        idx,
+        n,
+        cnonce,
+    })
 }
 
 /// the server's answer: ok + epoch + a signature over the transcript (proves the server key to the client)
 fn server_ack(sk: &SigningKey, a: &Authed, challenge: &[u8; 32], ext: &[u8]) -> Vec<u8> {
     let epoch = a.s.epoch_mine;
-    let sig = sk.sign(&hs_msg_server(challenge, &a.cnonce, &a.pk, &a.sid, a.idx as u8, a.n as u8, epoch, ext));
+    let sig = sk.sign(&hs_msg_server(
+        challenge,
+        &a.cnonce,
+        &a.pk,
+        &a.sid,
+        a.idx as u8,
+        a.n as u8,
+        epoch,
+        ext,
+    ));
     let mut ack = Vec::with_capacity(SRV_ACK);
     ack.push(1);
     ack.extend_from_slice(&epoch.to_le_bytes());
@@ -3858,7 +5373,20 @@ fn server_ack(sk: &SigningKey, a: &Authed, challenge: &[u8; 32], ext: &[u8]) -> 
     ack
 }
 
-async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: Option<Arc<Relay>>, fwd: SocketAddr, mut r: R, mut w: W, fd: i32, lport: u64, peer_src: String, wsh: Option<WsHooks>, base: u64, transport: u8) {
+async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    cfg: Cfg,
+    sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>,
+    relay: Option<Arc<Relay>>,
+    fwd: SocketAddr,
+    mut r: R,
+    mut w: W,
+    fd: i32,
+    lport: u64,
+    peer_src: String,
+    wsh: Option<WsHooks>,
+    base: u64,
+    transport: u8,
+) {
     let Some(sk) = cfg.ident.clone() else {
         return;
     };
@@ -3871,10 +5399,24 @@ async fn serve_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(cfg: Cfg, sessi
         return;
     }
     let mut hs = [0u8; CLI_HS];
-    if !matches!(timeout(Duration::from_secs(10), r.read_exact(&mut hs)).await, Ok(Ok(_))) {
+    if !matches!(
+        timeout(Duration::from_secs(10), r.read_exact(&mut hs)).await,
+        Ok(Ok(_))
+    ) {
         return;
     }
-    let Some(a) = auth_session(&cfg, &sessions, &relay, fwd, &hs, &challenge, &peer_src, &[]).await else {
+    let Some(a) = auth_session(
+        &cfg,
+        &sessions,
+        &relay,
+        fwd,
+        &hs,
+        &challenge,
+        &peer_src,
+        &[],
+    )
+    .await
+    else {
         return;
     };
     set_pacing(&cfg, fd, a.n);
@@ -3895,12 +5437,26 @@ fn lane_retx(fd: i32) -> (u64, u64) {
     }
     let mut buf = [0u8; 256];
     let mut len = buf.len() as u32;
-    let r = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, 11, buf.as_mut_ptr() as *mut libc::c_void, &mut len) };
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            11,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    };
     if r != 0 || len < 104 {
         return (0, 0);
     }
     let segs = u32::from_ne_bytes([buf[100], buf[101], buf[102], buf[103]]) as u64;
-    let bytes = if len >= 216 { u64::from_ne_bytes([buf[208], buf[209], buf[210], buf[211], buf[212], buf[213], buf[214], buf[215]]) } else { segs * 1448 };
+    let bytes = if len >= 216 {
+        u64::from_ne_bytes([
+            buf[208], buf[209], buf[210], buf[211], buf[212], buf[213], buf[214], buf[215],
+        ])
+    } else {
+        segs * 1448
+    };
     (segs, bytes)
 }
 
@@ -3912,7 +5468,11 @@ fn print_stats(name: &str, s: &Session) {
         rsegs += a;
         rbytes += b;
     }
-    let hist: Vec<String> = s.hold_hist.iter().map(|h| h.load(Relaxed).to_string()).collect();
+    let hist: Vec<String> = s
+        .hold_hist
+        .iter()
+        .map(|h| h.load(Relaxed).to_string())
+        .collect();
     let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} wait={}ms oversize={} hold_hist={} hold_max_ms={:.1} overflow={} rate_blocked_ms={} iq_codel={} iq_cap={} iq_peak={} iq_hist={} rate_now={} rate_min={} rate_max={} rate_changes={} resets={} redials={} rests={} rest_ok={} rest_bad={} rest_ms={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} fast_drop={} udp_out_drop={} chan_drop={} relay_fwd={} relay_no_route={} relay_down={} site_takeover={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
         s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, s.iq_codel.load(Relaxed), s.iq_cap.load(Relaxed), s.iq_peak.load(Relaxed), s.iq_hist.iter().map(|h| h.load(Relaxed).to_string()).collect::<Vec<_>>().join(","), s.rate_kbit.load(Relaxed) / 1000, s.ra_min.load(Relaxed) / 1000, s.ra_max.load(Relaxed) / 1000, s.ra_changes.load(Relaxed), s.resets.load(Relaxed), s.redials.load(Relaxed), s.rests.load(Relaxed), s.rest_ok.load(Relaxed), s.rest_bad.load(Relaxed), s.rest_ms.load(Relaxed), rsegs, rbytes,
         s.lanes.iter().map(|l| l.cw4_episodes.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.cw4_longest_ns.load(Relaxed)).max().unwrap_or(0) as f64 / 1e6,
@@ -3936,16 +5496,31 @@ fn main() {
     // worker threads: -threads N, else TOKIO_WORKER_THREADS, else 1: on the link one worker cost 15-17 us per received packet against 20-33 with two and 25-45 with one per core (S17), and it does not fight WireGuard
     // for the cores of a small router; use 2 above about 500 Mbit or on a relay that serves several sites at once
     let args: Vec<String> = std::env::args().collect();
-    let from_flag = args.iter().position(|a| a == "-threads").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
-    let from_env = std::env::var("TOKIO_WORKER_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
+    let from_flag = args
+        .iter()
+        .position(|a| a == "-threads")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<usize>().ok());
+    let from_env = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
     let threads = from_flag.or(from_env).unwrap_or(1).max(1);
-    tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().expect("runtime").block_on(real_main());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(real_main());
 }
 
 async fn real_main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && (args[1] == "version" || args[1] == "--version") {
-        println!("udp2nlane {} ({})", env!("CARGO_PKG_VERSION"), env!("U2N_GIT"));
+        println!(
+            "udp2nlane {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("U2N_GIT")
+        );
         return;
     }
     if args.len() >= 2 && args[1] == "genkey" {
@@ -3958,8 +5533,15 @@ async fn real_main() {
     if args.len() >= 2 && args[1] == "pubkey" {
         let mut t = String::new();
         let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut t);
-        match B64.decode(t.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) {
-            Some(seed) => println!("{}", pub_b64(&SigningKey::from_bytes(&seed).verifying_key().to_bytes())),
+        match B64
+            .decode(t.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        {
+            Some(seed) => println!(
+                "{}",
+                pub_b64(&SigningKey::from_bytes(&seed).verifying_key().to_bytes())
+            ),
             None => {
                 eprintln!("pubkey: expected a base64 private key on stdin (udp2nlane genkey)");
                 std::process::exit(1);
@@ -4008,7 +5590,11 @@ async fn real_main() {
         std::process::exit(2);
     }
     if args[1] == "client" {
-        if cfg.connect.is_empty() && cfg.connect_ws.is_empty() && cfg.connect_wss.is_empty() && cfg.connect_udp.is_empty() {
+        if cfg.connect.is_empty()
+            && cfg.connect_ws.is_empty()
+            && cfg.connect_wss.is_empty()
+            && cfg.connect_udp.is_empty()
+        {
             eprintln!("client needs -connect (or -connect-ws, -connect-wss, -connect-udp)");
             std::process::exit(2);
         }
@@ -4022,7 +5608,19 @@ async fn real_main() {
             }
         }
         if let Some(addr) = cfg.metrics.clone() {
-            tokio::spawn(metrics::serve(addr, || Box::pin(async { (metrics::CLIENT_SESSIONS.lock().unwrap().iter().map(|s| ("session=\"client\"".to_string(), s.clone())).collect(), None) })));
+            tokio::spawn(metrics::serve(addr, || {
+                Box::pin(async {
+                    (
+                        metrics::CLIENT_SESSIONS
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|s| ("session=\"client\"".to_string(), s.clone()))
+                            .collect(),
+                        None,
+                    )
+                })
+            }));
         }
         run_client(vec![cfg]).await;
     } else {
@@ -4061,7 +5659,11 @@ mod tests {
         rb.started = true;
         let mut out = Vec::new();
         for seq in [1u32, 3, 700, 1000] {
-            { let mut v = vec![seq as u8; 10]; v.push(0); s.push_owned(&mut rb, &mut out, seq, v); }
+            {
+                let mut v = vec![seq as u8; 10];
+                v.push(0);
+                s.push_owned(&mut rb, &mut out, seq, v);
+            }
         }
         grow_reorder(&mut rb, 8192);
         assert_eq!(rb.slots.len(), 8192);
@@ -4077,7 +5679,11 @@ mod tests {
         let mut rb = new_reorder();
         let mut out = Vec::new();
         for seq in [1u32, 3, 5] {
-            { let mut v = vec![seq as u8; 10]; v.push(0); s.push_owned(&mut rb, &mut out, seq, v); } // gaps at 0, 2, 4 (the last byte is the channel)
+            {
+                let mut v = vec![seq as u8; 10];
+                v.push(0);
+                s.push_owned(&mut rb, &mut out, seq, v);
+            } // gaps at 0, 2, 4 (the last byte is the channel)
         }
         assert_eq!(rb.held, 3);
         let old = Instant::now() - Duration::from_secs(1);
@@ -4091,7 +5697,10 @@ mod tests {
         assert_eq!(s.skipped.load(Relaxed), 3);
         let mut buf = [0u8; 64];
         for want in [1u8, 3, 5] {
-            let n = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut buf)).await.unwrap().unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!((n, buf[0]), (10, want));
         }
     }
@@ -4120,7 +5729,10 @@ mod tests {
         s.drain_out(&mut out, &mut rb.pool);
         let mut buf = [0u8; 64];
         for want in [1u8, 3, 4, 6] {
-            let n = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut buf)).await.unwrap().unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!((n, buf[0]), (10, want));
         }
     }
@@ -4136,7 +5748,11 @@ mod tests {
         }
         assert_eq!(s.lanes[0].qlen.load(Relaxed), 10);
         s.requeue(&s.lanes[0]).await;
-        assert_eq!(s.lanes[0].qlen.load(Relaxed), 0, "the dead lane's count is subtracted, not stored as 0 over a racing enqueue");
+        assert_eq!(
+            s.lanes[0].qlen.load(Relaxed),
+            0,
+            "the dead lane's count is subtracted, not stored as 0 over a racing enqueue"
+        );
         assert_eq!(s.lanes[1].qlen.load(Relaxed), 10);
         assert_eq!(s.drops.load(Relaxed), 0);
         assert!(!s.lanes[0].alive.load(Relaxed));
@@ -4150,7 +5766,11 @@ mod tests {
         }
         // lane 1 was never up
         s.requeue(&s.lanes[0]).await;
-        assert_eq!(s.drops.load(Relaxed), 0, "no drops: the frames stay on the lane");
+        assert_eq!(
+            s.drops.load(Relaxed),
+            0,
+            "no drops: the frames stay on the lane"
+        );
         assert_eq!(s.lanes[0].qlen.load(Relaxed), 5);
         let mut g = s.lanes[0].rxs.lock().await;
         let mut got = 0;
@@ -4179,13 +5799,19 @@ mod tests {
         let mut c = cfg();
         c.rate = 8; // 1,000,000 bytes per second, depth 5,000 bytes
         let s = Session::new(&c, 1, Arc::new(tx), true);
-        assert!(s.bucket_take(1400, false).is_zero(), "the first frames fit in the depth");
+        assert!(
+            s.bucket_take(1400, false).is_zero(),
+            "the first frames fit in the depth"
+        );
         let mut last = Duration::ZERO;
         for _ in 0..199 {
             last = s.bucket_take(1400, false);
         }
         // 200 x 1,400 = 280,000 bytes, 5,000 of them free: the last sender waits about 0.275 s
-        assert!(last > Duration::from_millis(250) && last < Duration::from_millis(300), "{last:?}");
+        assert!(
+            last > Duration::from_millis(250) && last < Duration::from_millis(300),
+            "{last:?}"
+        );
         for _ in 0..100 {
             assert!(s.bucket_take(100, true).is_zero());
         }
@@ -4216,10 +5842,16 @@ mod tests {
             }
         }
         assert!(times.len() >= 5, "{times:?}");
-        assert!(times[0] >= 200 && times[0] <= 210, "first drop after the arming interval plus one more (RFC 8289): {times:?}");
-        assert!(times[2] - times[1] < times[1] - times[0], "drops speed up: {times:?}");
+        assert!(
+            times[0] >= 200 && times[0] <= 210,
+            "first drop after the arming interval plus one more (RFC 8289): {times:?}"
+        );
+        assert!(
+            times[2] - times[1] < times[1] - times[0],
+            "drops speed up: {times:?}"
+        );
         // the queue drains: dropping stops
-        assert!(!c.drop_head(1100 * ms, 1 * ms, true));
+        assert!(!c.drop_head(1100 * ms, ms, true));
         assert!(!c.dropping);
     }
 
@@ -4278,10 +5910,19 @@ mod tests {
 
     #[test]
     fn frame_header_roundtrip_and_channel_byte() {
-        for (fast, chan, seq) in [(false, 0u8, 7u32), (true, 0, 0), (false, 5, 4_000_000_000), (true, 255, 0)] {
+        for (fast, chan, seq) in [
+            (false, 0u8, 7u32),
+            (true, 0, 0),
+            (false, 5, 4_000_000_000),
+            (true, 255, 0),
+        ] {
             let mut fr = Vec::new();
             build_frame(&mut fr, b"hello", seq, fast, chan);
-            assert_eq!(fr.len(), HDR + if chan != 0 { 1 } else { 0 } + 5, "channel 0 costs no extra byte");
+            assert_eq!(
+                fr.len(),
+                HDR + if chan != 0 { 1 } else { 0 } + 5,
+                "channel 0 costs no extra byte"
+            );
             let mut h = [0u8; HDR];
             h.copy_from_slice(&fr[..HDR]);
             assert_eq!(parse_header(&h), (fast, chan != 0, 5, seq));
@@ -4306,17 +5947,38 @@ mod tests {
         let (_, site_b) = keypair();
         let t = parse_peers(&format!("# t\nsite site_a {site_a} rate 520 intake 5\nsite site_b {site_b} rate 400\nroute site_a:10 site_b:12\ndevice-port 51821 site_a # x\n")).unwrap();
         let (h, b) = (parse_pub(&site_a).unwrap(), parse_pub(&site_b).unwrap());
-        assert_eq!((t.sites[&h].rate, t.sites[&h].intake, t.sites[&b].rate), (520, Duration::from_millis(5), 400));
+        assert_eq!(
+            (t.sites[&h].rate, t.sites[&h].intake, t.sites[&b].rate),
+            (520, Duration::from_millis(5), 400)
+        );
         assert_eq!(t.routes[&(h, 10)], (b, 12));
         assert_eq!(t.routes[&(b, 12)], (h, 10), "routes are bidirectional");
-        assert_eq!(t.device_ports, vec![("51821".to_string(), "site_a".to_string())]);
+        assert_eq!(
+            t.device_ports,
+            vec![("51821".to_string(), "site_a".to_string())]
+        );
         let two = format!("site a {site_a}\nsite b {site_b}\n");
         assert!(parse_peers("route a:1 b:1").is_err(), "unknown sites");
-        assert!(parse_peers(&format!("{two}route a:0 b:1")).is_err(), "channel 0 is the local WireGuard");
-        assert!(parse_peers(&format!("{two}route a:64 b:1")).is_err(), "64.. are dynamic");
-        assert!(parse_peers(&format!("{two}route a:1 b:1\nroute a:1 b:2")).is_err(), "a channel end is in one route only");
-        assert!(parse_peers(&format!("site a {site_a}\nsite a {site_b}")).is_err(), "duplicate name");
-        assert!(parse_peers(&format!("site a {site_a}\nsite b {site_a}")).is_err(), "duplicate key");
+        assert!(
+            parse_peers(&format!("{two}route a:0 b:1")).is_err(),
+            "channel 0 is the local WireGuard"
+        );
+        assert!(
+            parse_peers(&format!("{two}route a:64 b:1")).is_err(),
+            "64.. are dynamic"
+        );
+        assert!(
+            parse_peers(&format!("{two}route a:1 b:1\nroute a:1 b:2")).is_err(),
+            "a channel end is in one route only"
+        );
+        assert!(
+            parse_peers(&format!("site a {site_a}\nsite a {site_b}")).is_err(),
+            "duplicate name"
+        );
+        assert!(
+            parse_peers(&format!("site a {site_a}\nsite b {site_a}")).is_err(),
+            "duplicate key"
+        );
         assert!(parse_peers("site a notakey").is_err(), "bad public key");
         assert!(parse_peers("bogus").is_err());
     }
@@ -4330,14 +5992,29 @@ mod tests {
         let m = hs_msg_client(&ch, &cpk, &sid, 1, 4, &cn, &[]);
         let sig = csk.sign(&m);
         assert!(csk.verifying_key().verify(&m, &sig).is_ok());
-        for other in [hs_msg_client(&[9u8; 32], &cpk, &sid, 1, 4, &cn, &[]), hs_msg_client(&ch, &cpk, &[9u8; 8], 1, 4, &cn, &[]), hs_msg_client(&ch, &cpk, &sid, 2, 4, &cn, &[]), hs_msg_client(&ch, &cpk, &sid, 1, 4, &[9u8; 16], &[])] {
-            assert!(csk.verifying_key().verify(&other, &sig).is_err(), "a signature for another challenge / session / lane / nonce must not verify");
+        for other in [
+            hs_msg_client(&[9u8; 32], &cpk, &sid, 1, 4, &cn, &[]),
+            hs_msg_client(&ch, &cpk, &[9u8; 8], 1, 4, &cn, &[]),
+            hs_msg_client(&ch, &cpk, &sid, 2, 4, &cn, &[]),
+            hs_msg_client(&ch, &cpk, &sid, 1, 4, &[9u8; 16], &[]),
+        ] {
+            assert!(
+                csk.verifying_key().verify(&other, &sig).is_err(),
+                "a signature for another challenge / session / lane / nonce must not verify"
+            );
         }
         let ms = hs_msg_server(&ch, &cn, &cpk, &sid, 1, 4, 77, &[]);
         let ssig = ssk.sign(&ms);
         assert!(spk.verify(&ms, &ssig).is_ok());
-        assert!(spk.verify(&hs_msg_server(&ch, &cn, &cpk, &sid, 1, 4, 78, &[]), &ssig).is_err(), "the epoch is signed");
-        assert!(csk.verifying_key().verify(&ms, &ssig).is_err(), "another key");
+        assert!(
+            spk.verify(&hs_msg_server(&ch, &cn, &cpk, &sid, 1, 4, 78, &[]), &ssig)
+                .is_err(),
+            "the epoch is signed"
+        );
+        assert!(
+            csk.verifying_key().verify(&ms, &ssig).is_err(),
+            "another key"
+        );
     }
 
     #[test]
@@ -4345,7 +6022,15 @@ mod tests {
         let (sk, pubk) = keypair();
         let f = std::env::temp_dir().join("u2n-test-key");
         std::fs::write(&f, format!("{}\n", B64.encode(sk.to_bytes()))).unwrap();
-        assert_eq!(pub_b64(&load_signing(f.to_str().unwrap()).unwrap().verifying_key().to_bytes()), pubk);
+        assert_eq!(
+            pub_b64(
+                &load_signing(f.to_str().unwrap())
+                    .unwrap()
+                    .verifying_key()
+                    .to_bytes()
+            ),
+            pubk
+        );
         assert!(load_signing("/nonexistent/key").is_err());
         std::fs::write(&f, "not base64!!").unwrap();
         assert!(load_signing(f.to_str().unwrap()).is_err());
@@ -4353,26 +6038,132 @@ mod tests {
 
     #[test]
     fn lanes_flag_and_defaults() {
-        let c = parse(&["-lanes".into(), "4".into(), "-user-timeout".into(), "3000".into()]);
+        let c = parse(&[
+            "-lanes".into(),
+            "4".into(),
+            "-user-timeout".into(),
+            "3000".into(),
+        ]);
         assert_eq!((c.lanes, c.user_timeout), (4, 3000));
         assert_eq!(parse(&[]).user_timeout, 5000);
         assert_eq!(parse(&["-rate-total".into(), "470".into()]).rate, 470);
-        let a = parse(&["-rate-auto".into(), "250:520".into(), "-loss-target".into(), "0.2".into()]);
-        assert_eq!((a.rate_auto, a.rate, a.loss_target), (Some((250, 520)), 520, 0.2));
+        let a = parse(&[
+            "-rate-auto".into(),
+            "250:520".into(),
+            "-loss-target".into(),
+            "0.2".into(),
+        ]);
+        assert_eq!(
+            (a.rate_auto, a.rate, a.loss_target),
+            (Some((250, 520)), 520, 0.2)
+        );
         let i = parse(&["-intake-delay".into(), "20".into()]);
         assert_eq!((i.intake, i.udpbuf), (Duration::from_millis(20), 4 << 20));
-        assert_eq!(parse(&["-intake-delay".into(), "20".into(), "-udpbuf".into(), "1048576".into()]).udpbuf, 1 << 20);
+        assert_eq!(
+            parse(&[
+                "-intake-delay".into(),
+                "20".into(),
+                "-udpbuf".into(),
+                "1048576".into()
+            ])
+            .udpbuf,
+            1 << 20
+        );
         assert_eq!(parse(&["-lane-weight".into(), "16".into()]).weight, 16);
-        let t = parse(&["-queue-ms".into(), "25".into(), "-lowat-ms".into(), "4".into(), "-udpbuf-ms".into(), "20".into(), "-rtt-auto".into(), "1".into()]);
-        assert_eq!((t.queue_ms, t.lowat_ms, t.udpbuf_ms, t.rtt_auto, t.wait_set), (Duration::from_millis(25), Duration::from_millis(4), Duration::from_millis(20), true, false));
+        let t = parse(&[
+            "-queue-ms".into(),
+            "25".into(),
+            "-lowat-ms".into(),
+            "4".into(),
+            "-udpbuf-ms".into(),
+            "20".into(),
+            "-rtt-auto".into(),
+            "1".into(),
+        ]);
+        assert_eq!(
+            (t.queue_ms, t.lowat_ms, t.udpbuf_ms, t.rtt_auto, t.wait_set),
+            (
+                Duration::from_millis(25),
+                Duration::from_millis(4),
+                Duration::from_millis(20),
+                true,
+                false
+            )
+        );
         assert!(parse(&["-wait".into(), "50ms".into()]).wait_set);
         // defaults = the reference recipe (everything but -rate-total, which is specific to a line)
         let d = parse(&[]);
-        assert_eq!((d.intake, d.queue_ms, d.lowat_ms, d.rtt_auto, d.redial, d.lossless, d.lane_rest, d.epoch, d.weight), (Duration::from_millis(5), Duration::from_millis(25), Duration::from_millis(4), true, true, true, true, true, 16));
+        assert_eq!(
+            (
+                d.intake,
+                d.queue_ms,
+                d.lowat_ms,
+                d.rtt_auto,
+                d.redial,
+                d.lossless,
+                d.lane_rest,
+                d.epoch,
+                d.weight
+            ),
+            (
+                Duration::from_millis(5),
+                Duration::from_millis(25),
+                Duration::from_millis(4),
+                true,
+                true,
+                true,
+                true,
+                true,
+                16
+            )
+        );
         assert_eq!((d.rate, d.pacing, d.rate_auto), (0, 0, None));
-        assert_eq!((d.lanes, d.fast, d.hedge, d.batch, d.lowat), (4, 150, true, 32, 65536));
+        assert_eq!(
+            (d.lanes, d.fast, d.hedge, d.batch, d.lowat),
+            (4, 150, true, 32, 65536)
+        );
         // every adaptive piece can be switched off again
-        let o = parse(&["-intake-delay".into(), "0".into(), "-queue-ms".into(), "0".into(), "-lowat-ms".into(), "0".into(), "-rtt-auto".into(), "0".into(), "-lane-redial".into(), "0".into(), "-lossless".into(), "0".into(), "-lane-rest".into(), "0".into(), "-lane-weight".into(), "0".into()]);
-        assert_eq!((o.intake, o.queue_ms, o.lowat_ms, o.rtt_auto, o.redial, o.lossless, o.lane_rest, o.epoch, o.weight), (Duration::ZERO, Duration::ZERO, Duration::ZERO, false, false, false, false, true, 0));
+        let o = parse(&[
+            "-intake-delay".into(),
+            "0".into(),
+            "-queue-ms".into(),
+            "0".into(),
+            "-lowat-ms".into(),
+            "0".into(),
+            "-rtt-auto".into(),
+            "0".into(),
+            "-lane-redial".into(),
+            "0".into(),
+            "-lossless".into(),
+            "0".into(),
+            "-lane-rest".into(),
+            "0".into(),
+            "-lane-weight".into(),
+            "0".into(),
+        ]);
+        assert_eq!(
+            (
+                o.intake,
+                o.queue_ms,
+                o.lowat_ms,
+                o.rtt_auto,
+                o.redial,
+                o.lossless,
+                o.lane_rest,
+                o.epoch,
+                o.weight
+            ),
+            (
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                false,
+                false,
+                false,
+                false,
+                true,
+                0
+            )
+        );
     }
 }

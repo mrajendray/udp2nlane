@@ -27,7 +27,12 @@ fn hmac256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 /// SipHash-2-4 (Aumasson, Bernstein): a 64-bit keyed tag; the datagram header is authenticated with it (the payload is WireGuard ciphertext under its own AEAD)
 pub fn siphash24(k0: u64, k1: u64, data: &[u8]) -> u64 {
-    let (mut v0, mut v1, mut v2, mut v3) = (0x736f6d6570736575u64 ^ k0, 0x646f72616e646f6du64 ^ k1, 0x6c7967656e657261u64 ^ k0, 0x7465646279746573u64 ^ k1);
+    let (mut v0, mut v1, mut v2, mut v3) = (
+        0x736f6d6570736575u64 ^ k0,
+        0x646f72616e646f6du64 ^ k1,
+        0x6c7967656e657261u64 ^ k0,
+        0x7465646279746573u64 ^ k1,
+    );
     macro_rules! round {
         () => {
             v0 = v0.wrapping_add(v1);
@@ -91,15 +96,30 @@ fn x25519_shared(sk: &[u8; 32], peer: &[u8; 32]) -> Option<[u8; 32]> {
 }
 
 /// the lane's tag key (two SipHash words) from the ephemeral shared secret and the whole exchange
-fn lane_key(shared: &[u8; 32], token: u64, challenge: &[u8; 32], cpk: &[u8; 32], spk: &[u8; 32]) -> (u64, u64) {
-    let k = hmac256(shared, &[b"u2nl-tag-v1", &token.to_le_bytes(), challenge, cpk, spk]);
-    (u64::from_le_bytes(k[..8].try_into().unwrap()), u64::from_le_bytes(k[8..16].try_into().unwrap()))
+fn lane_key(
+    shared: &[u8; 32],
+    token: u64,
+    challenge: &[u8; 32],
+    cpk: &[u8; 32],
+    spk: &[u8; 32],
+) -> (u64, u64) {
+    let k = hmac256(
+        shared,
+        &[b"u2nl-tag-v1", &token.to_le_bytes(), challenge, cpk, spk],
+    );
+    (
+        u64::from_le_bytes(k[..8].try_into().unwrap()),
+        u64::from_le_bytes(k[8..16].try_into().unwrap()),
+    )
 }
 
 /// the stateless challenge (the cookie): bound to the source address and a 10 s slot, recomputed at AUTH instead of stored at HELLO. SipHash-2-4 under a 128-bit process secret
 /// (a PRF for short inputs, ~0.2 us for the 32 bytes against ~1.2 us for HMAC-SHA256: a flood of AUTH guesses must stay cheap to drop); four 64-bit words, the first two are the cookie.
 fn cookie_words(secret: &[u8; 32], from: &SocketAddr, slot: u64, words: usize) -> [u8; 32] {
-    let (k0, k1) = (u64::from_le_bytes(secret[..8].try_into().unwrap()), u64::from_le_bytes(secret[8..16].try_into().unwrap()));
+    let (k0, k1) = (
+        u64::from_le_bytes(secret[..8].try_into().unwrap()),
+        u64::from_le_bytes(secret[8..16].try_into().unwrap()),
+    );
     let mut m = [0u8; 28];
     let n = match from.ip() {
         IpAddr::V4(v) => {
@@ -140,9 +160,11 @@ fn cookie_ok(secret: &[u8; 32], from: &SocketAddr, slot: u64, cookie: &[u8]) -> 
 }
 
 fn slot_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() / 10).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 10)
+        .unwrap_or(0)
 }
-
 
 pub const T_HELLO: u8 = 1;
 pub const T_CHAL: u8 = 2;
@@ -227,28 +249,31 @@ pub struct UState {
     pub acked: AtomicU64, // datagrams the peer confirmed (judged 3 behind its largest ack)
     pub lost: AtomicU64,  // datagrams that were not in the peer's window when judged
     pub srtt_us_pub: AtomicU32,
-    inflight: Mutex<InFl>,        // step 3 (a): frames of the datagrams that are not yet judged, until the ack frees them
+    inflight: Mutex<InFl>, // step 3 (a): frames of the datagrams that are not yet judged, until the ack frees them
     k0: u64, // lane tag key (SipHash-2-4), from the ephemeral X25519 exchange of the handshake
     k1: u64,
     tx_dir: u8, // 0 = client -> server, 1 = server -> client: the direction is part of every tag (no reflection)
-    pub inflight_n: AtomicU32,    // datagrams in the store (gauge)
+    pub inflight_n: AtomicU32, // datagrams in the store (gauge)
     pub inflight_evicted: AtomicU64, // datagrams pushed out of a full store (never judged)
-    pub retx_frames: AtomicU64,   // frames retransmitted after a loss judgement
+    pub retx_frames: AtomicU64, // frames retransmitted after a loss judgement
     pub retx_bytes: AtomicU64,
-    pub retx_aged: AtomicU64,     // lost frames not retransmitted: older than wait_ns / 2
-    pub retx_giveup: AtomicU64,   // lost frames not retransmitted: two attempts used
-    pub retx_capped: AtomicU64,   // lost frames not retransmitted: the 10 % storm bound of this lane
-    pub retx_hedged: AtomicU64,   // lost fast-path frames not retransmitted: -hedge 1 sent a twin
+    pub retx_aged: AtomicU64, // lost frames not retransmitted: older than wait_ns / 2
+    pub retx_giveup: AtomicU64, // lost frames not retransmitted: two attempts used
+    pub retx_capped: AtomicU64, // lost frames not retransmitted: the 10 % storm bound of this lane
+    pub retx_hedged: AtomicU64, // lost fast-path frames not retransmitted: -hedge 1 sent a twin
     pub retx_spurious_judged: AtomicU64, // datagrams judged lost whose ORIGINAL was acked afterwards (the retransmit was spurious): counted from the ack window
     pub spur_bytes: AtomicU64,
     lostpn: Mutex<VecDeque<(u32, u32)>>, // (pn, frame bytes) of datagrams judged lost, until their pn shows up acked (spurious) or leaves the ack window
-    pub ack_rx: AtomicU64,        // acks that advanced the largest pn
+    pub ack_rx: AtomicU64,               // acks that advanced the largest pn
     pub ack_jump: [AtomicU64; 5], // by how many pn they advanced: <= 8, <= 16, <= 32, <= 64, > 64
     pub pto_count: AtomicU32,     // probe timeouts fired since the last ack that advanced
     pub pto_total: AtomicU64,
-    pub handed_over: AtomicU64,   // frames of a dead connection's store given to the other lanes
+    pub handed_over: AtomicU64, // frames of a dead connection's store given to the other lanes
     pub slid: AtomicU64, // frames whose datagram slid out of the ack window unjudged (not repaired)
-    cap_t0: AtomicI64, cap_wb0: AtomicU64, cap_prev: AtomicU64, cap_retx: AtomicU64, // storm bound window (1 s)
+    cap_t0: AtomicI64,
+    cap_wb0: AtomicU64,
+    cap_prev: AtomicU64,
+    cap_retx: AtomicU64, // storm bound window (1 s)
 }
 
 /// the inflight store: datagram (pn, number of frames) in send order, and the frames of all of them flat in the same order (one allocation-free push per frame)
@@ -298,9 +323,23 @@ impl UState {
     /// a new connection of the same lane starts its counters where the previous one ended: the lane's counters stay monotonic across re-dials (Prometheus counters, lab deltas)
     pub fn inherit(&self, p: &UState) {
         for (a, b) in [
-            (&self.dg_tx, &p.dg_tx), (&self.dg_rx, &p.dg_rx), (&self.acks_tx, &p.acks_tx), (&self.acked, &p.acked), (&self.lost, &p.lost), (&self.inflight_evicted, &p.inflight_evicted),
-            (&self.retx_frames, &p.retx_frames), (&self.retx_bytes, &p.retx_bytes), (&self.retx_aged, &p.retx_aged), (&self.retx_giveup, &p.retx_giveup), (&self.retx_capped, &p.retx_capped),
-            (&self.retx_hedged, &p.retx_hedged), (&self.retx_spurious_judged, &p.retx_spurious_judged), (&self.spur_bytes, &p.spur_bytes), (&self.slid, &p.slid), (&self.ack_rx, &p.ack_rx), (&self.pto_total, &p.pto_total),
+            (&self.dg_tx, &p.dg_tx),
+            (&self.dg_rx, &p.dg_rx),
+            (&self.acks_tx, &p.acks_tx),
+            (&self.acked, &p.acked),
+            (&self.lost, &p.lost),
+            (&self.inflight_evicted, &p.inflight_evicted),
+            (&self.retx_frames, &p.retx_frames),
+            (&self.retx_bytes, &p.retx_bytes),
+            (&self.retx_aged, &p.retx_aged),
+            (&self.retx_giveup, &p.retx_giveup),
+            (&self.retx_capped, &p.retx_capped),
+            (&self.retx_hedged, &p.retx_hedged),
+            (&self.retx_spurious_judged, &p.retx_spurious_judged),
+            (&self.spur_bytes, &p.spur_bytes),
+            (&self.slid, &p.slid),
+            (&self.ack_rx, &p.ack_rx),
+            (&self.pto_total, &p.pto_total),
             (&self.handed_over, &p.handed_over),
         ] {
             a.store(b.load(Relaxed), Relaxed);
@@ -340,7 +379,17 @@ impl UState {
             have_ack: AtomicBool::new(false),
             acked_largest: AtomicU32::new(0),
             scanned: AtomicU32::new(0),
-            rx: Mutex::new(Rx { any: false, largest: 0, win: [0; 4], largest_ns: 0, pending: false, first_ns: 0, count: 0, force: false, fast: 0 }),
+            rx: Mutex::new(Rx {
+                any: false,
+                largest: 0,
+                win: [0; 4],
+                largest_ns: 0,
+                pending: false,
+                first_ns: 0,
+                count: 0,
+                force: false,
+                fast: 0,
+            }),
             ack_now: Notify::new(),
             last_rx_ns: AtomicI64::new(now),
             last_ack_ns: AtomicI64::new(now),
@@ -352,9 +401,37 @@ impl UState {
             acked: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             srtt_us_pub: AtomicU32::new(0),
-            inflight: Mutex::new(InFl { ents: VecDeque::with_capacity(RING), frames: VecDeque::with_capacity(RING), tmp_e: Vec::new(), tmp_f: Vec::new() }),
-            retx_frames: AtomicU64::new(0), retx_bytes: AtomicU64::new(0), retx_aged: AtomicU64::new(0), retx_giveup: AtomicU64::new(0), retx_capped: AtomicU64::new(0), retx_hedged: AtomicU64::new(0), retx_spurious_judged: AtomicU64::new(0), spur_bytes: AtomicU64::new(0), lostpn: Mutex::new(VecDeque::new()), slid: AtomicU64::new(0), pto_count: AtomicU32::new(0), pto_total: AtomicU64::new(0), handed_over: AtomicU64::new(0), ack_rx: AtomicU64::new(0), ack_jump: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-            cap_t0: AtomicI64::new(0), cap_wb0: AtomicU64::new(0), cap_prev: AtomicU64::new(0), cap_retx: AtomicU64::new(0),
+            inflight: Mutex::new(InFl {
+                ents: VecDeque::with_capacity(RING),
+                frames: VecDeque::with_capacity(RING),
+                tmp_e: Vec::new(),
+                tmp_f: Vec::new(),
+            }),
+            retx_frames: AtomicU64::new(0),
+            retx_bytes: AtomicU64::new(0),
+            retx_aged: AtomicU64::new(0),
+            retx_giveup: AtomicU64::new(0),
+            retx_capped: AtomicU64::new(0),
+            retx_hedged: AtomicU64::new(0),
+            retx_spurious_judged: AtomicU64::new(0),
+            spur_bytes: AtomicU64::new(0),
+            lostpn: Mutex::new(VecDeque::new()),
+            slid: AtomicU64::new(0),
+            pto_count: AtomicU32::new(0),
+            pto_total: AtomicU64::new(0),
+            handed_over: AtomicU64::new(0),
+            ack_rx: AtomicU64::new(0),
+            ack_jump: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            cap_t0: AtomicI64::new(0),
+            cap_wb0: AtomicU64::new(0),
+            cap_prev: AtomicU64::new(0),
+            cap_retx: AtomicU64::new(0),
             k0: 0,
             k1: 0,
             tx_dir: 0,
@@ -414,7 +491,11 @@ impl UState {
             return (false, false, i64::MAX);
         }
         let left = ACK_DELAY_NS - (now - r.first_ns);
-        (r.count >= ACK_EVERY || r.force || left <= 0, true, left.max(0))
+        (
+            r.count >= ACK_EVERY || r.force || left <= 0,
+            true,
+            left.max(0),
+        )
     }
 
     fn take_ack(&self, now: i64) -> Option<[u8; ACKB]> {
@@ -427,7 +508,9 @@ impl UState {
         r.force = false;
         let mut b = [0u8; ACKB];
         b[..4].copy_from_slice(&r.largest.to_le_bytes());
-        b[4..8].copy_from_slice(&(((now - r.largest_ns) / 1000).clamp(0, u32::MAX as i64) as u32).to_le_bytes());
+        b[4..8].copy_from_slice(
+            &(((now - r.largest_ns) / 1000).clamp(0, u32::MAX as i64) as u32).to_le_bytes(),
+        );
         for k in 0..4 {
             b[8 + 8 * k..16 + 8 * k].copy_from_slice(&r.win[k].to_le_bytes());
         }
@@ -448,7 +531,18 @@ impl UState {
         if !first {
             let j = largest.wrapping_sub(self.acked_largest.load(Relaxed));
             self.ack_rx.fetch_add(1, Relaxed);
-            self.ack_jump[if j <= 8 { 0 } else if j <= 16 { 1 } else if j <= 32 { 2 } else if j <= 64 { 3 } else { 4 }].fetch_add(1, Relaxed);
+            self.ack_jump[if j <= 8 {
+                0
+            } else if j <= 16 {
+                1
+            } else if j <= 32 {
+                2
+            } else if j <= 64 {
+                3
+            } else {
+                4
+            }]
+            .fetch_add(1, Relaxed);
         }
         self.acked_largest.store(largest, Relaxed);
         self.pto_count.store(0, Relaxed);
@@ -461,7 +555,11 @@ impl UState {
             l.rtt_raw.store(rtt, Relaxed);
             l.probe_min.fetch_min(rtt, Relaxed);
             let old = self.srtt_us.load(Relaxed);
-            let srtt = if old == 0 { rtt } else { old - old / 8 + rtt / 8 };
+            let srtt = if old == 0 {
+                rtt
+            } else {
+                old - old / 8 + rtt / 8
+            };
             self.srtt_us.store(srtt, Relaxed);
             self.srtt_us_pub.store(srtt, Relaxed);
             l.rtt_us.store(srtt, Relaxed);
@@ -485,14 +583,21 @@ impl UState {
         self.acked.fetch_add(ok, Relaxed);
         self.lost.fetch_add(bad, Relaxed);
         // step 3 (b): judge the store against this ack: acked entries free their buffers, lost ones go to repair()
-        let latest_rtt_us = if sent > 0 { ((now - sent) / 1000 - delay_us).max(1) as i64 } else { 0 };
+        let latest_rtt_us = if sent > 0 {
+            ((now - sent) / 1000 - delay_us).max(1)
+        } else {
+            0
+        };
         let thr_ns = (self.srtt_us.load(Relaxed) as i64).max(latest_rtt_us) * 1000 * 9 / 8;
         let (freed, lost) = self.sweep(largest, &win, sent, thr_ns);
         if !freed.is_empty() {
-            l.d_back.fetch_add(freed.iter().map(|f| f.len() as u64).sum::<u64>(), Relaxed);
+            l.d_back
+                .fetch_add(freed.iter().map(|f| f.len() as u64).sum::<u64>(), Relaxed);
         }
         if !lost.is_empty() {
-            l.d_bretx.fetch_add(lost.iter().map(|f| f.0.len() as u64).sum::<u64>(), Relaxed); // lost bytes = the 'retransmitted share' of a TCP lane
+            l.d_bretx
+                .fetch_add(lost.iter().map(|f| f.0.len() as u64).sum::<u64>(), Relaxed);
+            // lost bytes = the 'retransmitted share' of a TCP lane
         }
         if !freed.is_empty() {
             let mut pool = l.fpool.lock().unwrap();
@@ -539,7 +644,11 @@ impl UState {
         let g = self.inflight.lock().unwrap();
         let e = g.ents.front()?;
         let srtt = self.srtt_us.load(Relaxed) as i64 * 1000;
-        let base = if srtt == 0 { 100_000_000 } else { srtt * 2 + 5_000_000 };
+        let base = if srtt == 0 {
+            100_000_000
+        } else {
+            srtt * 2 + 5_000_000
+        };
         let pto = (base << self.pto_count.load(Relaxed).min(4)).max(10_000_000);
         Some(e.sent_ns + pto - now)
     }
@@ -568,7 +677,8 @@ impl UState {
         }
         self.pto_count.fetch_add(1, Relaxed);
         self.pto_total.fetch_add(1, Relaxed);
-        l.d_bretx.fetch_add(lost.iter().map(|f| f.0.len() as u64).sum::<u64>(), Relaxed);
+        l.d_bretx
+            .fetch_add(lost.iter().map(|f| f.0.len() as u64).sum::<u64>(), Relaxed);
         self.repair(s, l, lost, now);
     }
 
@@ -591,7 +701,13 @@ impl UState {
     }
 
     /// judge the stored datagrams with pn <= largest against the ack; returns (frames of acked datagrams, (frame, datagram send time) of lost ones). Entries still in doubt stay in the store.
-    fn sweep(&self, largest: u32, win: &Win, largest_sent: i64, thr_ns: i64) -> (Vec<Vec<u8>>, Vec<(Vec<u8>, i64)>) {
+    fn sweep(
+        &self,
+        largest: u32,
+        win: &Win,
+        largest_sent: i64,
+        thr_ns: i64,
+    ) -> (Vec<Vec<u8>>, Vec<(Vec<u8>, i64)>) {
         let mut g = self.inflight.lock().unwrap();
         let mut tmp_e = std::mem::take(&mut g.tmp_e);
         let mut tmp_f = std::mem::take(&mut g.tmp_f);
@@ -615,7 +731,8 @@ impl UState {
         let mut it = tmp_f.drain(..);
         for e in tmp_e.iter() {
             let dd = largest.wrapping_sub(e.pn);
-            let v = judge_one(dd, win_bit(win, dd), e.sent_ns, largest_sent, thr_ns).unwrap_or(Verdict::Keep);
+            let v = judge_one(dd, win_bit(win, dd), e.sent_ns, largest_sent, thr_ns)
+                .unwrap_or(Verdict::Keep);
             let mut eb = 0u32;
             for _ in 0..e.n {
                 let Some(f) = it.next() else { break };
@@ -668,7 +785,8 @@ impl UState {
         // storm bound (G): retransmit bytes per lane-second <= 10 % of what the lane sent in the previous second (at least 30 kB)
         if now - self.cap_t0.load(Relaxed) >= 1_000_000_000 {
             let wb = l.wb.load(Relaxed);
-            self.cap_prev.store(wb.saturating_sub(self.cap_wb0.load(Relaxed)), Relaxed);
+            self.cap_prev
+                .store(wb.saturating_sub(self.cap_wb0.load(Relaxed)), Relaxed);
             self.cap_wb0.store(wb, Relaxed);
             self.cap_t0.store(now, Relaxed);
             self.cap_retx.store(0, Relaxed);
@@ -704,7 +822,8 @@ impl UState {
                 if !fast {
                     gave_up.push(seq);
                 }
-            } else if s.cfg.retx_cap > 0 && self.cap_retx.load(Relaxed) + fr.len() as u64 > allowed {
+            } else if s.cfg.retx_cap > 0 && self.cap_retx.load(Relaxed) + fr.len() as u64 > allowed
+            {
                 self.retx_capped.fetch_add(1, Relaxed);
                 if !fast {
                     gave_up.push(seq);
@@ -756,7 +875,13 @@ impl USock {
 
 /// send the datagrams that sit back to back in `big` (their lengths in `sizes`) with one sendmmsg; with `gso`, runs of equal size go out as one message with UDP_SEGMENT (the kernel
 /// cuts it into exactly our datagrams again). Returns how many datagrams were accepted.
-fn send_batch(fd: i32, peer: Option<SocketAddr>, big: &[u8], sizes: &[usize], gso: bool) -> std::io::Result<usize> {
+fn send_batch(
+    fd: i32,
+    peer: Option<SocketAddr>,
+    big: &[u8],
+    sizes: &[usize],
+    gso: bool,
+) -> std::io::Result<usize> {
     const SOL_UDP: i32 = 17;
     const UDP_SEGMENT: i32 = 103;
     let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -769,13 +894,20 @@ fn send_batch(fd: i32, peer: Option<SocketAddr>, big: &[u8], sizes: &[usize], gs
                 sa.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
                 named = true;
             }
-            SocketAddr::V6(_) => return Err(std::io::Error::other("ipv6 peers are not supported by the step-2 batch path")),
+            SocketAddr::V6(_) => {
+                return Err(std::io::Error::other(
+                    "ipv6 peers are not supported by the step-2 batch path",
+                ))
+            }
         }
     }
     let mut iov: Vec<libc::iovec> = Vec::with_capacity(sizes.len());
     let mut off = 0usize;
     for &sz in sizes {
-        iov.push(libc::iovec { iov_base: big[off..].as_ptr() as *mut libc::c_void, iov_len: sz });
+        iov.push(libc::iovec {
+            iov_base: big[off..].as_ptr() as *mut libc::c_void,
+            iov_len: sz,
+        });
         off += sz;
     }
     // runs: (first, count)
@@ -784,7 +916,11 @@ fn send_batch(fd: i32, peer: Option<SocketAddr>, big: &[u8], sizes: &[usize], gs
     while i < sizes.len() {
         let mut j = i + 1;
         if gso {
-            while j < sizes.len() && sizes[j] == sizes[i] && j - i < 64 && (j - i + 1) * sizes[i] <= 60_000 {
+            while j < sizes.len()
+                && sizes[j] == sizes[i]
+                && j - i < 64
+                && (j - i + 1) * sizes[i] <= 60_000
+            {
                 j += 1;
             }
         }
@@ -793,7 +929,11 @@ fn send_batch(fd: i32, peer: Option<SocketAddr>, big: &[u8], sizes: &[usize], gs
     }
     let space = unsafe { libc::CMSG_SPACE(2) } as usize;
     let words = space / 8 + 1;
-    let mut ctrl: Vec<u64> = if gso { vec![0u64; words * runs.len()] } else { Vec::new() };
+    let mut ctrl: Vec<u64> = if gso {
+        vec![0u64; words * runs.len()]
+    } else {
+        Vec::new()
+    };
     let mut msgs: Vec<libc::mmsghdr> = Vec::with_capacity(runs.len());
     for (k, &(first, count)) in runs.iter().enumerate() {
         let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -814,9 +954,19 @@ fn send_batch(fd: i32, peer: Option<SocketAddr>, big: &[u8], sizes: &[usize], gs
                 *(libc::CMSG_DATA(cm) as *mut u16) = sizes[first] as u16;
             }
         }
-        msgs.push(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
+        msgs.push(libc::mmsghdr {
+            msg_hdr: h,
+            msg_len: 0,
+        });
     }
-    let r = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), msgs.len() as _, libc::MSG_DONTWAIT as _) };
+    let r = unsafe {
+        libc::sendmmsg(
+            fd,
+            msgs.as_mut_ptr(),
+            msgs.len() as _,
+            libc::MSG_DONTWAIT as _,
+        )
+    };
     if r < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -900,7 +1050,11 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             if pending {
                 wait = wait.min(Duration::from_nanos(left.max(100_000) as u64));
             }
-            wait = wait.min(KEEPALIVE.saturating_sub(last_tx.elapsed()).max(Duration::from_millis(1)));
+            wait = wait.min(
+                KEEPALIVE
+                    .saturating_sub(last_tx.elapsed())
+                    .max(Duration::from_millis(1)),
+            );
             if let Some(d) = u.pto_due(now) {
                 wait = wait.min(Duration::from_nanos(d.max(1_000_000) as u64));
             }
@@ -914,7 +1068,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         };
         let now = now_ns();
         // death: ack-eliciting datagrams went out and nothing was acknowledged for 2 s, or nothing at all arrived for 20 s
-        if (u.eliciting_out.load(Relaxed) > 0 && now - u.last_ack_ns.load(Relaxed) > DEAD_NO_ACK_NS) || now - u.last_rx_ns.load(Relaxed) > DEAD_SILENCE_NS {
+        if (u.eliciting_out.load(Relaxed) > 0 && now - u.last_ack_ns.load(Relaxed) > DEAD_NO_ACK_NS)
+            || now - u.last_rx_ns.load(Relaxed) > DEAD_SILENCE_NS
+        {
             if let Some(f) = first {
                 let _ = l.ntx.send(f); // back into the lane queue: requeue moves it to the other lanes with the rest
             }
@@ -922,7 +1078,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         }
         let Some(first) = first else {
             // a timer: an ack that is due, or a keepalive
-            if u.pto_due(now).map_or(false, |d| d <= 0) {
+            if u.pto_due(now).is_some_and(|d| d <= 0) {
                 u.pto_fire(&s, &l, now);
             }
             if u.ack_state(now).0 {
@@ -963,7 +1119,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             while nrx.try_recv().is_ok() {
                 n += 1;
             }
-            let _ = l.qlen.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+            let _ = l
+                .qlen
+                .try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
             l.room.notify_waiters();
             continue;
         }
@@ -977,7 +1135,11 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         if !gmax.is_zero() {
             // adaptive: aim at about 7 datagrams per batch; at a high rate the wait vanishes (7 / 150 kpps = 47 us), at a low one the cap applies
             // off above GATHER_OFF_PPS per lane: x86 at 26 kpps per lane the gain was 3 % of tool CPU (under the 5 % bar), at the router's ~10 kpps per lane 8 %
-            gather = if lane_pps == 0 || lane_pps > GATHER_OFF_PPS { Duration::ZERO } else { gmax.min(Duration::from_nanos(7_000_000_000 / lane_pps)) };
+            gather = if lane_pps == 0 || lane_pps > GATHER_OFF_PPS {
+                Duration::ZERO
+            } else {
+                gmax.min(Duration::from_nanos(7_000_000_000 / lane_pps))
+            };
         }
         let mut next = Some(first);
         while sizes.len() < BATCH {
@@ -990,7 +1152,11 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                         f
                     } else if let Ok(f) = nrx.try_recv() {
                         f
-                    } else if !gather.is_zero() && sizes.len() < 8 && last_batch.elapsed() < gather * 2 + Duration::from_micros(500) && t_batch.elapsed() < gather {
+                    } else if !gather.is_zero()
+                        && sizes.len() < 8
+                        && last_batch.elapsed() < gather * 2 + Duration::from_micros(500)
+                        && t_batch.elapsed() < gather
+                    {
                         // traffic is flowing but thin: wait a little (at most `gather` after the first frame) so the sendmmsg carries more than one datagram
                         let dl = tokio::time::Instant::from_std(t_batch + gather);
                         let got = tokio::select! {
@@ -1011,17 +1177,20 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             if DHDR + TAGL + f0.len() > MTU {
                 // cannot ever fit (the lane MTU is below the frame): count and drop
                 s.oversize.fetch_add(1, Relaxed);
-                let _ = l.qlen.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+                let _ = l
+                    .qlen
+                    .try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
                 continue;
             }
             let start = big.len();
             let pn = u.pn_tx.fetch_add(1, Relaxed);
-            let with_ack = if sizes.is_empty() && ack_pending && DHDR + ACKB + TAGL + f0.len() <= MTU {
-                ack_pending = false;
-                u.take_ack(now)
-            } else {
-                None
-            };
+            let with_ack =
+                if sizes.is_empty() && ack_pending && DHDR + ACKB + TAGL + f0.len() <= MTU {
+                    ack_pending = false;
+                    u.take_ack(now)
+                } else {
+                    None
+                };
             header_into(&mut big, u.token, pn, with_ack.is_some() as u8);
             if let Some(a) = with_ack {
                 big.extend_from_slice(&a);
@@ -1046,7 +1215,11 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 done.push(f);
             }
             u.sent_ns[pn as usize % RING].store(now, Relaxed);
-            dgs.push(Ent { pn, n: (done.len() - nb) as u16, sent_ns: now });
+            dgs.push(Ent {
+                pn,
+                n: (done.len() - nb) as u16,
+                sent_ns: now,
+            });
             sizes.push(big.len() - start);
         }
         let data_dgs = sizes.len();
@@ -1105,7 +1278,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         let fd = tx.sock.as_raw_fd();
         let (mut sent, mut off) = (0usize, 0usize);
         while sent < sizes.len() {
-            let r = tx.sock.try_io(Interest::WRITABLE, || send_batch(fd, tx.peer, &big[off..], &sizes[sent..], gso));
+            let r = tx.sock.try_io(Interest::WRITABLE, || {
+                send_batch(fd, tx.peer, &big[off..], &sizes[sent..], gso)
+            });
             match r {
                 Ok(k) if k > 0 => {
                     off += sizes[sent..sent + k].iter().sum::<usize>();
@@ -1117,7 +1292,16 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                         break;
                     }
                 }
-                Err(e) if gso && matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)) => {
+                Err(e)
+                    if gso
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(libc::EIO)
+                                | Some(libc::EOPNOTSUPP)
+                                | Some(libc::EINVAL)
+                                | Some(libc::ENOPROTOOPT)
+                        ) =>
+                {
                     gso = false; // retry the same datagrams without GSO
                 }
                 Err(_) => break,
@@ -1136,23 +1320,33 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
 
 /// the client's receive loop of one lane: recvmmsg batches
 async fn client_reader(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, sock: Arc<UdpSocket>) {
-    let mut rb = RecvBatch::with_gro(BATCH, if s.cfg.lane_gro { Some(sock.as_raw_fd()) } else { None });
+    let mut rb = RecvBatch::with_gro(
+        BATCH,
+        if s.cfg.lane_gro {
+            Some(sock.as_raw_fd())
+        } else {
+            None
+        },
+    );
     loop {
         match read_batch(&sock, &mut rb).await {
             Ok(n) => {
                 for i in 0..n {
-                  for d in rb.segs(i) {
-                    if d.is_empty() {
-                        continue;
-                    }
-                    if d[0] == T_DATA {
-                        if !on_data(&s, &l, &u, d).await {
+                    for d in rb.segs(i) {
+                        if d.is_empty() {
+                            continue;
+                        }
+                        if d[0] == T_DATA {
+                            if !on_data(&s, &l, &u, d).await {
+                                return;
+                            }
+                        } else if d[0] == T_RESET
+                            && d.len() >= 9
+                            && u64::from_le_bytes(d[1..9].try_into().unwrap()) == u.token
+                        {
                             return;
                         }
-                    } else if d[0] == T_RESET && d.len() >= 9 && u64::from_le_bytes(d[1..9].try_into().unwrap()) == u.token {
-                        return;
                     }
-                  }
                 }
             }
             Err(_) => sleep(Duration::from_millis(5)).await, // e.g. ICMP port unreachable on a connected socket: the dead-lane rules decide
@@ -1161,7 +1355,14 @@ async fn client_reader(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, sock: Arc<
 }
 
 /// run one UDP lane connection until it ends (the counterpart of run_lane)
-pub async fn run(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>, lport: u64, rd: Option<Arc<UdpSocket>>) {
+pub async fn run(
+    s: Arc<Session>,
+    l: Arc<Lane>,
+    u: Arc<UState>,
+    tx: Arc<USock>,
+    lport: u64,
+    rd: Option<Arc<UdpSocket>>,
+) {
     l.kick.notify_waiters(); // end a previous connection of this lane
     let my = l.gen.fetch_add(1, Relaxed) + 1;
     s.requeue(&l).await;
@@ -1191,8 +1392,16 @@ pub async fn run(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>, 
 /// one UDP connection of a client lane: handshake over datagrams, then run. Err = it never got to run.
 /// one probe of the UDP transport (the auto fallback's way back): HELLO, wait for the server's CHAL; nothing is authenticated, no lane is taken over
 pub async fn probe(cfg: &Cfg) -> std::io::Result<()> {
-    let addr = lookup_host(&cfg.connect_udp).await?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))?;
-    let sock = UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    let addr = lookup_host(&cfg.connect_udp)
+        .await?
+        .next()
+        .ok_or_else(|| std::io::Error::other("cannot resolve"))?;
+    let sock = UdpSocket::bind(if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })
+    .await?;
     sock.connect(addr).await?;
     let mut buf = vec![0u8; 2048];
     let mut hello = vec![0u8; 40];
@@ -1206,12 +1415,27 @@ pub async fn probe(cfg: &Cfg) -> std::io::Result<()> {
             }
         }
     }
-    Err(std::io::Error::other("no answer to HELLO (udp blocked, or not a udp2nlane server)"))
+    Err(std::io::Error::other(
+        "no answer to HELLO (udp blocked, or not a udp2nlane server)",
+    ))
 }
 
-pub async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &[u8; 8]) -> std::io::Result<()> {
-    let addr = lookup_host(&cfg.connect_udp).await?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))?;
-    let sock = UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+pub async fn client_lane_once(
+    cfg: &Cfg,
+    s: &Arc<Session>,
+    l: &Arc<Lane>,
+    sid: &[u8; 8],
+) -> std::io::Result<()> {
+    let addr = lookup_host(&cfg.connect_udp)
+        .await?
+        .next()
+        .ok_or_else(|| std::io::Error::other("cannot resolve"))?;
+    let sock = UdpSocket::bind(if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })
+    .await?;
     sock.connect(addr).await?;
     let lport = sock.local_addr().map(|a| a.port() as u64).unwrap_or(0);
     set_udp_bufs(&sock, cfg.udpbuf.max(4 << 20));
@@ -1233,7 +1457,9 @@ pub async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &
         }
     }
     if !got {
-        return Err(std::io::Error::other("no answer to HELLO (udp blocked, or not a udp2nlane server)"));
+        return Err(std::io::Error::other(
+            "no answer to HELLO (udp blocked, or not a udp2nlane server)",
+        ));
     }
     let n_lanes = s.lanes.len();
     let mut csk = [0u8; 32];
@@ -1267,7 +1493,9 @@ pub async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &
     let mut ext = [0u8; 64];
     ext[..32].copy_from_slice(&cpk);
     ext[32..].copy_from_slice(&spk);
-    let epoch = client_check_ack(cfg, &ack, &challenge, &cnonce, &pk, sid, l.idx, n_lanes, &ext)?;
+    let epoch = client_check_ack(
+        cfg, &ack, &challenge, &cnonce, &pk, sid, l.idx, n_lanes, &ext,
+    )?;
     let Some(shared) = x25519_shared(&csk, &spk) else {
         return Err(std::io::Error::other("bad ephemeral key"));
     };
@@ -1282,7 +1510,18 @@ pub async fn client_lane_once(cfg: &Cfg, s: &Arc<Session>, l: &Arc<Lane>, sid: &
         u.inherit(&p);
     }
     let u = Arc::new(u);
-    run(s.clone(), l.clone(), u, Arc::new(USock { sock: sock.clone(), peer: None }), lport, Some(sock)).await;
+    run(
+        s.clone(),
+        l.clone(),
+        u,
+        Arc::new(USock {
+            sock: sock.clone(),
+            peer: None,
+        }),
+        lport,
+        Some(sock),
+    )
+    .await;
     Ok(())
 }
 
@@ -1301,7 +1540,13 @@ struct Table {
 }
 
 /// the server's UDP lane port: handshakes, then data datagrams routed by lane token
-pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>, relay: Option<Arc<Relay>>, fwd: SocketAddr) {
+pub async fn serve(
+    sock: Arc<UdpSocket>,
+    cfg: Cfg,
+    sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 8], Arc<Session>>>>,
+    relay: Option<Arc<Relay>>,
+    fwd: SocketAddr,
+) {
     let Some(sk) = cfg.ident.clone() else {
         return;
     };
@@ -1309,7 +1554,14 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
     let mut secret = [0u8; 32]; // the cookie key of this process: a HELLO allocates nothing
     getrandom::getrandom(&mut secret).unwrap();
     let limit: Mutex<HashMap<std::net::IpAddr, (Instant, u32)>> = Mutex::new(HashMap::new());
-    let mut rb = RecvBatch::with_gro(BATCH, if cfg.lane_gro { Some(sock.as_raw_fd()) } else { None });
+    let mut rb = RecvBatch::with_gro(
+        BATCH,
+        if cfg.lane_gro {
+            Some(sock.as_raw_fd())
+        } else {
+            None
+        },
+    );
     let mut resets: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut cache: Option<(u64, Arc<ULane>)> = None; // the lane of the last data datagram: most datagrams of a batch belong to one lane, so they skip the table lock
     loop {
@@ -1318,119 +1570,163 @@ pub async fn serve(sock: Arc<UdpSocket>, cfg: Cfg, sessions: Arc<tokio::sync::Mu
             Err(_) => continue,
         };
         for i in 0..cnt {
-        let Some(from) = rb.addr(i) else { continue }; // step 2: IPv4 lanes only
-        for buf in rb.segs(i) {
-        let n = buf.len();
-        if n == 0 {
-            continue;
-        }
-        match buf[0] {
-            T_DATA if n >= DHDR => {
-                let token = u64::from_le_bytes(buf[1..9].try_into().unwrap());
-                if !matches!(&cache, Some((t, _)) if *t == token) {
-                    cache = table.lock().unwrap().lanes.get(&token).cloned().map(|ul| (token, ul));
+            let Some(from) = rb.addr(i) else { continue }; // step 2: IPv4 lanes only
+            for buf in rb.segs(i) {
+                let n = buf.len();
+                if n == 0 {
+                    continue;
                 }
-                if let Some((_, ul)) = &cache {
-                    if ul.peer == from && !on_data(&ul.s, &ul.l, &ul.u, buf).await {
-                        continue;
+                match buf[0] {
+                    T_DATA if n >= DHDR => {
+                        let token = u64::from_le_bytes(buf[1..9].try_into().unwrap());
+                        if !matches!(&cache, Some((t, _)) if *t == token) {
+                            cache = table
+                                .lock()
+                                .unwrap()
+                                .lanes
+                                .get(&token)
+                                .cloned()
+                                .map(|ul| (token, ul));
+                        }
+                        if let Some((_, ul)) = &cache {
+                            if ul.peer == from && !on_data(&ul.s, &ul.l, &ul.u, buf).await {
+                                continue;
+                            }
+                        } else {
+                            // an unknown token (this server restarted, or the lane was replaced): tell the client to re-dial, at most every 100 ms per source
+                            if resets.len() > 4096 {
+                                resets.retain(|_, t| t.elapsed() < Duration::from_millis(100));
+                            }
+                            if resets
+                                .get(&from)
+                                .map(|t| t.elapsed() >= Duration::from_millis(100))
+                                .unwrap_or(true)
+                            {
+                                resets.insert(from, Instant::now());
+                                let mut r = [0u8; 9];
+                                r[0] = T_RESET;
+                                r[1..].copy_from_slice(&token.to_le_bytes());
+                                let _ = sock.send_to(&r, from).await;
+                            }
+                        }
                     }
-                } else {
-                    // an unknown token (this server restarted, or the lane was replaced): tell the client to re-dial, at most every 100 ms per source
-                    if resets.len() > 4096 {
-                        resets.retain(|_, t| t.elapsed() < Duration::from_millis(100));
-                    }
-                    if resets.get(&from).map(|t| t.elapsed() >= Duration::from_millis(100)).unwrap_or(true) {
-                        resets.insert(from, Instant::now());
-                        let mut r = [0u8; 9];
-                        r[0] = T_RESET;
-                        r[1..].copy_from_slice(&token.to_le_bytes());
+                    T_HELLO if n >= 40 => {
+                        if !accept_allowed(&limit, from.ip()) {
+                            continue;
+                        }
+                        crate::HELLOS.fetch_add(1, Relaxed);
+                        // stateless: the challenge IS the cookie (HMAC of the source address and the 10 s slot), recomputed when the AUTH comes back
+                        let challenge = cookie_challenge(&secret, &from, slot_now());
+                        let mut r = [0u8; 1 + CH_LEN];
+                        r[0] = T_CHAL;
+                        r[1..5].copy_from_slice(MAGIC4);
+                        r[5..].copy_from_slice(&challenge);
                         let _ = sock.send_to(&r, from).await;
                     }
-                }
-            }
-            T_HELLO if n >= 40 => {
-                if !accept_allowed(&limit, from.ip()) {
-                    continue;
-                }
-                crate::HELLOS.fetch_add(1, Relaxed);
-                // stateless: the challenge IS the cookie (HMAC of the source address and the 10 s slot), recomputed when the AUTH comes back
-                let challenge = cookie_challenge(&secret, &from, slot_now());
-                let mut r = [0u8; 1 + CH_LEN];
-                r[0] = T_CHAL;
-                r[1..5].copy_from_slice(MAGIC4);
-                r[5..].copy_from_slice(&challenge);
-                let _ = sock.send_to(&r, from).await;
-            }
-            T_AUTH if n == 1 + COOKIE + 32 + CLI_HS => {
-                // the cookie first: cheap, and nothing else (no signature, no table, no allocation) happens for a datagram that does not carry one we issued
-                let Some(challenge) = cookie_ok(&secret, &from, slot_now(), &buf[1..1 + COOKIE]) else {
-                    crate::BAD_COOKIE.fetch_add(1, Relaxed);
-                    continue;
-                };
-                let again = {
-                    let t = table.lock().unwrap();
-                    t.accepted.get(&from).filter(|(at, _)| at.elapsed() < Duration::from_secs(25)).map(|(_, a)| a.clone())
-                };
-                if let Some(acc) = again {
-                    let _ = sock.send_to(&acc, from).await; // the client did not get the first ACCEPT (or this is a replay inside the slot: it gets the same answer, nothing new is created)
-                    continue;
-                }
-                let mut cpk = [0u8; 32];
-                cpk.copy_from_slice(&buf[1 + COOKIE..1 + COOKIE + 32]);
-                let mut hs = [0u8; CLI_HS];
-                hs.copy_from_slice(&buf[1 + COOKIE + 32..n]);
-                let Some(a) = auth_session(&cfg, &sessions, &relay, fwd, &hs, &challenge, &from.to_string(), &cpk).await else {
-                    continue;
-                };
-                let mut ssk = [0u8; 32];
-                getrandom::getrandom(&mut ssk).unwrap();
-                let spk = x25519_pub(&ssk);
-                let Some(shared) = x25519_shared(&ssk, &cpk) else {
-                    continue;
-                };
-                let mut token_b = [0u8; 8];
-                getrandom::getrandom(&mut token_b).unwrap();
-                let token = u64::from_le_bytes(token_b);
-                let key = lane_key(&shared, token, &challenge, &cpk, &spk);
-                let mut ext = [0u8; 64];
-                ext[..32].copy_from_slice(&cpk);
-                ext[32..].copy_from_slice(&spk);
-                let mut acc = Vec::with_capacity(1 + 8 + 32 + SRV_ACK);
-                acc.push(T_ACCEPT);
-                acc.extend_from_slice(&token.to_le_bytes());
-                acc.extend_from_slice(&spk);
-                acc.extend_from_slice(&server_ack(&sk, &a, &challenge, &ext));
-                let (s, l) = (a.s.clone(), a.s.lanes[a.idx].clone());
-                let u = UState::new(token).keyed(key, false);
-                if let Some(p) = l.ustate.lock().unwrap().clone() {
-                    u.inherit(&p);
-                }
-                let u = Arc::new(u);
-                let ul = Arc::new(ULane { u: u.clone(), s: s.clone(), l: l.clone(), peer: from });
-                {
-                    let mut t = table.lock().unwrap();
-                    if t.accepted.len() > 4096 {
-                        t.accepted.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(25));
+                    T_AUTH if n == 1 + COOKIE + 32 + CLI_HS => {
+                        // the cookie first: cheap, and nothing else (no signature, no table, no allocation) happens for a datagram that does not carry one we issued
+                        let Some(challenge) =
+                            cookie_ok(&secret, &from, slot_now(), &buf[1..1 + COOKIE])
+                        else {
+                            crate::BAD_COOKIE.fetch_add(1, Relaxed);
+                            continue;
+                        };
+                        let again = {
+                            let t = table.lock().unwrap();
+                            t.accepted
+                                .get(&from)
+                                .filter(|(at, _)| at.elapsed() < Duration::from_secs(25))
+                                .map(|(_, a)| a.clone())
+                        };
+                        if let Some(acc) = again {
+                            let _ = sock.send_to(&acc, from).await; // the client did not get the first ACCEPT (or this is a replay inside the slot: it gets the same answer, nothing new is created)
+                            continue;
+                        }
+                        let mut cpk = [0u8; 32];
+                        cpk.copy_from_slice(&buf[1 + COOKIE..1 + COOKIE + 32]);
+                        let mut hs = [0u8; CLI_HS];
+                        hs.copy_from_slice(&buf[1 + COOKIE + 32..n]);
+                        let Some(a) = auth_session(
+                            &cfg,
+                            &sessions,
+                            &relay,
+                            fwd,
+                            &hs,
+                            &challenge,
+                            &from.to_string(),
+                            &cpk,
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        let mut ssk = [0u8; 32];
+                        getrandom::getrandom(&mut ssk).unwrap();
+                        let spk = x25519_pub(&ssk);
+                        let Some(shared) = x25519_shared(&ssk, &cpk) else {
+                            continue;
+                        };
+                        let mut token_b = [0u8; 8];
+                        getrandom::getrandom(&mut token_b).unwrap();
+                        let token = u64::from_le_bytes(token_b);
+                        let key = lane_key(&shared, token, &challenge, &cpk, &spk);
+                        let mut ext = [0u8; 64];
+                        ext[..32].copy_from_slice(&cpk);
+                        ext[32..].copy_from_slice(&spk);
+                        let mut acc = Vec::with_capacity(1 + 8 + 32 + SRV_ACK);
+                        acc.push(T_ACCEPT);
+                        acc.extend_from_slice(&token.to_le_bytes());
+                        acc.extend_from_slice(&spk);
+                        acc.extend_from_slice(&server_ack(&sk, &a, &challenge, &ext));
+                        let (s, l) = (a.s.clone(), a.s.lanes[a.idx].clone());
+                        let u = UState::new(token).keyed(key, false);
+                        if let Some(p) = l.ustate.lock().unwrap().clone() {
+                            u.inherit(&p);
+                        }
+                        let u = Arc::new(u);
+                        let ul = Arc::new(ULane {
+                            u: u.clone(),
+                            s: s.clone(),
+                            l: l.clone(),
+                            peer: from,
+                        });
+                        {
+                            let mut t = table.lock().unwrap();
+                            if t.accepted.len() > 4096 {
+                                t.accepted
+                                    .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(25));
+                            }
+                            if t.accepted.len() <= 8192 {
+                                t.accepted.insert(from, (Instant::now(), acc.clone()));
+                            }
+                            // a re-dial of the same lane replaces the old connection
+                            t.lanes
+                                .retain(|_, o| !(Arc::ptr_eq(&o.s, &s) && o.l.idx == l.idx));
+                            t.lanes.insert(token, ul);
+                        }
+                        let _ = sock.send_to(&acc, from).await;
+                        l.reconnects.fetch_add(1, Relaxed);
+                        let (table2, sock2) = (table.clone(), sock.clone());
+                        tokio::spawn(async move {
+                            let port = sock2.local_addr().map(|a| a.port() as u64).unwrap_or(0);
+                            run(
+                                s,
+                                l,
+                                u,
+                                Arc::new(USock {
+                                    sock: sock2,
+                                    peer: Some(from),
+                                }),
+                                port,
+                                None,
+                            )
+                            .await;
+                            table2.lock().unwrap().lanes.remove(&token);
+                        });
                     }
-                    if t.accepted.len() <= 8192 {
-                        t.accepted.insert(from, (Instant::now(), acc.clone()));
-                    }
-                    // a re-dial of the same lane replaces the old connection
-                    t.lanes.retain(|_, o| !(Arc::ptr_eq(&o.s, &s) && o.l.idx == l.idx));
-                    t.lanes.insert(token, ul);
+                    _ => {}
                 }
-                let _ = sock.send_to(&acc, from).await;
-                l.reconnects.fetch_add(1, Relaxed);
-                let (table2, sock2) = (table.clone(), sock.clone());
-                tokio::spawn(async move {
-                    let port = sock2.local_addr().map(|a| a.port() as u64).unwrap_or(0);
-                    run(s, l, u, Arc::new(USock { sock: sock2, peer: Some(from) }), port, None).await;
-                    table2.lock().unwrap().lanes.remove(&token);
-                });
             }
-            _ => {}
-        }
-        }
         }
     }
 }
@@ -1442,7 +1738,11 @@ mod tests {
     fn store(u: &UState, items: &[(u32, u8)]) {
         let mut g = u.inflight.lock().unwrap();
         for &(pn, tag) in items {
-            g.ents.push_back(Ent { pn, n: 1, sent_ns: pn as i64 * 1000 });
+            g.ents.push_back(Ent {
+                pn,
+                n: 1,
+                sent_ns: pn as i64 * 1000,
+            });
             g.frames.push_back(vec![tag]);
         }
         u.inflight_n.store(g.ents.len() as u32, Relaxed);
@@ -1455,8 +1755,14 @@ mod tests {
         assert_eq!(judge_one(3, false, 0, 0, i64::MAX), Some(Verdict::Lost));
         assert_eq!(judge_one(2, false, 0, 0, i64::MAX), Some(Verdict::Keep));
         // time threshold: sent long enough before the newest acked datagram
-        assert_eq!(judge_one(2, false, 1000, 50_000_000, 28_000_000), Some(Verdict::Lost));
-        assert_eq!(judge_one(2, false, 40_000_000, 50_000_000, 28_000_000), Some(Verdict::Keep));
+        assert_eq!(
+            judge_one(2, false, 1000, 50_000_000, 28_000_000),
+            Some(Verdict::Lost)
+        );
+        assert_eq!(
+            judge_one(2, false, 40_000_000, 50_000_000, 28_000_000),
+            Some(Verdict::Keep)
+        );
         // newer than the largest acked: not judgeable
         assert_eq!(judge_one(0u32.wrapping_sub(1), true, 0, 0, 0), None);
         // 255 behind is still judged, 256 behind slid out of the 256-bit window without ever being acked
@@ -1482,12 +1788,26 @@ mod tests {
         getrandom::getrandom(&mut a).unwrap();
         getrandom::getrandom(&mut b).unwrap();
         let (pa, pb) = (x25519_pub(&a), x25519_pub(&b));
-        let (s1, s2) = (x25519_shared(&a, &pb).unwrap(), x25519_shared(&b, &pa).unwrap());
+        let (s1, s2) = (
+            x25519_shared(&a, &pb).unwrap(),
+            x25519_shared(&b, &pa).unwrap(),
+        );
         assert_eq!(s1, s2);
         let ch = [7u8; 32];
-        assert_eq!(lane_key(&s1, 5, &ch, &pa, &pb), lane_key(&s2, 5, &ch, &pa, &pb));
-        assert_ne!(lane_key(&s1, 5, &ch, &pa, &pb), lane_key(&s1, 6, &ch, &pa, &pb), "the token is part of the key");
-        assert_ne!(lane_key(&s1, 5, &ch, &pa, &pb), lane_key(&s1, 5, &[8u8; 32], &pa, &pb), "so is the challenge");
+        assert_eq!(
+            lane_key(&s1, 5, &ch, &pa, &pb),
+            lane_key(&s2, 5, &ch, &pa, &pb)
+        );
+        assert_ne!(
+            lane_key(&s1, 5, &ch, &pa, &pb),
+            lane_key(&s1, 6, &ch, &pa, &pb),
+            "the token is part of the key"
+        );
+        assert_ne!(
+            lane_key(&s1, 5, &ch, &pa, &pb),
+            lane_key(&s1, 5, &[8u8; 32], &pa, &pb),
+            "so is the challenge"
+        );
         // a low-order point gives an all-zero secret: refused
         assert!(x25519_shared(&a, &[0u8; 32]).is_none());
     }
@@ -1499,7 +1819,11 @@ mod tests {
         let b: SocketAddr = "198.18.100.1:4001".parse().unwrap();
         let c: SocketAddr = "198.18.100.2:4000".parse().unwrap();
         let x = cookie_challenge(&secret, &a, 100);
-        assert_eq!(x, cookie_challenge(&secret, &a, 100), "deterministic: recomputed at AUTH, nothing stored at HELLO");
+        assert_eq!(
+            x,
+            cookie_challenge(&secret, &a, 100),
+            "deterministic: recomputed at AUTH, nothing stored at HELLO"
+        );
         assert_ne!(x, cookie_challenge(&secret, &b, 100), "port");
         assert_ne!(x, cookie_challenge(&secret, &c, 100), "address");
         assert_ne!(x, cookie_challenge(&secret, &a, 101), "slot");
@@ -1522,12 +1846,22 @@ mod tests {
         for pos in [3usize, 10, 13, 20] {
             let mut f = d.clone();
             f[pos] ^= 1;
-            assert!(!ct_eq(&srv.tag(1 - srv.tx_dir, &f[..hl]), &f[hl..hl + TAGL]), "byte {} is covered", pos);
+            assert!(
+                !ct_eq(&srv.tag(1 - srv.tx_dir, &f[..hl]), &f[hl..hl + TAGL]),
+                "byte {} is covered",
+                pos
+            );
         }
         let other = UState::new(9).keyed((1, 2), false);
-        assert!(!ct_eq(&other.tag(1 - other.tx_dir, &d[..hl]), &d[hl..hl + TAGL]));
+        assert!(!ct_eq(
+            &other.tag(1 - other.tx_dir, &d[..hl]),
+            &d[hl..hl + TAGL]
+        ));
         // reflection: the client's own datagram sent back to the client does not verify (the direction is part of the tag)
-        assert!(!ct_eq(&cli.tag(1 - cli.tx_dir, &d[..hl]), &d[hl..hl + TAGL]));
+        assert!(!ct_eq(
+            &cli.tag(1 - cli.tx_dir, &d[..hl]),
+            &d[hl..hl + TAGL]
+        ));
     }
 
     #[test]
@@ -1535,13 +1869,16 @@ mod tests {
         let u = UState::new(1);
         let t = 1_000_000_000i64;
         u.rx_note(1, true, t);
-        assert_eq!(u.ack_state(t).0, false, "one datagram: wait for the count or the 2 ms timer");
+        assert!(
+            !u.ack_state(t).0,
+            "one datagram: wait for the count or the 2 ms timer"
+        );
         u.rx_note(2, true, t);
-        assert_eq!(u.ack_state(t).0, false);
+        assert!(!u.ack_state(t).0);
         u.rx_note(5, true, t); // pn 3 and 4 are missing: a hole
         assert!(u.ack_state(t).0, "a gap: due now");
         assert!(u.take_ack(t).is_some());
-        assert_eq!(u.ack_state(t).0, false, "taken");
+        assert!(!u.ack_state(t).0, "taken");
         u.rx_note(6, true, t); // the next 3 eliciting datagrams after a hole each ask for an ack, so the sender sees pn+3 acknowledged soon
         assert!(u.ack_state(t).0);
         let _ = u.take_ack(t);
@@ -1552,7 +1889,7 @@ mod tests {
         assert!(u.ack_state(t).0);
         let _ = u.take_ack(t);
         u.rx_note(9, true, t);
-        assert_eq!(u.ack_state(t).0, false, "back to the 8-datagram / 2 ms rule");
+        assert!(!u.ack_state(t).0, "back to the 8-datagram / 2 ms rule");
         assert!(u.ack_state(t + 2_100_000).0, "the 2 ms timer");
     }
 
@@ -1564,7 +1901,14 @@ mod tests {
         a.ack_jump[2].store(3, Relaxed);
         let b = UState::new(2);
         b.inherit(&a);
-        assert_eq!((b.lost.load(Relaxed), b.retx_frames.load(Relaxed), b.ack_jump[2].load(Relaxed)), (7, 5, 3));
+        assert_eq!(
+            (
+                b.lost.load(Relaxed),
+                b.retx_frames.load(Relaxed),
+                b.ack_jump[2].load(Relaxed)
+            ),
+            (7, 5, 3)
+        );
     }
 
     #[test]
@@ -1572,7 +1916,7 @@ mod tests {
         let u = UState::new(1);
         assert_eq!(u.pto_due(0), None);
         store(&u, &[(1, 1)]); // sent_ns = 1000
-        // no rtt sample: 100 ms
+                              // no rtt sample: 100 ms
         assert_eq!(u.pto_due(0), Some(1000 + 100_000_000));
         u.srtt_us.store(10_000, Relaxed); // 10 ms -> 2 x 10 + 5 = 25 ms
         assert_eq!(u.pto_due(0), Some(1000 + 25_000_000));
@@ -1590,11 +1934,30 @@ mod tests {
         win_set(&mut w, 63);
         win_set(&mut w, 64);
         win_set(&mut w, 255);
-        assert!(win_bit(&w, 0) && win_bit(&w, 63) && win_bit(&w, 64) && win_bit(&w, 255) && !win_bit(&w, 1) && !win_bit(&w, 256));
+        assert!(
+            win_bit(&w, 0)
+                && win_bit(&w, 63)
+                && win_bit(&w, 64)
+                && win_bit(&w, 255)
+                && !win_bit(&w, 1)
+                && !win_bit(&w, 256)
+        );
         win_shift(&mut w, 1); // bit 255 falls out, the rest move one older
-        assert!(win_bit(&w, 1) && win_bit(&w, 64) && win_bit(&w, 65) && !win_bit(&w, 0) && !win_bit(&w, 255));
+        assert!(
+            win_bit(&w, 1)
+                && win_bit(&w, 64)
+                && win_bit(&w, 65)
+                && !win_bit(&w, 0)
+                && !win_bit(&w, 255)
+        );
         win_shift(&mut w, 70);
-        assert!(win_bit(&w, 71) && win_bit(&w, 134) && win_bit(&w, 135) && !win_bit(&w, 72) && !win_bit(&w, 255));
+        assert!(
+            win_bit(&w, 71)
+                && win_bit(&w, 134)
+                && win_bit(&w, 135)
+                && !win_bit(&w, 72)
+                && !win_bit(&w, 255)
+        );
         let mut v: Win = [0; 4];
         win_set(&mut v, 10);
         win_shift(&mut v, 200);
@@ -1610,10 +1973,19 @@ mod tests {
     fn judge_one_pn_wrap() {
         // largest = 1 after the counter wrapped; pn = u32::MAX is 2 behind, pn = u32::MAX - 6 is 8 behind
         assert_eq!(1u32.wrapping_sub(u32::MAX), 2);
-        assert_eq!(judge_one(1u32.wrapping_sub(u32::MAX), true, 0, 0, i64::MAX), Some(Verdict::Acked));
-        assert_eq!(judge_one(1u32.wrapping_sub(u32::MAX - 6), false, 0, 0, i64::MAX), Some(Verdict::Lost)); // 8 behind, inside the window, bit clear
-        // an entry sent after the largest acked pn (also across the wrap) is not judged
-        assert_eq!(judge_one(u32::MAX.wrapping_sub(0).wrapping_sub(1), false, 0, 0, 0), None);
+        assert_eq!(
+            judge_one(1u32.wrapping_sub(u32::MAX), true, 0, 0, i64::MAX),
+            Some(Verdict::Acked)
+        );
+        assert_eq!(
+            judge_one(1u32.wrapping_sub(u32::MAX - 6), false, 0, 0, i64::MAX),
+            Some(Verdict::Lost)
+        ); // 8 behind, inside the window, bit clear
+           // an entry sent after the largest acked pn (also across the wrap) is not judged
+        assert_eq!(
+            judge_one(u32::MAX.wrapping_sub(0).wrapping_sub(1), false, 0, 0, 0),
+            None
+        );
     }
 
     #[test]
@@ -1664,18 +2036,29 @@ mod tests {
         let u = UState::new(1);
         {
             let mut g = u.inflight.lock().unwrap();
-            g.ents.push_back(Ent { pn: 0, n: 3, sent_ns: 0 });
+            g.ents.push_back(Ent {
+                pn: 0,
+                n: 3,
+                sent_ns: 0,
+            });
             for t in [1u8, 2, 3] {
                 g.frames.push_back(vec![t]);
             }
-            g.ents.push_back(Ent { pn: 300, n: 2, sent_ns: 0 });
+            g.ents.push_back(Ent {
+                pn: 300,
+                n: 2,
+                sent_ns: 0,
+            });
             for t in [4u8, 5] {
                 g.frames.push_back(vec![t]);
             }
         }
         // largest 300 acked: pn 0 is 300 behind = slid out of the window = freed unjudged (3 frames, counted), pn 300 acked (2 frames)
         let (freed, lost) = u.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
-        assert_eq!(freed.iter().map(|v| v[0]).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            freed.iter().map(|v| v[0]).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
         assert!(lost.is_empty());
         assert_eq!(u.slid.load(Relaxed), 3);
     }

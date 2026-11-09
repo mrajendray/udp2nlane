@@ -11,7 +11,9 @@ static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 type Labeled = (String, Arc<Session>);
 
 fn esc(v: &str) -> String {
-    v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 struct Out {
@@ -23,23 +25,50 @@ impl Out {
         let _ = writeln!(self.s, "# HELP {name} {help}\n# TYPE {name} {typ}");
     }
     /// a family with one sample per session
-    fn per_session(&mut self, name: &str, typ: &str, help: &str, ss: &[Labeled], f: impl Fn(&Session) -> f64) {
+    fn per_session(
+        &mut self,
+        name: &str,
+        typ: &str,
+        help: &str,
+        ss: &[Labeled],
+        f: impl Fn(&Session) -> f64,
+    ) {
         self.head(name, typ, help);
         for (l, s) in ss {
             let _ = writeln!(self.s, "{name}{{{l}}} {}", num(f(s)));
         }
     }
     /// a family with one sample per lane of every session (labels: session labels, lane index, local TCP port)
-    fn per_lane(&mut self, name: &str, typ: &str, help: &str, ss: &[Labeled], f: impl Fn(&Session, &Lane) -> f64) {
+    fn per_lane(
+        &mut self,
+        name: &str,
+        typ: &str,
+        help: &str,
+        ss: &[Labeled],
+        f: impl Fn(&Session, &Lane) -> f64,
+    ) {
         self.head(name, typ, help);
         for (l, s) in ss {
             for ln in &s.lanes {
-                let _ = writeln!(self.s, "{name}{{{l},lane=\"{}\",port=\"{}\"}} {}", ln.idx, ln.lport.load(Relaxed), num(f(s, ln)));
+                let _ = writeln!(
+                    self.s,
+                    "{name}{{{l},lane=\"{}\",port=\"{}\"}} {}",
+                    ln.idx,
+                    ln.lport.load(Relaxed),
+                    num(f(s, ln))
+                );
             }
         }
     }
     /// a histogram from per-bucket counts (bucket i = values below bound i, last = the rest); bounds in seconds; no _sum (the tool does not keep one)
-    fn histogram(&mut self, name: &str, help: &str, ss: &[Labeled], bounds: &[f64], counts: impl Fn(&Session) -> Vec<u64>) {
+    fn histogram(
+        &mut self,
+        name: &str,
+        help: &str,
+        ss: &[Labeled],
+        bounds: &[f64],
+        counts: impl Fn(&Session) -> Vec<u64>,
+    ) {
         self.head(name, "histogram", help);
         for (l, s) in ss {
             let c = counts(s);
@@ -49,20 +78,33 @@ impl Out {
                 let _ = writeln!(self.s, "{name}_bucket{{{l},le=\"{b}\"}} {acc}");
             }
             acc += c.get(bounds.len()).copied().unwrap_or(0);
-            let _ = writeln!(self.s, "{name}_bucket{{{l},le=\"+Inf\"}} {acc}\n{name}_count{{{l}}} {acc}");
+            let _ = writeln!(
+                self.s,
+                "{name}_bucket{{{l},le=\"+Inf\"}} {acc}\n{name}_count{{{l}}} {acc}"
+            );
         }
     }
 }
 
 fn num(v: f64) -> String {
-    if v == v.trunc() && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
+    if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
 }
 
 pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
-    let mut o = Out { s: String::with_capacity(16 << 10) };
+    let mut o = Out {
+        s: String::with_capacity(16 << 10),
+    };
     let up = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
     o.head("udp2nlane_build_info", "gauge", "version");
-    let _ = writeln!(o.s, "udp2nlane_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        o.s,
+        "udp2nlane_build_info{{version=\"{}\"}} 1",
+        env!("CARGO_PKG_VERSION")
+    );
     // CPU of this process (user and system, softirq work charged to it included): per-packet CPU = the delta of this over the delta of delivered_total + wg_in_total, read on any host including the router
     for (name, help, v) in [
         ("udp2nlane_udp_bad_tag_total", "UDP lane datagrams dropped because the header tag did not verify (before any parsing)", crate::BAD_TAG.load(Relaxed)),
@@ -79,13 +121,35 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         let _ = writeln!(o.s, "{} {}", name, v);
     }
     if let Some((u, sy)) = process_cpu() {
-        o.head("udp2nlane_process_cpu_seconds_total", "counter", "CPU time of this process by mode");
-        let _ = writeln!(o.s, "udp2nlane_process_cpu_seconds_total{{mode=\"user\"}} {}", num(u));
-        let _ = writeln!(o.s, "udp2nlane_process_cpu_seconds_total{{mode=\"system\"}} {}", num(sy));
+        o.head(
+            "udp2nlane_process_cpu_seconds_total",
+            "counter",
+            "CPU time of this process by mode",
+        );
+        let _ = writeln!(
+            o.s,
+            "udp2nlane_process_cpu_seconds_total{{mode=\"user\"}} {}",
+            num(u)
+        );
+        let _ = writeln!(
+            o.s,
+            "udp2nlane_process_cpu_seconds_total{{mode=\"system\"}} {}",
+            num(sy)
+        );
     }
-    o.head("udp2nlane_uptime_seconds", "gauge", "seconds since the metrics endpoint started");
+    o.head(
+        "udp2nlane_uptime_seconds",
+        "gauge",
+        "seconds since the metrics endpoint started",
+    );
     let _ = writeln!(o.s, "udp2nlane_uptime_seconds {}", num(up));
-    o.per_session("udp2nlane_sessions_lanes_up", "gauge", "lanes currently connected", ss, |s| s.lanes.iter().filter(|l| l.alive.load(Relaxed)).count() as f64);
+    o.per_session(
+        "udp2nlane_sessions_lanes_up",
+        "gauge",
+        "lanes currently connected",
+        ss,
+        |s| s.lanes.iter().filter(|l| l.alive.load(Relaxed)).count() as f64,
+    );
     for (name, help, f) in [
         ("udp2nlane_delivered_total", "datagrams delivered to the local UDP socket (after the reorder buffer)", (|s: &Session| s.delivered.load(Relaxed) as f64) as fn(&Session) -> f64),
         ("udp2nlane_wg_in_total", "datagrams taken from the local WireGuard socket (delivered_total is the other direction)", |s| s.wg_in.load(Relaxed) as f64),
@@ -130,21 +194,76 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         o.per_session(name, "counter", help, ss, f);
     }
     for (name, help, f) in [
-        ("udp2nlane_held", "datagrams waiting in the reorder buffer", (|s: &Session| s.held.load(Relaxed) as f64) as fn(&Session) -> f64),
-        ("udp2nlane_reorder_wait_seconds", "current reorder wait", |s| s.wait_ns.load(Relaxed) as f64 / 1e9),
-        ("udp2nlane_rate_bucket_mbit", "current token bucket rate (0 = no bucket)", |s| s.rate_kbit.load(Relaxed) as f64 / 1000.0),
-        ("udp2nlane_rate_bucket_min_mbit", "lowest bucket rate since start (-rate-auto)", |s| s.ra_min.load(Relaxed) as f64 / 1000.0),
-        ("udp2nlane_rate_bucket_max_mbit", "highest bucket rate since start (-rate-auto)", |s| s.ra_max.load(Relaxed) as f64 / 1000.0),
-        ("udp2nlane_cwnd4_longest_seconds", "longest episode with a congestion window of 4 packets or less", |s| s.lanes.iter().map(|l| l.cw4_longest_ns.load(Relaxed)).max().unwrap_or(0) as f64 / 1e9),
-        ("udp2nlane_intake_queue_bytes", "bytes in the intake queue now", |s| s.iq_bytes.load(Relaxed) as f64),
-        ("udp2nlane_intake_queue_peak_bytes", "peak bytes in the intake queue", |s| s.iq_peak.load(Relaxed) as f64),
-        ("udp2nlane_hold_max_seconds", "longest hold in the reorder buffer", |s| s.hold_max_ns.load(Relaxed) as f64 / 1e9),
+        (
+            "udp2nlane_held",
+            "datagrams waiting in the reorder buffer",
+            (|s: &Session| s.held.load(Relaxed) as f64) as fn(&Session) -> f64,
+        ),
+        (
+            "udp2nlane_reorder_wait_seconds",
+            "current reorder wait",
+            |s| s.wait_ns.load(Relaxed) as f64 / 1e9,
+        ),
+        (
+            "udp2nlane_rate_bucket_mbit",
+            "current token bucket rate (0 = no bucket)",
+            |s| s.rate_kbit.load(Relaxed) as f64 / 1000.0,
+        ),
+        (
+            "udp2nlane_rate_bucket_min_mbit",
+            "lowest bucket rate since start (-rate-auto)",
+            |s| s.ra_min.load(Relaxed) as f64 / 1000.0,
+        ),
+        (
+            "udp2nlane_rate_bucket_max_mbit",
+            "highest bucket rate since start (-rate-auto)",
+            |s| s.ra_max.load(Relaxed) as f64 / 1000.0,
+        ),
+        (
+            "udp2nlane_cwnd4_longest_seconds",
+            "longest episode with a congestion window of 4 packets or less",
+            |s| {
+                s.lanes
+                    .iter()
+                    .map(|l| l.cw4_longest_ns.load(Relaxed))
+                    .max()
+                    .unwrap_or(0) as f64
+                    / 1e9
+            },
+        ),
+        (
+            "udp2nlane_intake_queue_bytes",
+            "bytes in the intake queue now",
+            |s| s.iq_bytes.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_intake_queue_peak_bytes",
+            "peak bytes in the intake queue",
+            |s| s.iq_peak.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_hold_max_seconds",
+            "longest hold in the reorder buffer",
+            |s| s.hold_max_ns.load(Relaxed) as f64 / 1e9,
+        ),
     ] {
         o.per_session(name, "gauge", help, ss, f);
     }
     let bounds = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5];
-    o.histogram("udp2nlane_hold_seconds", "time a datagram waited in the reorder buffer", ss, &bounds, |s| s.hold_hist.iter().map(|h| h.load(Relaxed)).collect());
-    o.histogram("udp2nlane_intake_sojourn_seconds", "time a datagram waited in the intake queue", ss, &bounds, |s| s.iq_hist.iter().map(|h| h.load(Relaxed)).collect());
+    o.histogram(
+        "udp2nlane_hold_seconds",
+        "time a datagram waited in the reorder buffer",
+        ss,
+        &bounds,
+        |s| s.hold_hist.iter().map(|h| h.load(Relaxed)).collect(),
+    );
+    o.histogram(
+        "udp2nlane_intake_sojourn_seconds",
+        "time a datagram waited in the intake queue",
+        ss,
+        &bounds,
+        |s| s.iq_hist.iter().map(|h| h.load(Relaxed)).collect(),
+    );
     // per lane
     for (name, help, f) in [
         ("udp2nlane_lane_up", "1 if the lane is connected", (|_: &Session, l: &Lane| l.alive.load(Relaxed) as u8 as f64) as fn(&Session, &Lane) -> f64),
@@ -171,21 +290,81 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         o.per_lane(name, "gauge", help, ss, f);
     }
     for (name, help, f) in [
-        ("udp2nlane_lane_sent_bytes_total", "tcp_info bytes_sent (incl. retransmissions), this connection", (|_: &Session, l: &Lane| l.d_bsent.load(Relaxed) as f64) as fn(&Session, &Lane) -> f64),
-        ("udp2nlane_lane_retransmitted_bytes_total", "tcp_info bytes_retrans, this connection", |_, l| l.d_bretx.load(Relaxed) as f64),
-        ("udp2nlane_lane_written_bytes_total", "bytes the writer put on the lane's socket", |_, l| l.wb.load(Relaxed) as f64),
-        ("udp2nlane_lane_tx_frames_total", "frames sent on the lane", |_, l| l.tx_pk.load(Relaxed) as f64),
-        ("udp2nlane_lane_rx_frames_total", "frames received on the lane", |_, l| l.rx_pk.load(Relaxed) as f64),
-        ("udp2nlane_lane_reconnects_total", "connections of this lane", |_, l| l.reconnects.load(Relaxed) as f64),
-        ("udp2nlane_lane_ws_overhead_bytes_total", "bytes the WebSocket framing added on this connection (headers, masks, pings, pongs)", |_, l| l.wsx.load(Relaxed) as f64),
-        ("udp2nlane_lane_cwnd4_episodes_total", "episodes with a congestion window of 4 packets or less", |_, l| l.cw4_episodes.load(Relaxed) as f64),
-        ("udp2nlane_lane_loss_entries_total", "entries into the TCP Loss state", |_, l| l.loss_entries.load(Relaxed) as f64),
-        ("udp2nlane_lane_recovery_entries_total", "entries into the TCP Recovery state", |_, l| l.recov_entries.load(Relaxed) as f64),
-        ("udp2nlane_lane_write_calls_total", "write calls on the lane socket", |_, l| l.wr.load(Relaxed) as f64),
-        ("udp2nlane_lane_busy_seconds_total", "tcp_info busy_time", |_, l| l.d_busy.load(Relaxed) as f64 / 1e3),
-        ("udp2nlane_lane_rwnd_limited_seconds_total", "tcp_info rwnd_limited", |_, l| l.d_rwnd.load(Relaxed) as f64 / 1e3),
-        ("udp2nlane_lane_sndbuf_limited_seconds_total", "tcp_info sndbuf_limited", |_, l| l.d_sndl.load(Relaxed) as f64 / 1e3),
-        ("udp2nlane_lane_retransmitted_segments_total", "tcp_info total_retrans, this connection", |_, l| lane_retx(l.fd.load(Relaxed)).0 as f64),
+        (
+            "udp2nlane_lane_sent_bytes_total",
+            "tcp_info bytes_sent (incl. retransmissions), this connection",
+            (|_: &Session, l: &Lane| l.d_bsent.load(Relaxed) as f64) as fn(&Session, &Lane) -> f64,
+        ),
+        (
+            "udp2nlane_lane_retransmitted_bytes_total",
+            "tcp_info bytes_retrans, this connection",
+            |_, l| l.d_bretx.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_written_bytes_total",
+            "bytes the writer put on the lane's socket",
+            |_, l| l.wb.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_tx_frames_total",
+            "frames sent on the lane",
+            |_, l| l.tx_pk.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_rx_frames_total",
+            "frames received on the lane",
+            |_, l| l.rx_pk.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_reconnects_total",
+            "connections of this lane",
+            |_, l| l.reconnects.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_ws_overhead_bytes_total",
+            "bytes the WebSocket framing added on this connection (headers, masks, pings, pongs)",
+            |_, l| l.wsx.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_cwnd4_episodes_total",
+            "episodes with a congestion window of 4 packets or less",
+            |_, l| l.cw4_episodes.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_loss_entries_total",
+            "entries into the TCP Loss state",
+            |_, l| l.loss_entries.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_recovery_entries_total",
+            "entries into the TCP Recovery state",
+            |_, l| l.recov_entries.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_write_calls_total",
+            "write calls on the lane socket",
+            |_, l| l.wr.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_lane_busy_seconds_total",
+            "tcp_info busy_time",
+            |_, l| l.d_busy.load(Relaxed) as f64 / 1e3,
+        ),
+        (
+            "udp2nlane_lane_rwnd_limited_seconds_total",
+            "tcp_info rwnd_limited",
+            |_, l| l.d_rwnd.load(Relaxed) as f64 / 1e3,
+        ),
+        (
+            "udp2nlane_lane_sndbuf_limited_seconds_total",
+            "tcp_info sndbuf_limited",
+            |_, l| l.d_sndl.load(Relaxed) as f64 / 1e3,
+        ),
+        (
+            "udp2nlane_lane_retransmitted_segments_total",
+            "tcp_info total_retrans, this connection",
+            |_, l| lane_retx(l.fd.load(Relaxed)).0 as f64,
+        ),
     ] {
         o.per_lane(name, "counter", help, ss, f);
     }
@@ -193,8 +372,17 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
     o.head("udp2nlane_lane_transport", "gauge", "transport of the lane's current connection (tcp, ws, wss); proxied=1 when -behind-proxy is on");
     for (l, s) in ss {
         for ln in &s.lanes {
-            let t = ["tcp", "ws", "wss", "udp"].get(ln.transport.load(Relaxed) as usize).copied().unwrap_or("?");
-            let _ = writeln!(o.s, "udp2nlane_lane_transport{{{l},lane=\"{}\",transport=\"{t}\",proxied=\"{}\"}} {}", ln.idx, s.cfg.behind_proxy as u8, ln.alive.load(Relaxed) as u8);
+            let t = ["tcp", "ws", "wss", "udp"]
+                .get(ln.transport.load(Relaxed) as usize)
+                .copied()
+                .unwrap_or("?");
+            let _ = writeln!(
+                o.s,
+                "udp2nlane_lane_transport{{{l},lane=\"{}\",transport=\"{t}\",proxied=\"{}\"}} {}",
+                ln.idx,
+                s.cfg.behind_proxy as u8,
+                ln.alive.load(Relaxed) as u8
+            );
         }
     }
     // UDP lanes (.agent/kb/UDPLANE.md step 2): datagram counters, acknowledged / lost datagrams (judged from the peer's ack windows), the smoothed RTT of the ack path
@@ -241,52 +429,149 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
     // relay
     if let Some(r) = relay {
         for (name, help, v) in [
-            ("udp2nlane_relay_forwarded_total", "frames re-framed into another session", r.fwd.load(Relaxed)),
-            ("udp2nlane_relay_no_route_total", "frames on a (site, channel) with no route", r.no_route.load(Relaxed)),
-            ("udp2nlane_relay_route_down_total", "frames for a route whose destination site is not connected", r.route_down.load(Relaxed)),
-            ("udp2nlane_relay_site_takeover_total", "a session replaced the live session of its public key", r.takeover.load(Relaxed)),
+            (
+                "udp2nlane_relay_forwarded_total",
+                "frames re-framed into another session",
+                r.fwd.load(Relaxed),
+            ),
+            (
+                "udp2nlane_relay_no_route_total",
+                "frames on a (site, channel) with no route",
+                r.no_route.load(Relaxed),
+            ),
+            (
+                "udp2nlane_relay_route_down_total",
+                "frames for a route whose destination site is not connected",
+                r.route_down.load(Relaxed),
+            ),
+            (
+                "udp2nlane_relay_site_takeover_total",
+                "a session replaced the live session of its public key",
+                r.takeover.load(Relaxed),
+            ),
         ] {
             o.head(name, "counter", help);
             let _ = writeln!(o.s, "{name} {v}");
         }
         if let Some(dps) = r.devports.get() {
             for (name, typ, help, f) in [
-                ("udp2nlane_device_port_rx_packets_total", "counter", "datagrams received from away devices", (|d: &DevPort| d.rx_pk.load(Relaxed) as f64) as fn(&DevPort) -> f64),
-                ("udp2nlane_device_port_rx_bytes_total", "counter", "bytes received from away devices", |d| d.rx_bytes.load(Relaxed) as f64),
-                ("udp2nlane_device_port_tx_packets_total", "counter", "datagrams sent to away devices", |d| d.tx_pk.load(Relaxed) as f64),
-                ("udp2nlane_device_port_tx_bytes_total", "counter", "bytes sent to away devices", |d| d.tx_bytes.load(Relaxed) as f64),
-                ("udp2nlane_device_port_channels_new_total", "counter", "dynamic channels allocated (new device sources, including roams)", |d| d.chan_new.load(Relaxed) as f64),
-                ("udp2nlane_device_port_channels_expired_total", "counter", "dynamic channels freed after 180 s idle or reused", |d| d.chan_expired.load(Relaxed) as f64),
-                ("udp2nlane_device_port_channels_full_total", "counter", "new sources dropped: no free channel", |d| d.chan_full.load(Relaxed) as f64),
-                ("udp2nlane_device_port_rate_drop_total", "counter", "datagrams dropped by the per-source bucket or the allocation limiter", |d| d.rate_drop.load(Relaxed) as f64),
-                ("udp2nlane_device_port_site_down_total", "counter", "datagrams dropped because the site is not connected", |d| d.no_site.load(Relaxed) as f64),
+                (
+                    "udp2nlane_device_port_rx_packets_total",
+                    "counter",
+                    "datagrams received from away devices",
+                    (|d: &DevPort| d.rx_pk.load(Relaxed) as f64) as fn(&DevPort) -> f64,
+                ),
+                (
+                    "udp2nlane_device_port_rx_bytes_total",
+                    "counter",
+                    "bytes received from away devices",
+                    |d| d.rx_bytes.load(Relaxed) as f64,
+                ),
+                (
+                    "udp2nlane_device_port_tx_packets_total",
+                    "counter",
+                    "datagrams sent to away devices",
+                    |d| d.tx_pk.load(Relaxed) as f64,
+                ),
+                (
+                    "udp2nlane_device_port_tx_bytes_total",
+                    "counter",
+                    "bytes sent to away devices",
+                    |d| d.tx_bytes.load(Relaxed) as f64,
+                ),
+                (
+                    "udp2nlane_device_port_channels_new_total",
+                    "counter",
+                    "dynamic channels allocated (new device sources, including roams)",
+                    |d| d.chan_new.load(Relaxed) as f64,
+                ),
+                (
+                    "udp2nlane_device_port_channels_expired_total",
+                    "counter",
+                    "dynamic channels freed after 180 s idle or reused",
+                    |d| d.chan_expired.load(Relaxed) as f64,
+                ),
+                (
+                    "udp2nlane_device_port_channels_full_total",
+                    "counter",
+                    "new sources dropped: no free channel",
+                    |d| d.chan_full.load(Relaxed) as f64,
+                ),
+                (
+                    "udp2nlane_device_port_rate_drop_total",
+                    "counter",
+                    "datagrams dropped by the per-source bucket or the allocation limiter",
+                    |d| d.rate_drop.load(Relaxed) as f64,
+                ),
+                (
+                    "udp2nlane_device_port_site_down_total",
+                    "counter",
+                    "datagrams dropped because the site is not connected",
+                    |d| d.no_site.load(Relaxed) as f64,
+                ),
             ] {
                 o.head(name, typ, help);
                 for d in dps {
-                    let _ = writeln!(o.s, "{name}{{port=\"{}\",site=\"{}\"}} {}", d.port, esc(&d.site_name), num(f(d)));
+                    let _ = writeln!(
+                        o.s,
+                        "{name}{{port=\"{}\",site=\"{}\"}} {}",
+                        d.port,
+                        esc(&d.site_name),
+                        num(f(d))
+                    );
                 }
             }
-            o.head("udp2nlane_device_channels", "gauge", "dynamic channels in use now");
+            o.head(
+                "udp2nlane_device_channels",
+                "gauge",
+                "dynamic channels in use now",
+            );
             let st = r.devs.lock().unwrap();
             for d in dps {
-                let _ = writeln!(o.s, "udp2nlane_device_channels{{port=\"{}\",site=\"{}\"}} {}", d.port, esc(&d.site_name), st.by_chan.keys().filter(|(k, _)| *k == d.site).count());
+                let _ = writeln!(
+                    o.s,
+                    "udp2nlane_device_channels{{port=\"{}\",site=\"{}\"}} {}",
+                    d.port,
+                    esc(&d.site_name),
+                    st.by_chan.keys().filter(|(k, _)| *k == d.site).count()
+                );
             }
         }
         o.head("udp2nlane_site_info", "gauge", "configured sites; addr = the public address:port of the newest lane connection (empty if never connected)");
         let table = r.snapshot();
         let addrs = r.sites_pub.lock().unwrap().clone();
-        let live = r.current.lock().unwrap().keys().cloned().collect::<std::collections::HashSet<_>>();
+        let live = r
+            .current
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
         let mut names: Vec<_> = table.sites.iter().collect();
         names.sort_by(|a, b| a.1.name.cmp(&b.1.name));
         for (k, site) in &names {
-            let _ = writeln!(o.s, "udp2nlane_site_info{{site=\"{}\",addr=\"{}\",rate_mbit=\"{}\"}} {}", esc(&site.name), esc(addrs.get(*k).map(|x| x.as_str()).unwrap_or("")), site.rate, live.contains(*k) as u8);
+            let _ = writeln!(
+                o.s,
+                "udp2nlane_site_info{{site=\"{}\",addr=\"{}\",rate_mbit=\"{}\"}} {}",
+                esc(&site.name),
+                esc(addrs.get(*k).map(|x| x.as_str()).unwrap_or("")),
+                site.rate,
+                live.contains(*k) as u8
+            );
         }
     }
     o.s
 }
 
 /// serve GET /metrics on `addr` forever (the same text for any path ending in /metrics; 404 otherwise)
-pub async fn serve(addr: String, list: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = (Vec<Labeled>, Option<Arc<Relay>>)> + Send>> + Send + Sync + 'static) {
+pub async fn serve(
+    addr: String,
+    list: impl Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = (Vec<Labeled>, Option<Arc<Relay>>)> + Send>,
+        > + Send
+        + Sync
+        + 'static,
+) {
     STARTED.get_or_init(Instant::now);
     let ln = match TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -297,7 +582,9 @@ pub async fn serve(addr: String, list: impl Fn() -> std::pin::Pin<Box<dyn std::f
     };
     let list = Arc::new(list);
     loop {
-        let Ok((mut c, _)) = ln.accept().await else { continue };
+        let Ok((mut c, _)) = ln.accept().await else {
+            continue;
+        };
         let list = list.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
@@ -306,7 +593,12 @@ pub async fn serve(addr: String, list: impl Fn() -> std::pin::Pin<Box<dyn std::f
                 _ => return,
             };
             let req = String::from_utf8_lossy(&buf[..n]);
-            let ok = req.starts_with("GET ") && req.split_whitespace().nth(1).map(|p| p.split('?').next().unwrap_or("").ends_with("/metrics")).unwrap_or(false);
+            let ok = req.starts_with("GET ")
+                && req
+                    .split_whitespace()
+                    .nth(1)
+                    .map(|p| p.split('?').next().unwrap_or("").ends_with("/metrics"))
+                    .unwrap_or(false);
             let (status, body) = if ok {
                 let (ss, relay) = list().await;
                 ("200 OK", render(&ss, relay.as_deref()))
@@ -326,5 +618,8 @@ fn process_cpu() -> Option<(f64, f64)> {
     let rest = &st[st.rfind(')')? + 2..];
     let f: Vec<&str> = rest.split_whitespace().collect();
     let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
-    Some((f.get(11)?.parse::<f64>().ok()? / tck, f.get(12)?.parse::<f64>().ok()? / tck))
+    Some((
+        f.get(11)?.parse::<f64>().ok()? / tck,
+        f.get(12)?.parse::<f64>().ok()? / tck,
+    ))
 }

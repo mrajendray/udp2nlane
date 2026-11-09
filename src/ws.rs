@@ -40,13 +40,21 @@ async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<String> {
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().skip(1).find_map(|l| {
         let (k, v) = l.split_once(':')?;
-        if k.trim().eq_ignore_ascii_case(name) { Some(v.trim()) } else { None }
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim())
+        } else {
+            None
+        }
     })
 }
 
 /// client side: send the Upgrade request and check the 101 answer
 /// returns the bytes this end wrote
-pub async fn client_upgrade<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, host: &str, path: &str) -> io::Result<u64> {
+pub async fn client_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    host: &str,
+    path: &str,
+) -> io::Result<u64> {
     let mut k = [0u8; 16];
     getrandom::getrandom(&mut k).unwrap();
     let key = B64.encode(k);
@@ -64,17 +72,30 @@ pub async fn client_upgrade<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, host: 
 }
 
 /// server side: read the request; answer 101 for a proper upgrade of `path`, a plain 404 for anything else. Some(bytes written) = upgraded.
-pub async fn server_upgrade<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, path: &str) -> io::Result<Option<u64>> {
+pub async fn server_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    path: &str,
+) -> io::Result<Option<u64>> {
     let head = read_head(s).await?;
     let first = head.lines().next().unwrap_or("");
     let mut it = first.split_whitespace();
     let (method, target) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-    let up = header(&head, "Upgrade").map(|v| v.eq_ignore_ascii_case("websocket")).unwrap_or(false);
-    let conn = header(&head, "Connection").map(|v| v.to_ascii_lowercase().contains("upgrade")).unwrap_or(false);
+    let up = header(&head, "Upgrade")
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    let conn = header(&head, "Connection")
+        .map(|v| v.to_ascii_lowercase().contains("upgrade"))
+        .unwrap_or(false);
     let ver = header(&head, "Sec-WebSocket-Version") == Some("13");
-    match (method == "GET" && target.split('?').next() == Some(path) && up && conn && ver, header(&head, "Sec-WebSocket-Key")) {
+    match (
+        method == "GET" && target.split('?').next() == Some(path) && up && conn && ver,
+        header(&head, "Sec-WebSocket-Key"),
+    ) {
         (true, Some(key)) => {
-            let proto = header(&head, "Sec-WebSocket-Protocol").filter(|p| p.split(',').any(|x| x.trim() == "udp2nlane.u2n4")).map(|_| "Sec-WebSocket-Protocol: udp2nlane.u2n4\r\n").unwrap_or("");
+            let proto = header(&head, "Sec-WebSocket-Protocol")
+                .filter(|p| p.split(',').any(|x| x.trim() == "udp2nlane.u2n4"))
+                .map(|_| "Sec-WebSocket-Protocol: udp2nlane.u2n4\r\n")
+                .unwrap_or("");
             let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{proto}\r\n", accept_key(key));
             s.write_all(resp.as_bytes()).await?;
             Ok(Some(resp.len() as u64))
@@ -119,7 +140,21 @@ pub struct WsRead<R> {
 
 impl<R: AsyncRead + Unpin> WsRead<R> {
     pub fn new(r: R, ctl: Ctl) -> Self {
-        WsRead { r, rb: vec![0u8; 64 << 10], pos: 0, end: 0, st: St::Header, left: 0, mask: [0; 4], masked: false, moff: 0, op: 0, ctl_buf: Vec::new(), ctl, closed: false }
+        WsRead {
+            r,
+            rb: vec![0u8; 64 << 10],
+            pos: 0,
+            end: 0,
+            st: St::Header,
+            left: 0,
+            mask: [0; 4],
+            masked: false,
+            moff: 0,
+            op: 0,
+            ctl_buf: Vec::new(),
+            ctl,
+            closed: false,
+        }
     }
 
     /// parse a frame header from rb[pos..end] if it is all there
@@ -130,7 +165,13 @@ impl<R: AsyncRead + Unpin> WsRead<R> {
         }
         let (b0, b1) = (a[0], a[1]);
         let l7 = (b1 & 0x7f) as usize;
-        let ext = if l7 == 126 { 2 } else if l7 == 127 { 8 } else { 0 };
+        let ext = if l7 == 126 {
+            2
+        } else if l7 == 127 {
+            8
+        } else {
+            0
+        };
         let masked = b1 & 0x80 != 0;
         let total = 2 + ext + if masked { 4 } else { 0 };
         if a.len() < total {
@@ -158,13 +199,14 @@ impl<R: AsyncRead + Unpin> WsRead<R> {
 fn unmask(buf: &mut [u8], mask: &[u8; 4], off: usize) {
     // 8-byte words once the key is aligned to the start of the word
     let mut i = 0;
-    while i < buf.len() && (off + i) % 4 != 0 {
+    while i < buf.len() && !(off + i).is_multiple_of(4) {
         buf[i] ^= mask[(off + i) % 4];
         i += 1;
     }
     let k = u32::from_ne_bytes(*mask) as u64;
     let key8 = k | (k << 32);
     let total = buf.len();
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     let mut chunks = buf[i..].chunks_exact_mut(8);
     for c in &mut chunks {
         let v = u64::from_ne_bytes(c.try_into().unwrap()) ^ key8;
@@ -178,14 +220,22 @@ fn unmask(buf: &mut [u8], mask: &[u8; 4], off: usize) {
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for WsRead<R> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let me = &mut *self;
         loop {
             if me.closed {
                 return Poll::Ready(Ok(())); // EOF
             }
             // refill the receive buffer when it is empty (a data payload larger than the caller's room is read straight into it below)
-            if me.pos == me.end && !(me.st == St::Data && me.left as usize >= out.remaining() && out.remaining() > 0) {
+            if me.pos == me.end
+                && !(me.st == St::Data
+                    && me.left as usize >= out.remaining()
+                    && out.remaining() > 0)
+            {
                 me.pos = 0;
                 me.end = 0;
                 let mut rbuf = ReadBuf::new(&mut me.rb);
@@ -229,7 +279,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for WsRead<R> {
                         if me.op == 8 {
                             me.closed = true;
                         } else if me.op == 9 {
-                            me.ctl.lock().unwrap().push_back((0xA, Vec::new())); // ping with no payload: empty pong
+                            me.ctl.lock().unwrap().push_back((0xA, Vec::new()));
+                            // ping with no payload: empty pong
                         }
                     }
                 }
@@ -291,7 +342,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for WsRead<R> {
                         me.st = St::Header;
                         match me.op {
                             8 => me.closed = true,
-                            9 => me.ctl.lock().unwrap().push_back((0xA, std::mem::take(&mut me.ctl_buf))),
+                            9 => me
+                                .ctl
+                                .lock()
+                                .unwrap()
+                                .push_back((0xA, std::mem::take(&mut me.ctl_buf))),
                             _ => {}
                         }
                     }
@@ -314,7 +369,15 @@ pub struct WsWrite<W> {
 
 impl<W: AsyncWrite + Unpin> WsWrite<W> {
     pub fn new(w: W, client: bool, ctl: Ctl) -> Self {
-        WsWrite { w, client, out: Vec::with_capacity(16 << 10), sent: 0, ctl, queued: false, wire: Arc::new(AtomicU64::new(0)) }
+        WsWrite {
+            w,
+            client,
+            out: Vec::with_capacity(16 << 10),
+            sent: 0,
+            ctl,
+            queued: false,
+            wire: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     fn frame(&mut self, op: u8, payload: &[u8]) {
@@ -361,13 +424,18 @@ impl<W: AsyncWrite + Unpin> WsWrite<W> {
         for (op, p) in q {
             let before = self.out.len();
             self.frame(op, &p[..p.len().min(125)]);
-            self.wire.fetch_add((self.out.len() - before) as u64, Relaxed);
+            self.wire
+                .fetch_add((self.out.len() - before) as u64, Relaxed);
         }
     }
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for WsWrite<W> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let me = &mut *self;
         if !me.queued {
             me.queue_pongs(); // counts its own bytes
@@ -419,7 +487,10 @@ mod tests {
 
     #[test]
     fn accept_key_matches_the_rfc_example() {
-        assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(
+            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
     }
 
     #[test]
@@ -430,7 +501,11 @@ mod tests {
                 let orig: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
                 let mut b = orig.clone();
                 unmask(&mut b, &mask, off);
-                let naive: Vec<u8> = orig.iter().enumerate().map(|(i, x)| x ^ mask[(off + i) % 4]).collect();
+                let naive: Vec<u8> = orig
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| x ^ mask[(off + i) % 4])
+                    .collect();
                 assert_eq!(b, naive, "off {off} len {len}");
                 unmask(&mut b, &mask, off);
                 assert_eq!(b, orig);
@@ -488,15 +563,24 @@ mod tests {
         a.write_all(&wire).await.unwrap();
         let mut got = Vec::new();
         r.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, b"hello", "fragments are concatenated, control frames never reach the stream");
-        assert_eq!(ctl.lock().unwrap().pop_front().unwrap(), (0xA, b"p1".to_vec()), "the ping is queued for a pong");
+        assert_eq!(
+            got, b"hello",
+            "fragments are concatenated, control frames never reach the stream"
+        );
+        assert_eq!(
+            ctl.lock().unwrap().pop_front().unwrap(),
+            (0xA, b"p1".to_vec()),
+            "the ping is queued for a pong"
+        );
     }
 
     #[tokio::test]
     async fn a_plain_http_request_gets_404_and_a_bad_accept_is_refused() {
         let (mut c, mut s) = duplex(4096);
         let srv = tokio::spawn(async move { server_upgrade(&mut s, PATH).await.unwrap() });
-        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
         let mut resp = vec![0u8; 12];
         c.read_exact(&mut resp).await.unwrap();
         assert_eq!(&resp, b"HTTP/1.1 404");

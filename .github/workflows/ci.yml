@@ -32,8 +32,6 @@ jobs:
   lint:
     name: fmt and clippy
     runs-on: ubuntu-latest
-    # advisory until the first formatting pass of the code lands; then remove continue-on-error
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

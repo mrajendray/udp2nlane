@@ -71,17 +71,57 @@ fn mean(it: impl Iterator<Item = f64>) -> f64 {
         s += x;
         n += 1.0;
     }
-    if n == 0.0 { 0.0 } else { s / n }
+    if n == 0.0 {
+        0.0
+    } else {
+        s / n
+    }
 }
 
 impl RateCtl {
     /// min / max / start in Mbit/s
     pub fn new(min: u64, max: u64, start: u64, loss_target: f64, delay_target: f64) -> RateCtl {
         let s = (start.clamp(min, max) * 1000) as f64;
-        RateCtl { min: (min * 1000) as f64, max: (max * 1000) as f64, r: s, c: if s >= (max * 1000) as f64 { s } else { s / 0.95 }, state: RState::Cruise, target: loss_target, dtarget: delay_target, t_ms: 0,
-            next_probe: 3000, interval: 4000, amp: 1.07, streak: 0, frozen_until: 0, ticks: VecDeque::new(), d: 0.0, sec_sent: 0.0, sec_retx: 0.0, sec_d: 0.0, sec_n: 0,
-            hist: VecDeque::new(), dhist: VecDeque::new(), above: 0, dhigh: 0, win_hi: 0, p_r0: s, p_t0: 0, p_base_g: 0.0, p_pass: false, last_ok: 0.0, p_g: 0.0, seed: 0x9E3779B97F4A7C15,
-            l_base: 0.0, d_base: 0.0, events: 0 }
+        RateCtl {
+            min: (min * 1000) as f64,
+            max: (max * 1000) as f64,
+            r: s,
+            c: if s >= (max * 1000) as f64 {
+                s
+            } else {
+                s / 0.95
+            },
+            state: RState::Cruise,
+            target: loss_target,
+            dtarget: delay_target,
+            t_ms: 0,
+            next_probe: 3000,
+            interval: 4000,
+            amp: 1.07,
+            streak: 0,
+            frozen_until: 0,
+            ticks: VecDeque::new(),
+            d: 0.0,
+            sec_sent: 0.0,
+            sec_retx: 0.0,
+            sec_d: 0.0,
+            sec_n: 0,
+            hist: VecDeque::new(),
+            dhist: VecDeque::new(),
+            above: 0,
+            dhigh: 0,
+            win_hi: 0,
+            p_r0: s,
+            p_t0: 0,
+            p_base_g: 0.0,
+            p_pass: false,
+            last_ok: 0.0,
+            p_g: 0.0,
+            seed: 0x9E3779B97F4A7C15,
+            l_base: 0.0,
+            d_base: 0.0,
+            events: 0,
+        }
     }
 
     fn jitter(&mut self, base: u64) -> u64 {
@@ -97,7 +137,11 @@ impl RateCtl {
             s += t.sent;
             r += t.retx;
         }
-        if s > 0.0 { r / s * 100.0 } else { 0.0 }
+        if s > 0.0 {
+            r / s * 100.0
+        } else {
+            0.0
+        }
     }
 
     fn g_mean(&self, n: usize) -> f64 {
@@ -139,7 +183,7 @@ impl RateCtl {
         if !self.d_base.is_finite() {
             self.d_base = self.d;
         }
-        let g3 = self.g_mean(3);
+        let _g3 = self.g_mean(3);
         let w3 = self.win_share(3);
         let w10 = self.win_share(10);
         let g5 = self.g_mean(5);
@@ -148,8 +192,16 @@ impl RateCtl {
         // emergency: a real overload (hard loss or a standing queue), judged against the floor
         if self.state != RState::Emergency && now_ms > 3000 {
             // lumpy retransmissions (one loss event = a burst of resent bytes) make 100-300 ms shares meaningless: judge an overload on a 1 s window
-            self.above = if w10 > self.l_base + 10.0 * self.target { self.above + 1 } else { 0 };
-            self.dhigh = if d_rise > self.dtarget { self.dhigh + 1 } else { 0 };
+            self.above = if w10 > self.l_base + 10.0 * self.target {
+                self.above + 1
+            } else {
+                0
+            };
+            self.dhigh = if d_rise > self.dtarget {
+                self.dhigh + 1
+            } else {
+                0
+            };
             if (self.above >= 2 || self.dhigh >= 2) && g5 > 0.0 {
                 self.r = (0.85 * g5).clamp(self.min, self.max);
                 self.c = g5.clamp(self.min, self.max);
@@ -190,7 +242,11 @@ impl RateCtl {
                     }
                     self.win_hi = 0;
                 }
-                let target = if self.c >= self.max { self.max } else { (0.95 * self.c).clamp(self.min, self.max) };
+                let target = if self.c >= self.max {
+                    self.max
+                } else {
+                    (0.95 * self.c).clamp(self.min, self.max)
+                };
                 let step = self.r * 0.015;
                 if self.r < target {
                     self.r = (self.r + step).min(target);
@@ -198,9 +254,17 @@ impl RateCtl {
                     self.r = (self.r - step).max(target);
                 }
                 let bind = mean(self.ticks.iter().rev().take(10).map(|t| t.binding));
-                if now_ms >= self.next_probe && now_ms >= self.frozen_until && bind > 0.5 && (self.streak > 0 || self.r >= 0.97 * target) {
+                if now_ms >= self.next_probe
+                    && now_ms >= self.frozen_until
+                    && bind > 0.5
+                    && (self.streak > 0 || self.r >= 0.97 * target)
+                {
                     // a climb continues from the last proven level (not from the slewed R); a first probe from R
-                    let base = if self.streak > 0 && self.last_ok > 0.0 { self.last_ok } else { self.r };
+                    let base = if self.streak > 0 && self.last_ok > 0.0 {
+                        self.last_ok
+                    } else {
+                        self.r
+                    };
                     let amp = self.amp.min(self.max / base); // never probe above MAX
                     if amp >= 1.02 {
                         self.p_r0 = base;
@@ -226,7 +290,9 @@ impl RateCtl {
                 } else if now_ms >= self.p_t0 + 300 {
                     let l = self.win_share(3);
                     self.p_g = self.g_mean(3);
-                    self.p_pass = l < (3.0 * self.target).max(2.0 * self.l_base + 0.6 * self.target) && d_rise < 0.6 * self.dtarget;
+                    self.p_pass = l
+                        < (3.0 * self.target).max(2.0 * self.l_base + 0.6 * self.target)
+                        && d_rise < 0.6 * self.dtarget;
                     self.r = (self.p_r0 * 0.93).max(self.min);
                     self.state = RState::Probe2;
                 }
@@ -297,11 +363,23 @@ mod tests {
             }
             let loss = loss.min(100.0);
             let sent = r * 100.0 / 8.0; // bytes in 100 ms (kbit/s * 0.1 s * 1000 / 8)
-            Sig { sent, retx: sent * loss / 100.0, g_kbit: r.min(k) * (1.0 - loss / 100.0), d_ms, binding: 1.0 }
+            Sig {
+                sent,
+                retx: sent * loss / 100.0,
+                g_kbit: r.min(k) * (1.0 - loss / 100.0),
+                d_ms,
+                binding: 1.0,
+            }
         }
     }
 
-    fn run(mut line: Line, secs: u64, start: u64, max: u64, target: f64) -> Vec<(u64, f64, f64, f64)> {
+    fn run(
+        mut line: Line,
+        secs: u64,
+        start: u64,
+        max: u64,
+        target: f64,
+    ) -> Vec<(u64, f64, f64, f64)> {
         let mut c = RateCtl::new(250, max, start, target, 5.0);
         let mut out = Vec::new();
         let mut r = c.r;
@@ -317,18 +395,31 @@ mod tests {
 
     #[allow(dead_code)]
     fn dump(v: &[(u64, f64, f64, f64)], from_s: u64, to_s: u64, every: usize) {
-        let l: Vec<String> = v.iter().filter(|x| x.0 >= from_s * 1000 && x.0 < to_s * 1000).step_by(every).map(|x| format!("{}:{:.0}", x.0 / 100, x.1)).collect();
+        let l: Vec<String> = v
+            .iter()
+            .filter(|x| x.0 >= from_s * 1000 && x.0 < to_s * 1000)
+            .step_by(every)
+            .map(|x| format!("{}:{:.0}", x.0 / 100, x.1))
+            .collect();
         eprintln!("{}", l.join(" "));
     }
 
     fn avg(v: &[(u64, f64, f64, f64)], from_s: u64, to_s: u64) -> f64 {
-        let w: Vec<f64> = v.iter().filter(|x| x.0 >= from_s * 1000 && x.0 < to_s * 1000).map(|x| x.1).collect();
+        let w: Vec<f64> = v
+            .iter()
+            .filter(|x| x.0 >= from_s * 1000 && x.0 < to_s * 1000)
+            .map(|x| x.1)
+            .collect();
         w.iter().sum::<f64>() / w.len() as f64
     }
 
     /// the 10th and 90th percentile of R: the 300 ms probe bursts (+7%) and drains (-7%) are by design and not part of the oscillation
     fn spread(v: &[(u64, f64, f64, f64)], from_s: u64, to_s: u64) -> (f64, f64) {
-        let mut w: Vec<f64> = v.iter().filter(|x| x.0 >= from_s * 1000 && x.0 < to_s * 1000).map(|x| x.1).collect();
+        let mut w: Vec<f64> = v
+            .iter()
+            .filter(|x| x.0 >= from_s * 1000 && x.0 < to_s * 1000)
+            .map(|x| x.1)
+            .collect();
         w.sort_by(|a, b| a.partial_cmp(b).unwrap());
         (w[w.len() / 10], w[w.len() * 9 / 10])
     }
@@ -337,37 +428,102 @@ mod tests {
     fn constant_loss_floor_holds_the_rate() {
         // 480 Mbit policer with a 0.3% loss floor on every lane; MAX 520: the old law read the floor as "bad" and kept cutting
         for floor in [0.0, 0.3, 0.5] {
-            let line = Line { cap: Box::new(|_| 480_000.0), floor, burst: false, queue: false, q_kbit: 0.0, qcap_ms: 60.0 };
+            let line = Line {
+                cap: Box::new(|_| 480_000.0),
+                floor,
+                burst: false,
+                queue: false,
+                q_kbit: 0.0,
+                qcap_ms: 60.0,
+            };
             let v = run(line, 90, 520, 520, 0.5);
-            if floor == 0.0 { dump(&v, 0, 40, 5); }
+            if floor == 0.0 {
+                dump(&v, 0, 40, 5);
+            }
             let a = avg(&v, 30, 90);
             let (lo, hi) = spread(&v, 30, 90);
             eprintln!("floor {floor}%: avg {a:.0} lo {lo:.0} hi {hi:.0}");
-            assert!(a >= 0.90 * 480.0 && a <= 0.97 * 480.0 + 5.0, "floor {floor}: average {a}");
-            assert!(lo >= a * 0.93 && hi <= a * 1.07, "floor {floor}: oscillation {lo}..{hi} around {a}");
+            assert!(
+                (0.90 * 480.0..=0.97 * 480.0 + 5.0).contains(&a),
+                "floor {floor}: average {a}"
+            );
+            assert!(
+                lo >= a * 0.93 && hi <= a * 1.07,
+                "floor {floor}: oscillation {lo}..{hi} around {a}"
+            );
         }
     }
 
     #[test]
     fn a_drop_is_tracked_and_the_recovery_is_fast() {
-        let line = Line { cap: Box::new(|t| if t >= 12_000 && t < 24_000 { 300_000.0 } else { 480_000.0 }), floor: 0.2, burst: false, queue: false, q_kbit: 0.0, qcap_ms: 60.0 };
+        let line = Line {
+            cap: Box::new(|t| {
+                if (12_000..24_000).contains(&t) {
+                    300_000.0
+                } else {
+                    480_000.0
+                }
+            }),
+            floor: 0.2,
+            burst: false,
+            queue: false,
+            q_kbit: 0.0,
+            qcap_ms: 60.0,
+        };
         let v = run(line, 60, 520, 520, 0.5);
         dump(&v, 20, 60, 5);
-        let t_drop = v.iter().find(|x| x.0 >= 12_000 && x.1 <= 300.0 * 1.0).map(|x| x.0).unwrap();
-        let t_rec = v.iter().find(|x| x.0 >= 24_000 && x.1 >= 0.9 * 480.0).map(|x| x.0).unwrap();
-        eprintln!("drop tracked after {} ms, 90% recovery after {} ms; avg 36..60 s {:.0}", t_drop - 12_000, t_rec - 24_000, avg(&v, 36, 60));
-        assert!(t_drop - 12_000 < 2_000, "drop tracked in {} ms", t_drop - 12_000);
+        let t_drop = v
+            .iter()
+            .find(|x| x.0 >= 12_000 && x.1 <= 300.0 * 1.0)
+            .map(|x| x.0)
+            .unwrap();
+        let t_rec = v
+            .iter()
+            .find(|x| x.0 >= 24_000 && x.1 >= 0.9 * 480.0)
+            .map(|x| x.0)
+            .unwrap();
+        eprintln!(
+            "drop tracked after {} ms, 90% recovery after {} ms; avg 36..60 s {:.0}",
+            t_drop - 12_000,
+            t_rec - 24_000,
+            avg(&v, 36, 60)
+        );
+        assert!(
+            t_drop - 12_000 < 2_000,
+            "drop tracked in {} ms",
+            t_drop - 12_000
+        );
         assert!(t_rec - 24_000 < 10_000, "recovery in {} ms", t_rec - 24_000);
         let a = avg(&v, 12, 24);
-        assert!(a <= 300.0 * 1.02 && a >= 0.85 * 300.0, "low phase average {a}");
+        assert!(
+            (0.85 * 300.0..=300.0 * 1.02).contains(&a),
+            "low phase average {a}"
+        );
     }
 
     #[test]
     fn a_queue_type_bottleneck_keeps_the_delay_excess_small() {
-        let line = Line { cap: Box::new(|t| if t >= 12_000 && t < 24_000 { 300_000.0 } else { 480_000.0 }), floor: 0.1, burst: false, queue: true, q_kbit: 0.0, qcap_ms: 60.0 };
+        let line = Line {
+            cap: Box::new(|t| {
+                if (12_000..24_000).contains(&t) {
+                    300_000.0
+                } else {
+                    480_000.0
+                }
+            }),
+            floor: 0.1,
+            burst: false,
+            queue: true,
+            q_kbit: 0.0,
+            qcap_ms: 60.0,
+        };
         let v = run(line, 60, 520, 520, 0.5);
         dump(&v, 10, 60, 5);
-        let worst = v.iter().filter(|x| x.0 >= 30_000).map(|x| x.3).fold(0.0, f64::max);
+        let worst = v
+            .iter()
+            .filter(|x| x.0 >= 30_000)
+            .map(|x| x.3)
+            .fold(0.0, f64::max);
         let a = avg(&v, 36, 60);
         eprintln!("queue case: worst delay after t=30 s {worst:.1} ms, avg 36..60 s {a:.0}");
         assert!(worst < 10.0, "delay excess {worst}");
@@ -376,7 +532,14 @@ mod tests {
 
     #[test]
     fn bursty_loss_does_not_collapse_the_rate() {
-        let line = Line { cap: Box::new(|_| 480_000.0), floor: 0.1, burst: true, queue: false, q_kbit: 0.0, qcap_ms: 60.0 };
+        let line = Line {
+            cap: Box::new(|_| 480_000.0),
+            floor: 0.1,
+            burst: true,
+            queue: false,
+            q_kbit: 0.0,
+            qcap_ms: 60.0,
+        };
         let v = run(line, 90, 520, 520, 0.5);
         let a = avg(&v, 30, 90);
         let (lo, _) = spread(&v, 30, 90);
