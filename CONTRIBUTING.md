@@ -35,6 +35,21 @@ accepted under the repository licence at the time.
 6. **Numbers.** Every number in the docs or the changelog comes from a measurement you can name (netns script and settings,
    or a real-link run with date and setup). Say when a result is lab-only or still open.
 
+## Scrub scan before every push
+
+This repository must not carry anything that identifies a particular private setup: host, site, user or place names,
+addresses outside the documentation ranges, e-mail addresses, home-directory paths, keys, or a commit identity other than the
+maintainer's. `scripts/scrub_scan.py` checks exactly that, over the objects a push would send, and `.githooks/pre-push` runs it
+and refuses the push on a hit. Enable it once per clone:
+
+    git config core.hooksPath .githooks
+
+Run it by hand with `scripts/scrub_scan.py` (everything reachable from HEAD), `--all` (every object) or `--range A..B`. It prints
+the check, the object and a count, never the matched text. The words it refuses are kept as salted hashes in
+`scripts/scrub_terms.txt`; add one with `scripts/scrub_scan.py --hash WORD >> scripts/scrub_terms.txt`. The allowed commit identity
+is in `scripts/scrub_identity.txt`. Use generic names in text and examples: site-a, site-b, vps-a, relay, 198.51.100.x,
+198.18.0.0/15, example.org.
+
 ## Reporting bugs
 
 Open an issue with `udp2nlane --version`, both command lines (keys removed), the `-stats` lines or `/metrics` output around
