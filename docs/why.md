@@ -80,7 +80,7 @@ real internet paths. Tables: [real link](../.agent/measurements/real-link.md), [
   hand-over), a per-lane send-rate cap, GRO/GSO and batched sends.
 - **TCP lanes** tuned per socket (BBR, `TCP_NOTSENT_LOWAT`, user timeout), lossless replay on lane death, scheduled rest
   across BBR's ProbeRTT, re-dial of a lane that keeps retransmitting.
-- **Latency control**: CoDel intake queue (`-intake-delay`, default 2 ms since 0.0.58), one token bucket for the whole session
+- **Latency control**: CoDel intake queue (`-intake-delay`, default 5 ms), one token bucket for the whole session
   (`-rate-total`), sizes expressed as time.
 - **Identities** like WireGuard keys: Ed25519 key pairs, a peers file of allowed clients, mutual authentication.
 - **Relay mode**: two sites behind NAT meet at a relay through static channel routes; away devices reach a site through a

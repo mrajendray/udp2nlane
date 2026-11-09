@@ -31,7 +31,7 @@ MPTCP did not reach the speed. udp2nlane stripes every datagram over all lanes *
 ## 3. How a datagram travels
 1. **Intake** (UDP reader, `recvmmsg` batch 32). Datagrams <= 150 bytes (WireGuard keepalives, small interactive) take the **fast path**: sent
    at once on the two least loaded lanes (hedge; WireGuard's replay window drops the second copy), served first, never waiting for order.
-2. Everything else enters the **intake queue** (`-intake-delay`, default 2 ms since 0.0.58, 5 ms before) with **CoDel** (RFC 8289: target = the flag, interval =
+2. Everything else enters the **intake queue** (`-intake-delay`, default 5 ms) with **CoDel** (RFC 8289: target = the flag, interval =
    max(100 ms, 5 x RTT)); the queue is the one place where latency is spent on purpose. A safety cap of 250 ms of the rate (or 16 MB) tail-drops.
 3. The dispatcher takes the head, passes the **token bucket** (`-rate-total`, one bucket for all lanes, 5 ms deep) and queues the frame on
    the lane with the lowest **score** = queue depth + `-lane-weight` x (the lane's retransmitted share over 3 s relative to the median, capped at 20).
