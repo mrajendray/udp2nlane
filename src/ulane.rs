@@ -259,7 +259,6 @@ pub struct UState {
     pub retx_bytes: AtomicU64,
     pub retx_aged: AtomicU64, // lost frames not retransmitted: older than wait_ns / 2
     pub retx_giveup: AtomicU64, // lost frames not retransmitted: two attempts used
-    pub retx_capped: AtomicU64, // lost frames not retransmitted: the 10 % storm bound of this lane
     pub retx_hedged: AtomicU64, // lost fast-path frames not retransmitted: -hedge 1 sent a twin
     pub retx_spurious_judged: AtomicU64, // datagrams judged lost whose ORIGINAL was acked afterwards (the retransmit was spurious): counted from the ack window
     pub spur_bytes: AtomicU64,
@@ -270,10 +269,6 @@ pub struct UState {
     pub pto_total: AtomicU64,
     pub handed_over: AtomicU64, // frames of a dead connection's store given to the other lanes
     pub slid: AtomicU64, // frames whose datagram slid out of the ack window unjudged (not repaired)
-    cap_t0: AtomicI64,
-    cap_wb0: AtomicU64,
-    cap_prev: AtomicU64,
-    cap_retx: AtomicU64, // storm bound window (1 s)
 }
 
 /// the inflight store: datagram (pn, number of frames) in send order, and the frames of all of them flat in the same order (one allocation-free push per frame)
@@ -333,7 +328,6 @@ impl UState {
             (&self.retx_bytes, &p.retx_bytes),
             (&self.retx_aged, &p.retx_aged),
             (&self.retx_giveup, &p.retx_giveup),
-            (&self.retx_capped, &p.retx_capped),
             (&self.retx_hedged, &p.retx_hedged),
             (&self.retx_spurious_judged, &p.retx_spurious_judged),
             (&self.spur_bytes, &p.spur_bytes),
@@ -411,7 +405,6 @@ impl UState {
             retx_bytes: AtomicU64::new(0),
             retx_aged: AtomicU64::new(0),
             retx_giveup: AtomicU64::new(0),
-            retx_capped: AtomicU64::new(0),
             retx_hedged: AtomicU64::new(0),
             retx_spurious_judged: AtomicU64::new(0),
             spur_bytes: AtomicU64::new(0),
@@ -428,10 +421,6 @@ impl UState {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
-            cap_t0: AtomicI64::new(0),
-            cap_wb0: AtomicU64::new(0),
-            cap_prev: AtomicU64::new(0),
-            cap_retx: AtomicU64::new(0),
             k0: 0,
             k1: 0,
             tx_dir: 0,
@@ -782,16 +771,6 @@ impl UState {
         if wait_ns < srtt_ns * 5 / 2 + 5_000_000 && !WAIT_WARNED.swap(true, Relaxed) {
             eprintln!("udp2nlane: the reorder wait ({} ms) is below 2.5 x the lane RTT + 5 ms ({} ms): a retransmitted frame may arrive after the receiver skipped it", wait_ns / 1_000_000, (srtt_ns * 5 / 2 + 5_000_000) / 1_000_000);
         }
-        // storm bound (G): retransmit bytes per lane-second <= 10 % of what the lane sent in the previous second (at least 30 kB)
-        if now - self.cap_t0.load(Relaxed) >= 1_000_000_000 {
-            let wb = l.wb.load(Relaxed);
-            self.cap_prev
-                .store(wb.saturating_sub(self.cap_wb0.load(Relaxed)), Relaxed);
-            self.cap_wb0.store(wb, Relaxed);
-            self.cap_t0.store(now, Relaxed);
-            self.cap_retx.store(0, Relaxed);
-        }
-        let allowed = (self.cap_prev.load(Relaxed) / 100 * s.cfg.retx_cap).max(30_000);
         let mut gave_up: Vec<u32> = Vec::new();
         let mut pool = l.fpool.lock().unwrap();
         for (fr, sent_ns) in lost {
@@ -822,14 +801,7 @@ impl UState {
                 if !fast {
                     gave_up.push(seq);
                 }
-            } else if s.cfg.retx_cap > 0 && self.cap_retx.load(Relaxed) + fr.len() as u64 > allowed
-            {
-                self.retx_capped.fetch_add(1, Relaxed);
-                if !fast {
-                    gave_up.push(seq);
-                }
             } else {
-                self.cap_retx.fetch_add(fr.len() as u64, Relaxed);
                 self.retx_frames.fetch_add(1, Relaxed);
                 self.retx_bytes.fetch_add(fr.len() as u64, Relaxed);
                 if !fast {

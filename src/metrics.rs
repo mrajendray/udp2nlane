@@ -398,7 +398,6 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_lane_udp_retx_bytes_total", "counter", "bytes retransmitted (charged to the bucket)", |u| u.retx_bytes.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_retx_aged_total", "counter", "lost frames not retransmitted: older than half the reorder wait", |u| u.retx_aged.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_retx_giveup_total", "counter", "lost frames not retransmitted: two attempts used", |u| u.retx_giveup.load(Relaxed) as f64),
-        ("udp2nlane_lane_udp_retx_capped_total", "counter", "lost frames not retransmitted: the 10 percent storm bound", |u| u.retx_capped.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_retx_hedged_total", "counter", "lost fast-path frames not retransmitted: the hedge twin is their repair", |u| u.retx_hedged.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_spurious_total", "counter", "datagrams judged lost whose original was acked afterwards (the retransmit was spurious)", |u| u.retx_spurious_judged.load(Relaxed) as f64),
         ("udp2nlane_lane_udp_spurious_bytes_total", "counter", "frame bytes of those datagrams", |u| u.spur_bytes.load(Relaxed) as f64),

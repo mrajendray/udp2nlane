@@ -370,7 +370,6 @@ struct Cfg {
     cap_rule: u8, // -cap-rule 0|1|2|3 (default 2; 3 = the delay branch anchors the cap on the lane's delivery rate: cap = min(cap, 0.95 x best of the last 8 windows) when delay > floor + 5 ms, 2 windows of hold, growth only below floor + 3 ms): 1 = the cap cuts on loss only with a delay rise (> 2 % and delay > floor + 5 ms over two 1 MB judgements) or on loss > 10 % (policer), and climbs back to the pre-cut level at x1.1 per window after ANY cut (memory 60 s); 2 = the same signal, the fast climb only after a loss cut (a delay cut means the queue was real: no fast climb); 0 = the 0.0.50 rule (> 2 % twice)
     lanes_udp: usize, // -lanes-udp K: with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP (default: all lanes UDP while the session is on UDP)
     lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
-    retx_cap: u64, // -lane-retx-cap PERCENT (default 0 = no cap; 10 or 30 collapsed a stream with one bad lane because every capped frame stalls the reorder buffer, see UDPLANE 19): retransmit bytes per lane-second are capped at this share of what the lane sent in the previous second (at least 30 kB)
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
     lane_gso: bool, // -lane-gso 1: UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
@@ -386,7 +385,6 @@ struct Cfg {
     connect_ws: String, // -connect-ws HOST:PORT (client): all lanes over WebSocket (HTTP Upgrade on /u2n)
     forward: String,
     lanes: usize,
-    rcvlowat: usize, // -rcvlowat BYTES: ceiling of the adaptive SO_RCVLOWAT on lane sockets (0 = off): one wake-up brings up to ~2 ms of data instead of one segment
     udp_gso: bool, // -udp-gso 1: equal-sized datagrams towards the local UDP socket go out with UDP_SEGMENT (one skb per run)
     metrics: Option<String>, // -metrics ADDR: Prometheus text over HTTP (v0.0.28)
     key_file: Option<String>, // -key-file PATH: this end's private key (base64 seed; `udp2nlane genkey`)
@@ -404,14 +402,12 @@ struct Cfg {
     queue: usize,
     wait: Duration,
     stats: Duration,
-    fast: usize,    // datagrams of at most this many bytes take the fast path (0 = off)
-    hedge: bool,    // fast-path datagrams are sent on two lanes (WireGuard drops the duplicate)
-    batch: usize,   // recvmmsg/sendmmsg batch size (1 = off)
-    poll: Duration, // how often TCP_INFO is read
+    fast: usize,  // datagrams of at most this many bytes take the fast path (0 = off)
+    hedge: bool,  // fast-path datagrams are sent on two lanes (WireGuard drops the duplicate)
+    batch: usize, // recvmmsg/sendmmsg batch size (1 = off)
     kill0: u64, // test only: lane 0 closes its connection after writing this many frames (0 = off)
     user_timeout: u32, // -user-timeout MS: TCP_USER_TIMEOUT on every lane, a lane with unacknowledged data for this long is closed (0 = off)
     session_idle: Duration, // server: a session with no live lane and no traffic for this long is removed
-    testrest: Option<(usize, i64, i64)>, // test only: -test-rest K:FROM_MS:TO_MS: lane K gets no frames (fast path included) between those times after the first datagram
     intake: Duration, // -intake-delay MS: user-space intake queue with CoDel (target = this value, interval 100 ms); zero = off
     redial: bool, // -lane-redial 1 (client): a lane whose retransmitted share stays far above the others' is closed with a reset and dialled again from a new source port
     queue_ms: Duration, // -queue-ms MS (v0.0.17): per-lane queue limit = lane rate x MS / 1400 frames, floor 16, ceiling 1024 (0 = off)
@@ -433,6 +429,9 @@ struct Cfg {
     pacing: u64, // -pacing-total MBIT: SO_MAX_PACING_RATE on every lane = total / lanes (0 = off)
     testdrop: u64, // test only: the writer silently skips every Nth data frame (simulates a frame lost on the wire)
 }
+
+/// TCP_INFO poll period of the lanes. 25 ms is the value chosen in 0.0.4 when the lane state loop was written; it was the -poll flag until 0.0.57.
+const LANE_POLL: Duration = Duration::from_millis(25);
 
 fn dur(s: &str) -> Duration {
     if let Some(v) = s.strip_suffix("ms") {
@@ -456,7 +455,6 @@ fn parse(args: &[String]) -> Cfg {
         cap_rule: 4,
         lanes_udp: usize::MAX,
         lane_cap: true,
-        retx_cap: 0,
         gather_us: 1000,
         lane_gro: true,
         lane_gso: false,
@@ -471,7 +469,6 @@ fn parse(args: &[String]) -> Cfg {
         tls_client: None,
         forward: String::new(),
         lanes: 4,
-        rcvlowat: 0,
         udp_gso: true,
         metrics: None,
         key_file: None,
@@ -492,10 +489,8 @@ fn parse(args: &[String]) -> Cfg {
         fast: 150,
         hedge: true,
         batch: 32,
-        poll: Duration::from_millis(25),
         kill0: 0,
         testdrop: 0,
-        testrest: None,
         intake: Duration::from_millis(5),
         queue_ms: Duration::from_millis(25),
         lowat_ms: Duration::from_millis(4),
@@ -534,7 +529,6 @@ fn parse(args: &[String]) -> Cfg {
             "cap-rule" => c.cap_rule = v.parse().unwrap_or(4),
             "lanes-udp" => c.lanes_udp = v.parse().unwrap_or(usize::MAX),
             "lane-cap" => c.lane_cap = v != "0",
-            "lane-retx-cap" => c.retx_cap = v.parse().unwrap_or(0),
             "lane-gather-us" => c.gather_us = v.parse().unwrap_or(0),
             "lane-gro" => c.lane_gro = v != "0",
             "listen-udp" => c.listen_udp = v,
@@ -548,7 +542,6 @@ fn parse(args: &[String]) -> Cfg {
             "connect-ws" => c.connect_ws = v,
             "forward" => c.forward = v,
             "lanes" => c.lanes = v.parse().unwrap_or(8),
-            "rcvlowat" => c.rcvlowat = v.parse().unwrap_or(0),
             "udp-gso" => c.udp_gso = v == "1",
             "metrics" => c.metrics = Some(v),
             "threads" => {} // read before the runtime starts (main)
@@ -605,15 +598,8 @@ fn parse(args: &[String]) -> Cfg {
             "stats" => c.stats = dur(&v),
             "fast" => c.fast = v.parse().unwrap_or(0),
             "hedge" => c.hedge = v == "1",
-            "poll" => c.poll = dur(&v),
             "test-drop-every" => c.testdrop = v.parse().unwrap_or(0),
             "pacing-total" => c.pacing = v.parse().unwrap_or(0),
-            "test-rest" => {
-                let p: Vec<i64> = v.split(':').filter_map(|x| x.parse().ok()).collect();
-                if p.len() == 3 {
-                    c.testrest = Some((p[0] as usize, p[1] * 1_000_000, p[2] * 1_000_000));
-                }
-            }
             "intake-delay" => c.intake = dur(&v),
             "rate-auto" => {
                 let p: Vec<u64> = v.split(':').filter_map(|x| x.parse().ok()).collect();
@@ -667,7 +653,6 @@ fn parse(args: &[String]) -> Cfg {
         c.lowat_ms = Duration::ZERO;
         c.queue_ms = Duration::ZERO;
         c.rate_auto = None;
-        c.rcvlowat = 0;
         c.pacing = 0;
     }
     c
@@ -1125,8 +1110,8 @@ struct Session {
     overflow_skips: AtomicU64,
     bucket: Mutex<(f64, Instant)>, // token bucket: bytes available (negative = reserved by waiting senders), last refill
     bucket_blocked_ns: AtomicU64,
-    first_tx: AtomicI64,   // time of the first datagram (test-rest clock)
-    epoch_mine: u64,       // server: random per session object (0 = epoch mode off)
+    first_tx: AtomicI64, // time of the first datagram (origin of the cwnd4 trace times)
+    epoch_mine: u64,     // server: random per session object (0 = epoch mode off)
     epoch_seen: AtomicU64, // client: the epoch of the server session we are talking to (0 = none yet)
     reset_gen: AtomicU64,  // bumped on every reset: writers drop what they hold
     resets: AtomicU64,
@@ -2439,7 +2424,7 @@ impl Session {
     /// every 25 ms: read TCP_INFO of each live lane (lane-state counters, RTT, queue limit from the pacing rate)
     async fn poll_lanes(self: Arc<Self>) {
         loop {
-            sleep(self.cfg.poll).await;
+            sleep(LANE_POLL).await;
             for l in &self.lanes {
                 let fd = l.fd.load(Relaxed);
                 if fd < 0 || !l.alive.load(Relaxed) {
@@ -2653,12 +2638,6 @@ impl Session {
             if !l.alive.load(Relaxed) || Some(l.idx) == not || l.resting.load(Relaxed) {
                 continue;
             }
-            if let Some((k, from, to)) = self.cfg.testrest {
-                let t0 = self.first_tx.load(Relaxed);
-                if l.idx == k && t0 != 0 && (from..to).contains(&(now_ns() - t0)) {
-                    continue;
-                }
-            }
             let q = l.qlen.load(Relaxed);
             if !fast && q >= l.cap.load(Relaxed) {
                 continue;
@@ -2801,7 +2780,7 @@ impl Session {
         let Some(l) = self.pick(None, false) else {
             return false;
         };
-        if self.cfg.testrest.is_some() && self.first_tx.load(Relaxed) == 0 {
+        if self.first_tx.load(Relaxed) == 0 {
             let _ = self
                 .first_tx
                 .compare_exchange(0, now_ns(), Relaxed, Relaxed);
@@ -3695,8 +3674,6 @@ fn now_ns() -> i64 {
 
 // ------------------------------------------------------------------ lane I/O
 /// lane reader: reads straight into one big buffer and parses the frames in place (no BufReader copy, no read_exact per header/payload).
-/// -rcvlowat: while the lane carries a lot, SO_RCVLOWAT is raised to about 2 ms of data (at most the flag's value) so one wake-up brings a full read;
-/// the read has a 10 ms timeout while the mark is raised, and the mark falls back to 1 when the lane goes quiet, so a lone small frame waits at most 10 ms.
 /// parse and deliver every complete frame in buf[start..end] (the one in-place loop shared by the stream reader and the UDP lane); returns the new start, or None if the session is gone
 async fn consume_frames(
     s: &Session,
@@ -3766,11 +3743,6 @@ async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
     const MAXFRAME: usize = HDR + 1 + 16383;
     let mut buf: Vec<u8> = vec![0u8; BUF];
     let (mut start, mut end) = (0usize, 0usize);
-    let max_lowat = s.cfg.rcvlowat as i32;
-    let (mut win_t, mut win_bytes, mut lowat) = (Instant::now(), 0usize, 1i32);
-    let set_lowat = |l: &Lane, v: i32| {
-        setsockopt_int(l.fd.load(Relaxed), libc::SOL_SOCKET, libc::SO_RCVLOWAT, v)
-    };
     loop {
         // every complete frame in the buffer
         match consume_frames(&s, &l, &buf, start, end).await {
@@ -3785,44 +3757,11 @@ async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
             end -= start;
             start = 0;
         }
-        let rd = if lowat > 1 {
-            match timeout(Duration::from_millis(10), r.read(&mut buf[end..])).await {
-                Ok(x) => x,
-                Err(_) => {
-                    // quiet: back to waking up for every segment
-                    set_lowat(&l, 1);
-                    lowat = 1;
-                    win_t = Instant::now();
-                    win_bytes = 0;
-                    continue;
-                }
-            }
-        } else {
-            r.read(&mut buf[end..]).await
-        };
+        let rd = r.read(&mut buf[end..]).await;
         match rd {
             Ok(0) | Err(_) => return,
             Ok(k) => {
                 end += k;
-                if max_lowat > 1 {
-                    win_bytes += k;
-                    let el = win_t.elapsed();
-                    if el >= Duration::from_millis(10) {
-                        let per_ms = win_bytes as f64 / (el.as_secs_f64() * 1000.0);
-                        let target = ((per_ms * 2.0) as i32).clamp(1, max_lowat);
-                        let target = if target < 4096 { 1 } else { target };
-                        if target != lowat
-                            && (target == 1
-                                || lowat == 1
-                                || ((target - lowat).abs() as f64) > 0.25 * lowat as f64)
-                        {
-                            set_lowat(&l, target);
-                            lowat = target;
-                        }
-                        win_t = Instant::now();
-                        win_bytes = 0;
-                    }
-                }
             }
         }
     }
