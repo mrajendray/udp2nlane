@@ -32,3 +32,10 @@
 The traced real-line TCP matrix (one sweep, intake 5 against 2, a plain arm every third round) repeated with both flags on:
 skipped frames per re-dial 0, re-dials per run at least halved, goodput within 2 %, p50 within 1 ms; plus the lab reproduction still firing
 exactly once per loss run with the floor on (the rule still catches a truly bad lane: 3 % on one lane is above max(0, 0.5 %)).
+
+## After v0.1
+- Where do the 215-256 ms of the hand-over go in the lab when the receiving lanes' queues are empty (depths 0 at 370 Mbit) and the RTT is 20 ms?
+  Timestamps on the sender for: the reset seen -> the lane task ended -> the requeue done -> the first replayed frame written, will show whether the
+  death detection or the writer's exit holds it. A faster hand-over would make the wait extension rarely needed.
+- The server-direction retransmit share (the sender reports its per-lane share) for fewer needless re-dials: once a re-dial costs nothing, a re-dial
+  of an ordinary lane is neutral, so this is an improvement, not a release condition.
