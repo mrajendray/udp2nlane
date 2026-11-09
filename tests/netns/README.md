@@ -21,6 +21,7 @@ Start with the fault suite, which is run on every release:
 | `udp_test.sh`, `repair_test.sh`, `gro_test.sh`, `cpu_gate.sh`, `attack.py` | UDP lanes: loss repair and cap under shaped links, GRO/GSO, CPU per Mbit, handshake flood |
 | `ns_up.sh`, `ns_loss.sh`, `ns_pol.sh`, `ns_wg3.sh` | building blocks: namespaces, loss, policer, WireGuard over the tool |
 | `metrics_test.py` | the Prometheus text format of `-metrics` |
+| `latency_bar.py` | the latency bar: tier T1 / T2 / T3 / DEGRADED / VOID of one cell from B, L, p50, p95 ([limits](../../docs/handbook/limits.md#the-latency-bar)); `--selftest` checks the rules |
 
 Environment: `U2N_LOCK` (default `/tmp/u2nbench/lock`) is an exclusive lock some suites take so that two runs never share the
 namespaces; `/tmp/soak.pause` is created while a suite runs so that a soak on the same host can pause its load.

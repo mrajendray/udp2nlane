@@ -48,8 +48,10 @@ For a standing queue (3 min or more at the bottleneck) the loaded tiers apply an
 
 - **Goal and floor:** the goal for v0.1 is T2 in every measured cell; a release ships only with T3 or better in every cell. T1 is what the cap is tuned toward.
 - **Tail:** the p95 must stay within 10 ms of the p50 tier reached (read as: p95 not above the tier's bar + 10 ms); the tier counts only if the tail holds.
-- **Line-limited escape:** where W itself is above a tier's bar, the cell passes at that tier if the lane's p50 is within 5 ms of W.
+- **Line-limited escape:** where W itself is above a tier's bar, the cell passes at that tier if the lane's p50 is within 5 ms of W. Inside the escape the tail is compared like with like: the lane's p95 within 10 ms of plain WireGuard's own p95 in the same round (W95 + 10).
 - **Shared bottleneck (cross traffic):** no absolute bar; the lane's p50 and p95 must not be above plain WireGuard and not above TCP lanes under the same load.
+
+The rules are implemented in `tests/netns/latency_bar.py` (`tier()`, CLI `latency_bar.py B L P50 P95 [loaded|idle|standing] [W] [DRIFT] [W95]`, rule checks with `--selftest`).
 
 Test results name the tier per cell (T1, T2, T3, DEGRADED or VOID) together with B, L and A. Measured example: a 450 Mbit shaped line with an idle raw ping of 20.1 ms
 and no loss has the bars T1 25.1, T2 30.1 and T3 35.1 ms; a loaded p50 of 31.5 ms is T3, with a p95 limit of 45.1 ms. The test scripts (`tests/netns/`) print B
