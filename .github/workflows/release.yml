@@ -5,10 +5,13 @@ name: release
 # presses "Publish" by hand.
 # workflow_dispatch is the dry run: it builds a given ref (a branch, a tag or a commit) the same way and opens a draft named
 # dryrun-<commit>. A draft does not create its tag until it is published, so a dry run creates no tag. Delete the draft
-# afterwards.
+# afterwards. GitHub dispatches only workflows that are on the default branch; until this file is on main, a pull request
+# that changes this file runs the same dry run on the pull request's head (drafts only from branches of this repository).
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
   workflow_dispatch:
     inputs:
       ref:
@@ -39,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.ref }}
           fetch-depth: 0          # build.rs puts the git hash into --version
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -87,7 +90,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.ref }}
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
@@ -117,6 +120,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"; echo "title=$title" >> "$GITHUB_OUTPUT"; echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "== tag $tag, title: $title"; echo "== files:"; ls -l dist; echo "== notes:"; cat notes.md
       - name: create the draft (never published here)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
