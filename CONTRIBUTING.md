@@ -44,6 +44,8 @@ and refuses the push on a hit. Enable it once per clone:
 
     git config core.hooksPath .githooks
 
+The same hook refuses a push whose tip still holds merge conflict markers in a tracked file (`scripts/check_conflict_markers.sh [REF]`, also a CI step): a `<<<<<<<` or `>>>>>>>` line at the start of a line.
+
 Run it by hand with `scripts/scrub_scan.py` (everything reachable from HEAD), `--all` (every object) or `--range A..B`. It prints
 the check, the object and a count, never the matched text. The words it refuses are kept as salted hashes in
 `scripts/scrub_terms.txt`; add one with `scripts/scrub_scan.py --hash WORD >> scripts/scrub_terms.txt`. The allowed commit identity
