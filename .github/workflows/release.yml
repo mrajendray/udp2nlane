@@ -1,0 +1,125 @@
+name: release
+
+# A v* tag push builds both static binaries from the tag, tests the x86-64 one, and opens a DRAFT GitHub release with the
+# tag's CHANGELOG section and the sha256 sums. Nothing is ever published by this workflow: the maintainer reads the draft and
+# presses "Publish" by hand.
+# workflow_dispatch is the dry run: it builds a given ref (a branch, a tag or a commit) the same way and opens a draft named
+# dryrun-<commit>. A draft does not create its tag until it is published, so a dry run creates no tag. Delete the draft
+# afterwards.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: branch, tag or commit to build
+        required: true
+        default: main
+      version:
+        description: "CHANGELOG section for the notes (default: the version in Cargo.toml at that ref)"
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: static build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0          # build.rs puts the git hash into --version
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: C toolchain for ring
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.arch }}" = x86_64 ]; then sudo apt-get install -y musl-tools; else sudo apt-get install -y gcc-aarch64-linux-gnu; fi
+      - name: build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: unit tests (x86-64)
+        if: matrix.arch == 'x86_64'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo test --release --locked --target ${{ matrix.target }}
+      - name: loopback test on the release binary (x86-64)
+        if: matrix.arch == 'x86_64'
+        run: tests/integration/loopback.sh target/${{ matrix.target }}/release/udp2nlane
+      - name: name, check and hash the binary
+        id: bin
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          out="udp2nlane-${ver}-${{ matrix.arch }}-linux-musl"
+          cp "target/${{ matrix.target }}/release/udp2nlane" "$out"
+          file "$out"
+          file "$out" | grep -qE 'statically linked|static-pie linked' || { echo "not a static binary"; exit 1; }
+          if [ "${{ matrix.arch }}" = x86_64 ]; then ./"$out" --version; fi
+          sha256sum "$out" | tee "$out.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.arch }}
+          path: udp2nlane-*-linux-musl*
+
+  release:
+    name: draft release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: dist
+      - name: version, tag and notes
+        id: meta
+        env:
+          IN_VERSION: ${{ inputs.version }}
+        run: |
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sha=$(git rev-parse HEAD)
+          if [ "${{ github.event_name }}" = push ]; then
+            tag="${GITHUB_REF_NAME}"; ver="${tag#v}"
+            [ "$ver" = "$cargo_ver" ] || { echo "tag $tag does not match Cargo.toml version $cargo_ver"; exit 1; }
+            title="udp2nlane $ver"
+          else
+            ver="${IN_VERSION:-$cargo_ver}"; tag="dryrun-${sha:0:8}"
+            title="DRY RUN udp2nlane $ver (${sha:0:8}, not for publishing)"
+          fi
+          # the notes: the CHANGELOG section "## VERSION (" up to the next "## " heading
+          awk -v v="$ver" 'index($0, "## " v " (") == 1 {on = 1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "no CHANGELOG section for $ver"; exit 1; }
+          { echo; echo "### Binaries (static, Linux)"; echo; echo '```'; cat dist/*.sha256; echo '```';
+            echo; echo "Built from commit $sha. Check a download with \`sha256sum -c\` against the line above."; } >> notes.md
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"; echo "title=$title" >> "$GITHUB_OUTPUT"; echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "== tag $tag, title: $title"; echo "== files:"; ls -l dist; echo "== notes:"; cat notes.md
+      - name: create the draft (never published here)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.meta.outputs.tag }}" --draft --target "${{ steps.meta.outputs.sha }}" \
+            --title "${{ steps.meta.outputs.title }}" --notes-file notes.md dist/*
+          gh release view "${{ steps.meta.outputs.tag }}" --json isDraft,name,tagName,assets --jq '{isDraft,name,tagName,assets:[.assets[].name]}'
