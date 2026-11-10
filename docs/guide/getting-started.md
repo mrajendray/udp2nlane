@@ -13,6 +13,10 @@ sudo install -m 755 target/release/udp2nlane /usr/local/bin/
 udp2nlane --version
 ```
 
+TCP lanes use the BBR congestion control (`-cc bbr`, the default). Check that your kernel offers it to an ordinary user:
+`cat /proc/sys/net/ipv4/tcp_allowed_congestion_control` must list `bbr`. If it does not, load it and allow it
+(`sudo modprobe tcp_bbr`, then add `bbr` to `net.ipv4.tcp_allowed_congestion_control`), or run both ends with `-cc cubic`.
+
 For a small aarch64 router, see [router build](../howto/router-build.md). Both ends must run the **same version**: the wire
 format changes between some 0.0.x versions.
 
@@ -70,7 +74,10 @@ that depends on the line; the other defaults are the tested recipe.
 
 ## 5. Check it works
 
-- The client prints a stats line every 10 s (`-stats`); healthy means `skipped 0`, `late 0`, `overflow 0` and every lane `up`.
+- Every lane prints `[lane] lane N: up on TRANSPORT` on the client's stderr once it is connected; a lane that cannot connect
+  prints why ([troubleshooting](../troubleshooting.md)).
+- The client prints a stats line every 10 s (`-stats`); healthy means `skipped=0`, `late=0` and `overflow=0`, and
+  `delivered=` growing while traffic flows.
 - `wg show` on both ends shows a recent handshake; `ping` the far WireGuard address.
 - Add `-metrics 127.0.0.1:9100` and read `curl -s 127.0.0.1:9100/metrics` ([metrics how-to](../howto/metrics.md)).
 

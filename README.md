@@ -52,8 +52,10 @@ Where each number comes from: [docs/why.md](docs/why.md).
 ## Five minutes to a tunnel
 
 ```sh
-# 1. build it (Linux, Rust); make a key pair for each side with: udp2nlane genkey > x.key ; udp2nlane pubkey < x.key
-cargo build --release
+# 1. build it (Linux, Rust) and put it on the PATH, on both machines
+cargo build --release && sudo install -m 755 target/release/udp2nlane /usr/local/bin/
+#    make a key pair on each side; pubkey prints the public half that the other side needs
+udp2nlane genkey > server.key ; udp2nlane pubkey < server.key     # (client.key on the client)
 
 # 2. on your VPS: listen for lanes and hand the packets to the WireGuard there
 #    (the file "peers" holds one line: site my-home CLIENT_PUBLIC_KEY)
@@ -64,6 +66,8 @@ udp2nlane client -listen 127.0.0.1:3400 -connect 198.51.100.10:8300 -key-file cl
 ```
 
 Then point your home WireGuard at the client: `Endpoint = 127.0.0.1:3400` and `MTU = 1380`.
+These lanes are TCP lanes, which use BBR. If the client or server stops with `cannot set congestion control "bbr"`,
+see [troubleshooting](docs/troubleshooting.md).
 For UDP lanes, setting your line's rate and measuring the result: [getting started](docs/guide/getting-started.md).
 
 ## Behind the curtain
