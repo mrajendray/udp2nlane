@@ -32,7 +32,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-transport` | (from the addresses given) | `udp`, `tcp`, `ws`, `wss` or `auto` |
 | `-probe-s` | 60 | first probe-back after a fallback |
 | `-behind-proxy` | 0 | reverse-proxy mode for ws/wss |
-| `-cc` | bbr | TCP congestion control of TCP lanes |
+| `-cc` | bbr | TCP congestion control of TCP lanes; when it cannot be set (an unprivileged process allows only reno and cubic) a warning is printed once and the system default is used |
 | `-user-timeout MS` | 5000 | TCP user timeout: how fast a black-holed lane is declared dead |
 | `-session-idle S` | 86400 | session expiry without live lanes |
 | `-rcvbuf BYTES`, `-sndbuf BYTES` | 0 | socket buffers of the lane sockets; 0 = kernel autotune. Set them only on a host whose autotune limits (`net.core.rmem_max`) were measured to be the bottleneck |
