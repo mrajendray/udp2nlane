@@ -6,7 +6,7 @@ name: release
 # workflow_dispatch is the dry run: it builds a given ref (a branch, a tag or a commit) the same way and opens a draft named
 # dryrun-<commit>. A draft does not create its tag until it is published, so a dry run creates no tag. Delete the draft
 # afterwards. GitHub dispatches only workflows that are on the default branch.
-# There is deliberately no pull_request trigger: no pull request, from a fork or not, ever runs the release path.
+# There is deliberately no pull-request trigger: no pull request, from a fork or not, ever runs the release path.
 on:
   push:
     tags: ['v*']
