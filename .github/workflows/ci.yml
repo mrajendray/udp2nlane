@@ -35,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: no merge conflict markers in tracked files
+        run: scripts/check_conflict_markers.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

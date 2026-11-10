@@ -1,5 +1,6 @@
 #!/bin/sh
-# Refuse a push that would add site-specific words, addresses, keys or a foreign identity (scripts/scrub_scan.py).
+# Refuse a push that would add site-specific words, addresses, keys or a foreign identity (scripts/scrub_scan.py),
+# or that carries merge conflict markers in a tracked file (scripts/check_conflict_markers.sh).
 # Enable once per clone:  git config core.hooksPath .githooks
 z=0000000000000000000000000000000000000000
 fail=0
@@ -7,9 +8,10 @@ while read -r lref lsha rref rsha; do
   [ "$lsha" = "$z" ] && continue                      # a deleted ref sends nothing
   if [ "$rsha" = "$z" ]; then range="..$lsha"; else range="$rsha..$lsha"; fi
   python3 -I "$(git rev-parse --show-toplevel)/scripts/scrub_scan.py" --range "$range" || fail=1
+  sh "$(git rev-parse --show-toplevel)/scripts/check_conflict_markers.sh" "$lsha" || fail=1
 done
 if [ $fail = 1 ]; then
-  echo "pre-push: scrub scan found hits (above); fix them, or see CONTRIBUTING.md (Scrub scan)" >&2
+  echo "pre-push: scrub scan or conflict-marker check failed (above); fix them, or see CONTRIBUTING.md (Scrub scan)" >&2
   exit 1
 fi
 exit 0
