@@ -132,6 +132,20 @@ The pre-push hook (`.githooks/pre-push`) is not active in the scratch clone; the
   outside contributions are accepted, decide whether to merge them by squash under the maintainer's identity or to relax
   the rule for pull requests.
 
+- Release workflow `.github/workflows/release.yml` (built on this branch, not yet on main). On a `v*` tag push it:
+  - builds the static x86-64 and aarch64 musl binaries from the tag;
+  - runs the unit and loopback tests on the x86-64 binary;
+  - prints and attaches the sha256 sums;
+  - opens a **draft** release with the version's CHANGELOG section. It never publishes.
+  It fails when the tag and the `Cargo.toml` version differ. `workflow_dispatch` (input: a ref) is the dry run: it creates a
+  draft named `dryrun-<commit>` and no tag; delete that draft afterwards. The dry run was tested once (2026-11-10, through a
+  temporary pull-request trigger; the draft was deleted).
+  - **The workflow must never have a `pull_request` (or `pull_request_target`) trigger.** On a public repository a fork's
+    pull request touching the file would run the release path. With `pull_request` the token is read-only and the run
+    fails, but it should not try; with `pull_request_target` it would have write access. Check before every change:
+    `grep -n pull_request .github/workflows/release.yml` prints nothing.
+  - It lands on main with the public pass, or earlier if the maintainer wants v0.1's binaries built by CI.
+
 ## 7. Issue and pull request templates
 
 - `.github/ISSUE_TEMPLATE/bug.md` asks for:
