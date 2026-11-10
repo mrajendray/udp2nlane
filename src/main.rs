@@ -478,7 +478,7 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("lanes", "N", "client: number of lanes"),
     ("udp-gso", "0|1", "equal-sized datagrams towards the local UDP socket go out with UDP_SEGMENT"),
     ("metrics", "ADDR", "Prometheus text over HTTP on this address"),
-    ("threads", "N", "worker threads (also TOKIO_WORKER_THREADS)"),
+    ("threads", "N", "worker threads, N >= 1 (also TOKIO_WORKER_THREADS)"),
     ("device-forward", "ADDR", "client: where the frames of dynamic channels go"),
     ("key-file", "PATH", "this end's private key (udp2nlane genkey)"),
     ("server-key", "PUBLIC", "client: the server's public key"),
@@ -524,7 +524,14 @@ const FLAGS: &[(&str, &str, &str)] = &[
 /// the default of a flag as it is written on the command line, read from the parsed empty command line
 fn default_of(c: &Cfg, name: &str) -> String {
     let b = |x: bool| if x { "1".to_string() } else { "0".to_string() };
-    let ms = |d: Duration| d.as_millis().to_string();
+    let ms = |d: Duration| {
+        let m = d.as_millis();
+        if m >= 1000 && m.is_multiple_of(1000) {
+            format!("{}s", m / 1000)
+        } else {
+            m.to_string()
+        }
+    };
     let o = |x: &Option<String>| x.clone().unwrap_or_else(|| "(none)".to_string());
     let t = |x: &str| {
         if x.is_empty() {
@@ -537,7 +544,7 @@ fn default_of(c: &Cfg, name: &str) -> String {
         "listen" => t(&c.listen),
         "connect" => t(&c.connect),
         "listen-ws" => t(&c.listen_ws),
-        "transport" => t(&c.transport),
+        "transport" => "(from the addresses given)".to_string(),
         "probe-s" => c.probe_s.to_string(),
         "behind-proxy" => b(c.behind_proxy),
         "lane-gso" => b(c.lane_gso),
@@ -790,7 +797,10 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
             "udp-gso" => c.udp_gso = flag_bool(&k, &v)?,
             "metrics" => c.metrics = Some(v),
             "threads" => {
-                num::<usize>(&k, &v)?; // read before the runtime starts (main, thread_arg); checked here
+                // read before the runtime starts (main, thread_arg); checked here
+                if num::<usize>(&k, &v)? == 0 {
+                    return Err("bad value for -threads: \"0\" (N >= 1)".into());
+                }
             }
             "device-forward" => c.device_forward = Some(v),
             "key-file" => c.key_file = Some(v),
@@ -6031,6 +6041,7 @@ mod tests {
             None
         );
         assert!(try_parse(&args(&["--threads", "2"])).is_ok());
+        assert!(perr(&["-threads", "0"]).contains("bad value for -threads"));
     }
 
     #[test]
