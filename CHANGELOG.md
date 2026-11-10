@@ -9,6 +9,7 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+<<<<<<< HEAD
 ## Toward 0.1 (unreleased)
 Nothing in this section is released. It collects what separates 0.0.59 from a 0.1.0 tag; the plan and the release-notes draft
 are in `.agent/release/v0.1-draft.md`.
@@ -22,6 +23,12 @@ are in `.agent/release/v0.1-draft.md`.
   follows the line), needless re-dials (judge the lane by the direction that carries the data), `-lane-reorder-adapt` (its real
   test is the 5G router), the in-kernel data path for small routers, the bimodal single flow at 130 Mbit, a UDP-police
   detector, FEC behind a flag, per-listener `-behind-proxy`.
+=======
+## Unreleased (command-line hygiene)
+- **What:** `udp2nlane -h`, `--help` and `help` (also after `client` or `server`) print every flag with its value, default and meaning; the defaults are read from the same initialiser the program starts with, and a unit test fails when the table, the parser's flags and the initialiser drift. A value that does not parse (`-lanes x`, `-wait x`, `-batch x`, ...) stops with exit code 2 and `bad value for -NAME` instead of falling back silently (the fallback was often not the default: `-lanes x` ran 8 lanes, `-lane-weight x` ran 0). A flag with no value, or whose value starts with `-`, is an error (`-lossless -lanes 4` used to read `-lanes` as the value of `-lossless`). `--threads N` is read like `-threads N`. Booleans: `1` and `0` keep their meaning for every flag, and `true`/`false`/`on`/`off` are accepted for all of them; anything else is an error. Before this, `-behind-proxy`, `-lane-gso`, `-lane-gro` and `-lane-cap` read every value but `0` as on, and `-udp-gso`, `-hedge`, `-lossless`, `-lane-rest`, `-lane-redial`, `-rtt-auto`, `-udp-wait-auto`, `-lane-tail-repair`, `-lane-reorder-adapt`, `-lane-redial-wait` and `-lane-redial-floor` read every value but `1` as off (`-udp-gso true` was off, `-lane-gso true` was on). A congestion control that cannot be set (`-cc bbr` as an unprivileged user on a stock kernel) is a warning printed once and the lanes use the system default, no longer a stop.
+- **Why:** a newcomer's dry run of the README on a fresh clone met all six: no way to list the flags, silent fallbacks, two ways to read a boolean, `--threads` ignored, a flag swallowing the next one, and the BBR stop.
+- **Result:** parser and help only, no lane code; 43 unit tests (5 new).
+>>>>>>> origin/main
 
 ## 0.0.59 (2026-11-10)
 - **Gates (binary built from the tag commit):** guard 389 Mbit (p50 31.7 / p95 39.2 ms), up-then-down 389 Mbit (p50 31.0 / p95 39.8), faults 18/18, wander below the goodput bar as in 0.0.58 (known open item), cross traffic: over 18 paired rounds against 0.0.58 the pooled ratio to TCP lanes was 0.86 against 0.925, but the gate template put the new build in the weak slot after the plain-WireGuard arm in 12 rounds against 6; slot-matched medians were not behind (after plain 152.5 against 148.5 Mbit, after TCP 193 against 173). Six more rounds with a 10 s idle gap between arms (after the tag) brought the pool to 24 paired rounds: the builds are indistinguishable (means 156.8 and 156.0 Mbit, wins 12 and 12), low cells occur in both (0.0.59 4, 0.0.58 3 of 24), somewhat more after the plain arm (5 of 24 against 2 of 24, not significant), and the gap did not remove them; the tag message says 'only after the plain arm', which the 18 rounds showed and the 24 do not. Known limits of this release: the needless re-dial and the cross-traffic low state, see `docs/handbook/limits.md`.

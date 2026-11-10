@@ -108,7 +108,7 @@ fn parse_peers(text: &str) -> Result<RelayTable, String> {
                 while i + 1 < w.len() {
                     match w[i] {
                         "rate" => rate = w[i + 1].parse().map_err(|_| err("bad rate"))?,
-                        "intake" => intake = dur(w[i + 1]),
+                        "intake" => intake = dur_or_zero(w[i + 1]),
                         o => return Err(err(&format!("unknown site option {o}"))),
                     }
                     i += 2;
@@ -438,7 +438,8 @@ struct Cfg {
 /// TCP_INFO poll period of the lanes. 25 ms is the value chosen in 0.0.4 when the lane state loop was written; it was the -poll flag until 0.0.57.
 const LANE_POLL: Duration = Duration::from_millis(25);
 
-fn dur(s: &str) -> Duration {
+/// a duration with no complaint: a garbage value reads as zero (the peers file keeps this reading)
+fn dur_or_zero(s: &str) -> Duration {
     if let Some(v) = s.strip_suffix("ms") {
         Duration::from_millis(v.parse().unwrap_or(0))
     } else if let Some(v) = s.strip_suffix('s') {
@@ -448,7 +449,234 @@ fn dur(s: &str) -> Duration {
     }
 }
 
+/// every flag of `client` and `server`: (name, value, what it does). The defaults in `-h` are read from the `Cfg` initialiser (`default_of`), so help and defaults cannot drift; a unit test checks that this table and the parser's arms list the same names and that every default is accepted back.
+const FLAGS: &[(&str, &str, &str)] = &[
+    ("listen", "ADDR", "server: TCP lane listen address (host:port)"),
+    ("connect", "HOST:PORT", "client: TCP lane server address"),
+    ("listen-ws", "ADDR", "server: lanes over WebSocket on this address"),
+    ("transport", "tcp|ws|wss|udp|auto", "client: transport (auto starts at the lowest transport with an address and falls back upward)"),
+    ("probe-s", "N", "test knob: seconds to the first probe of a better transport after a fallback"),
+    ("behind-proxy", "0|1", "the lane socket ends at a reverse proxy: path-steering options and rules are off"),
+    ("lane-gso", "0|1", "UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message"),
+    ("lane-tail-repair", "0|1", "UDP lane repair of a burst that ends the traffic"),
+    ("lane-reorder-adapt", "0|1", "experimental: raise the loss thresholds while a lane's judged losses prove spurious"),
+    ("cap-rule", "0-4", "UDP lane cap rule (4 = jitter-robust delay signal with a drifting floor)"),
+    ("lanes-udp", "K", "with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP"),
+    ("lane-cap", "0|1", "per-lane send-rate caps for UDP lanes (needs -rate-total)"),
+    ("lane-gather-us", "US", "UDP lane writer waits up to US microseconds to batch thin traffic (0 = off)"),
+    ("lane-gro", "0|1", "UDP_GRO on the UDP lane sockets"),
+    ("listen-udp", "ADDR", "server: UDP lanes on this address"),
+    ("connect-udp", "HOST:PORT", "client: every lane is a UDP lane to this address"),
+    ("listen-wss", "ADDR", "server: lanes over WebSocket inside TLS on this address"),
+    ("connect-wss", "HOST:PORT", "client: lanes over wss (needs -tls-pin or -tls-ca)"),
+    ("tls-cert", "FILE", "server: TLS certificate for -listen-wss"),
+    ("tls-key", "FILE", "server: TLS private key for -listen-wss"),
+    ("tls-pin", "HEX", "client: pinned certificate hash for -connect-wss"),
+    ("tls-ca", "FILE", "client: CA file for -connect-wss"),
+    ("connect-ws", "HOST:PORT", "client: all lanes over WebSocket"),
+    ("forward", "ADDR", "server: where the decoded datagrams go (the local WireGuard)"),
+    ("lanes", "N", "client: number of lanes"),
+    ("udp-gso", "0|1", "equal-sized datagrams towards the local UDP socket go out with UDP_SEGMENT"),
+    ("metrics", "ADDR", "Prometheus text over HTTP on this address"),
+    ("threads", "N", "worker threads, N >= 1 (also TOKIO_WORKER_THREADS)"),
+    ("device-forward", "ADDR", "client: where the frames of dynamic channels go"),
+    ("key-file", "PATH", "this end's private key (udp2nlane genkey)"),
+    ("server-key", "PUBLIC", "client: the server's public key"),
+    ("peers", "FILE", "server: allowed clients (public keys) and, in relay mode, the routes"),
+    ("listen-chan", "K:PORT[:HOST:WGPORT]", "client: channel K on local UDP port PORT (repeatable)"),
+    ("cc", "NAME", "TCP congestion control of the TCP lanes (empty = system default; a missing algorithm warns and uses the default)"),
+    ("lowat", "BYTES", "TCP_NOTSENT_LOWAT of the TCP lanes"),
+    ("sndbuf", "BYTES", "SO_SNDBUF of the lanes (0 = kernel default)"),
+    ("rcvbuf", "BYTES", "SO_RCVBUF of the lanes (0 = kernel default)"),
+    ("udpbuf", "BYTES", "kernel UDP buffer of the local socket"),
+    ("queue", "FRAMES", "per-lane queue length ceiling"),
+    ("wait", "MS", "reorder wait before a gap is skipped (500 or 500ms or 2s)"),
+    ("queue-ms", "MS", "per-lane queue limit as time at the lane's rate (0 = off)"),
+    ("lowat-ms", "MS", "TCP_NOTSENT_LOWAT as time at the lane's rate (0 = off)"),
+    ("udpbuf-ms", "MS", "kernel UDP buffer as time at the lane rates (0 = off)"),
+    ("lane-weight", "K", "queue-depth penalty of a lane with a high retransmitted share (0 = off)"),
+    ("hold", "SLOTS", "reorder window in packets (0 = grows with the packet rate)"),
+    ("rtt-auto", "0|1", "reorder wait and CoDel interval follow the largest lane RTT"),
+    ("udp-wait-auto", "0|1", "with only UDP lanes the reorder wait follows the lane RTT"),
+    ("stats", "MS", "stats line period (0 = off)"),
+    ("fast", "BYTES", "datagrams up to this size take the fast path (0 = off)"),
+    ("hedge", "0|1", "fast-path datagrams are sent on two lanes"),
+    ("test-drop-every", "N", "test only: the writer skips every Nth data frame"),
+    ("pacing-total", "MBIT", "SO_MAX_PACING_RATE on every lane = total / lanes (0 = off)"),
+    ("intake-delay", "MS", "user-space intake queue with CoDel, the latency budget (0 = off)"),
+    ("lane-redial-wait", "0|1", "a lane end doubles the reorder wait once for the gaps that open within three waits"),
+    ("lane-redial-floor", "0|1", "floor on the re-dial rule's median term; a lane is parked after three re-dials within two minutes"),
+    ("rate-auto", "MIN:MAX", "bucket rate follows the lanes' retransmitted share, in Mbit"),
+    ("loss-target", "PCT", "target retransmitted share of -rate-auto"),
+    ("lane-redial", "0|1", "client: a lane whose retransmitted share stays far above the others' is closed and dialled again"),
+    ("lane-rest", "0|1", "rest TCP lanes across their BBR min-RTT timer"),
+    ("lossless", "0|1", "keep written frames per lane until acknowledged; a dying lane re-sends them on the others"),
+    ("test-kill-rst", "0|1", "test only: -kill-lane0-after closes with a reset"),
+    ("epoch", "0|1", "always on (accepted for old command lines)"),
+    ("test-seq-start", "N", "test only: first sequence number"),
+    ("rate-total", "MBIT", "one token bucket at the intake for all lanes (0 = off)"),
+    ("user-timeout", "MS", "TCP_USER_TIMEOUT on every lane (0 = off)"),
+    ("session-idle", "S", "server: seconds before a session with no live lane and no traffic is removed"),
+    ("kill-lane0-after", "N", "test only: lane 0 closes after writing this many frames"),
+    ("batch", "N", "recvmmsg/sendmmsg batch size, 1-64 (1 = off)"),
+];
+
+/// the default of a flag as it is written on the command line, read from the parsed empty command line
+fn default_of(c: &Cfg, name: &str) -> String {
+    let b = |x: bool| if x { "1".to_string() } else { "0".to_string() };
+    let ms = |d: Duration| {
+        let m = d.as_millis();
+        if m >= 1000 && m.is_multiple_of(1000) {
+            format!("{}s", m / 1000)
+        } else {
+            m.to_string()
+        }
+    };
+    let o = |x: &Option<String>| x.clone().unwrap_or_else(|| "(none)".to_string());
+    let t = |x: &str| {
+        if x.is_empty() {
+            "(none)".to_string()
+        } else {
+            x.to_string()
+        }
+    };
+    match name {
+        "listen" => t(&c.listen),
+        "connect" => t(&c.connect),
+        "listen-ws" => t(&c.listen_ws),
+        "transport" => "(from the addresses given)".to_string(),
+        "probe-s" => c.probe_s.to_string(),
+        "behind-proxy" => b(c.behind_proxy),
+        "lane-gso" => b(c.lane_gso),
+        "lane-tail-repair" => b(c.lane_tail_repair),
+        "lane-reorder-adapt" => b(c.lane_reorder_adapt),
+        "cap-rule" => c.cap_rule.to_string(),
+        "lanes-udp" => {
+            if c.lanes_udp == usize::MAX {
+                "(all)".to_string()
+            } else {
+                c.lanes_udp.to_string()
+            }
+        }
+        "lane-cap" => b(c.lane_cap),
+        "lane-gather-us" => c.gather_us.to_string(),
+        "lane-gro" => b(c.lane_gro),
+        "listen-udp" => t(&c.listen_udp),
+        "connect-udp" => t(&c.connect_udp),
+        "listen-wss" => t(&c.listen_wss),
+        "connect-wss" => t(&c.connect_wss),
+        "tls-cert" => o(&c.tls_cert),
+        "tls-key" => o(&c.tls_key),
+        "tls-pin" => o(&c.tls_pin),
+        "tls-ca" => o(&c.tls_ca),
+        "connect-ws" => t(&c.connect_ws),
+        "forward" => t(&c.forward),
+        "lanes" => c.lanes.to_string(),
+        "udp-gso" => b(c.udp_gso),
+        "metrics" => o(&c.metrics),
+        "threads" => "1".to_string(),
+        "device-forward" => o(&c.device_forward),
+        "key-file" => o(&c.key_file),
+        "server-key" => o(&c.server_key),
+        "peers" => o(&c.peers),
+        "listen-chan" => "(none)".to_string(),
+        "cc" => t(&c.cc),
+        "lowat" => c.lowat.to_string(),
+        "sndbuf" => c.sndbuf.to_string(),
+        "rcvbuf" => c.rcvbuf.to_string(),
+        "udpbuf" => c.udpbuf.to_string(),
+        "queue" => c.queue.to_string(),
+        "wait" => ms(c.wait),
+        "queue-ms" => ms(c.queue_ms),
+        "lowat-ms" => ms(c.lowat_ms),
+        "udpbuf-ms" => ms(c.udpbuf_ms),
+        "lane-weight" => c.weight.to_string(),
+        "hold" => c.hold.to_string(),
+        "rtt-auto" => b(c.rtt_auto),
+        "udp-wait-auto" => b(c.udp_wait_auto),
+        "stats" => ms(c.stats),
+        "fast" => c.fast.to_string(),
+        "hedge" => b(c.hedge),
+        "test-drop-every" => c.testdrop.to_string(),
+        "pacing-total" => c.pacing.to_string(),
+        "intake-delay" => "2 for TCP and WebSocket lanes, 5 with UDP lanes".to_string(),
+        "lane-redial-wait" => b(c.lane_redial_wait),
+        "lane-redial-floor" => b(c.lane_redial_floor),
+        "rate-auto" => "(off)".to_string(),
+        "loss-target" => c.loss_target.to_string(),
+        "lane-redial" => b(c.redial),
+        "lane-rest" => b(c.lane_rest),
+        "lossless" => b(c.lossless),
+        "test-kill-rst" => b(c.kill_rst),
+        "epoch" => "1".to_string(),
+        "test-seq-start" => c.seq_start.to_string(),
+        "rate-total" => c.rate.to_string(),
+        "user-timeout" => c.user_timeout.to_string(),
+        "session-idle" => c.session_idle.as_secs().to_string(),
+        "kill-lane0-after" => c.kill0.to_string(),
+        "batch" => c.batch.to_string(),
+        _ => "?".to_string(),
+    }
+}
+
+/// the option list printed by `-h`, `--help` and `help`: each flag with its value, default and meaning
+fn help_text() -> String {
+    let c = parse(&[]);
+    let mut s = String::from("usage: udp2nlane genkey | pubkey < private\n       udp2nlane server -listen A -forward A -key-file PRIV -peers FILE [options]\n       udp2nlane client -listen A -connect A -key-file PRIV -server-key PUBLIC [-lanes N] [options]\n\nEvery flag takes a value (0 or 1 for the on/off ones; -x 1 and -x true mean the same); a bad value stops the program with exit code 2.\nOptions (default in brackets):\n");
+    for (name, val, desc) in FLAGS {
+        s.push_str(&format!(
+            "  -{name} {val}  [{}]\n      {desc}\n",
+            default_of(&c, name)
+        ));
+    }
+    s
+}
+
+/// `-threads N` or `--threads N` before the mode's own parser runs (the runtime needs it first)
+fn thread_arg(args: &[String]) -> Option<usize> {
+    let i = args
+        .iter()
+        .position(|a| a.starts_with('-') && a.trim_start_matches('-') == "threads")?;
+    args.get(i + 1).and_then(|v| v.parse::<usize>().ok())
+}
+
+/// a number flag: a value that does not parse is an error naming the flag, not a silent fallback
+fn num<T: std::str::FromStr>(k: &str, v: &str) -> Result<T, String> {
+    v.parse().map_err(|_| format!("bad value for -{k}: {v:?}"))
+}
+
+/// a duration flag: `500` or `500ms` (milliseconds), `2s` (seconds)
+fn dur(k: &str, s: &str) -> Result<Duration, String> {
+    if let Some(v) = s.strip_suffix("ms") {
+        Ok(Duration::from_millis(num(k, v)?))
+    } else if let Some(v) = s.strip_suffix('s') {
+        Ok(Duration::from_secs(num(k, v)?))
+    } else {
+        Ok(Duration::from_millis(num(k, s)?))
+    }
+}
+
+/// a 0/1 flag: `1`, `true`, `on` / `0`, `false`, `off`; anything else is an error (before 0.0.60 some flags read every value but `0` as on and some every value but `1` as off)
+fn flag_bool(k: &str, v: &str) -> Result<bool, String> {
+    match v {
+        "1" | "true" | "on" => Ok(true),
+        "0" | "false" | "off" => Ok(false),
+        _ => Err(format!("bad value for -{k}: {v:?} (use 1 or 0)")),
+    }
+}
+
+/// the command line, or the message and exit code 2
 fn parse(args: &[String]) -> Cfg {
+    match try_parse(args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn try_parse(args: &[String]) -> Result<Cfg, String> {
     let mut c = Cfg {
         listen: String::new(),
         connect: String::new(),
@@ -527,22 +755,34 @@ fn parse(args: &[String]) -> Cfg {
     let mut udp_set = false;
     while i < args.len() {
         let k = args[i].trim_start_matches('-').to_string();
-        let v = args.get(i + 1).cloned().unwrap_or_default();
+        if !FLAGS.iter().any(|f| f.0 == k) {
+            return Err(format!(
+                "unknown flag -{k} (udp2nlane client --help lists the flags)"
+            ));
+        }
+        let Some(v) = args.get(i + 1).cloned() else {
+            return Err(format!("-{k} needs a value"));
+        };
+        if v.starts_with('-') {
+            return Err(format!(
+                "-{k} needs a value (got {v:?}: every flag takes a value)"
+            ));
+        }
         match k.as_str() {
             "listen" => c.listen = v,
             "connect" => c.connect = v,
             "listen-ws" => c.listen_ws = v,
             "transport" => c.transport = v,
-            "probe-s" => c.probe_s = v.parse().unwrap_or(60).max(1),
-            "behind-proxy" => c.behind_proxy = v != "0",
-            "lane-gso" => c.lane_gso = v != "0",
-            "lane-tail-repair" => c.lane_tail_repair = v == "1",
-            "lane-reorder-adapt" => c.lane_reorder_adapt = v == "1",
-            "cap-rule" => c.cap_rule = v.parse().unwrap_or(4),
-            "lanes-udp" => c.lanes_udp = v.parse().unwrap_or(usize::MAX),
-            "lane-cap" => c.lane_cap = v != "0",
-            "lane-gather-us" => c.gather_us = v.parse().unwrap_or(0),
-            "lane-gro" => c.lane_gro = v != "0",
+            "probe-s" => c.probe_s = num::<u64>(&k, &v)?.max(1),
+            "behind-proxy" => c.behind_proxy = flag_bool(&k, &v)?,
+            "lane-gso" => c.lane_gso = flag_bool(&k, &v)?,
+            "lane-tail-repair" => c.lane_tail_repair = flag_bool(&k, &v)?,
+            "lane-reorder-adapt" => c.lane_reorder_adapt = flag_bool(&k, &v)?,
+            "cap-rule" => c.cap_rule = num(&k, &v)?,
+            "lanes-udp" => c.lanes_udp = num(&k, &v)?,
+            "lane-cap" => c.lane_cap = flag_bool(&k, &v)?,
+            "lane-gather-us" => c.gather_us = num(&k, &v)?,
+            "lane-gro" => c.lane_gro = flag_bool(&k, &v)?,
             "listen-udp" => c.listen_udp = v,
             "connect-udp" => c.connect_udp = v,
             "listen-wss" => c.listen_wss = v,
@@ -553,10 +793,15 @@ fn parse(args: &[String]) -> Cfg {
             "tls-ca" => c.tls_ca = Some(v),
             "connect-ws" => c.connect_ws = v,
             "forward" => c.forward = v,
-            "lanes" => c.lanes = v.parse().unwrap_or(8),
-            "udp-gso" => c.udp_gso = v == "1",
+            "lanes" => c.lanes = num(&k, &v)?,
+            "udp-gso" => c.udp_gso = flag_bool(&k, &v)?,
             "metrics" => c.metrics = Some(v),
-            "threads" => {} // read before the runtime starts (main)
+            "threads" => {
+                // read before the runtime starts (main, thread_arg); checked here
+                if num::<usize>(&k, &v)? == 0 {
+                    return Err("bad value for -threads: \"0\" (N >= 1)".into());
+                }
+            }
             "device-forward" => c.device_forward = Some(v),
             "key-file" => c.key_file = Some(v),
             "server-key" => c.server_key = Some(v),
@@ -580,70 +825,68 @@ fn parse(args: &[String]) -> Cfg {
                 match parsed {
                     Some((k, port, a)) if k != 0 => c.listen_chans.push((k, port, a)),
                     _ => {
-                        eprintln!(
+                        return Err(
                             "-listen-chan K:PORT[:HOST:WGPORT] (K = 1..255, HOST an IP address)"
+                                .into(),
                         );
-                        std::process::exit(2);
                     }
                 }
             }
             "cc" => c.cc = v,
-            "lowat" => c.lowat = v.parse().unwrap_or(65536),
-            "sndbuf" => c.sndbuf = v.parse().unwrap_or(0),
-            "rcvbuf" => c.rcvbuf = v.parse().unwrap_or(0),
+            "lowat" => c.lowat = num(&k, &v)?,
+            "sndbuf" => c.sndbuf = num(&k, &v)?,
+            "rcvbuf" => c.rcvbuf = num(&k, &v)?,
             "udpbuf" => {
-                c.udpbuf = v.parse().unwrap_or(1 << 20);
+                c.udpbuf = num(&k, &v)?;
                 udp_set = true;
             }
-            "queue" => c.queue = v.parse().unwrap_or(256),
+            "queue" => c.queue = num(&k, &v)?,
             "wait" => {
-                c.wait = dur(&v);
+                c.wait = dur(&k, &v)?;
                 c.wait_set = true;
             }
-            "queue-ms" => c.queue_ms = dur(&v),
-            "lowat-ms" => c.lowat_ms = dur(&v),
-            "udpbuf-ms" => c.udpbuf_ms = dur(&v),
-            "lane-weight" => c.weight = v.parse().unwrap_or(0),
-            "hold" => c.hold = v.parse().unwrap_or(0),
-            "rtt-auto" => c.rtt_auto = v == "1",
-            "udp-wait-auto" => c.udp_wait_auto = v == "1",
-            "stats" => c.stats = dur(&v),
-            "fast" => c.fast = v.parse().unwrap_or(0),
-            "hedge" => c.hedge = v == "1",
-            "test-drop-every" => c.testdrop = v.parse().unwrap_or(0),
-            "pacing-total" => c.pacing = v.parse().unwrap_or(0),
+            "queue-ms" => c.queue_ms = dur(&k, &v)?,
+            "lowat-ms" => c.lowat_ms = dur(&k, &v)?,
+            "udpbuf-ms" => c.udpbuf_ms = dur(&k, &v)?,
+            "lane-weight" => c.weight = num(&k, &v)?,
+            "hold" => c.hold = num(&k, &v)?,
+            "rtt-auto" => c.rtt_auto = flag_bool(&k, &v)?,
+            "udp-wait-auto" => c.udp_wait_auto = flag_bool(&k, &v)?,
+            "stats" => c.stats = dur(&k, &v)?,
+            "fast" => c.fast = num(&k, &v)?,
+            "hedge" => c.hedge = flag_bool(&k, &v)?,
+            "test-drop-every" => c.testdrop = num(&k, &v)?,
+            "pacing-total" => c.pacing = num(&k, &v)?,
             "intake-delay" => {
-                c.intake = dur(&v);
+                c.intake = dur(&k, &v)?;
                 c.intake_set = true;
             }
-            "lane-redial-wait" => c.lane_redial_wait = v == "1",
-            "lane-redial-floor" => c.lane_redial_floor = v == "1",
+            "lane-redial-wait" => c.lane_redial_wait = flag_bool(&k, &v)?,
+            "lane-redial-floor" => c.lane_redial_floor = flag_bool(&k, &v)?,
             "rate-auto" => {
                 let p: Vec<u64> = v.split(':').filter_map(|x| x.parse().ok()).collect();
                 if p.len() == 2 && p[0] > 0 && p[1] >= p[0] {
                     c.rate_auto = Some((p[0], p[1]));
                     c.rate = p[1];
                 } else {
-                    eprintln!("-rate-auto MIN:MAX in Mbit");
-                    std::process::exit(2);
+                    return Err("-rate-auto MIN:MAX in Mbit".into());
                 }
             }
-            "loss-target" => c.loss_target = v.parse().unwrap_or(0.5),
-            "lane-redial" => c.redial = v == "1",
-            "lane-rest" => c.lane_rest = v == "1",
-            "lossless" => c.lossless = v == "1",
-            "test-kill-rst" => c.kill_rst = v == "1",
-            "epoch" => {} // always on since U2N4
-            "test-seq-start" => c.seq_start = v.parse().unwrap_or(0),
-            "rate-total" => c.rate = v.parse().unwrap_or(0),
-            "user-timeout" => c.user_timeout = v.parse().unwrap_or(5000),
-            "session-idle" => c.session_idle = Duration::from_secs(v.parse().unwrap_or(86_400)),
-            "kill-lane0-after" => c.kill0 = v.parse().unwrap_or(0),
-            "batch" => c.batch = v.parse::<usize>().unwrap_or(1).clamp(1, 64),
-            _ => {
-                eprintln!("unknown flag -{k}");
-                std::process::exit(2);
+            "loss-target" => c.loss_target = num(&k, &v)?,
+            "lane-redial" => c.redial = flag_bool(&k, &v)?,
+            "lane-rest" => c.lane_rest = flag_bool(&k, &v)?,
+            "lossless" => c.lossless = flag_bool(&k, &v)?,
+            "test-kill-rst" => c.kill_rst = flag_bool(&k, &v)?,
+            "epoch" => {
+                flag_bool(&k, &v)?; // always on since U2N4; the value is checked and ignored
             }
+            "test-seq-start" => c.seq_start = num(&k, &v)?,
+            "rate-total" => c.rate = num(&k, &v)?,
+            "user-timeout" => c.user_timeout = num(&k, &v)?,
+            "session-idle" => c.session_idle = Duration::from_secs(num(&k, &v)?),
+            "kill-lane0-after" => c.kill0 = num(&k, &v)?,
+            "batch" => c.batch = num::<usize>(&k, &v)?.clamp(1, 64),
+            _ => return Err(format!("unknown flag -{k}")),
         }
         i += 2;
     }
@@ -675,7 +918,7 @@ fn parse(args: &[String]) -> Cfg {
         c.rate_auto = None;
         c.pacing = 0;
     }
-    c
+    Ok(c)
 }
 
 /// base64 seed of an Ed25519 private key, one line (`udp2nlane genkey`)
@@ -791,10 +1034,9 @@ fn tune_fd(cfg: &Cfg, fd: i32) {
                 cfg.cc.len() as u32,
             )
         }; // TCP_CONGESTION
-        if r != 0 {
-            // a tunnel that silently runs on the wrong congestion control is worse than one that does not start
-            eprintln!("error: cannot set congestion control {:?}: {} (use -cc \"\" to run with the system default)", cfg.cc, std::io::Error::last_os_error());
-            std::process::exit(2);
+        if r != 0 && !CC_WARNED.swap(true, Relaxed) {
+            // not silent, and not a stop: an unprivileged process on a stock kernel may only choose reno or cubic; the lanes run on the system default (-cc "" says so on purpose)
+            eprintln!("warning: cannot set congestion control {:?}: {}; the TCP lanes use the system default (-cc \"\" silences this)", cfg.cc, std::io::Error::last_os_error());
         }
     }
     if cfg.sndbuf > 0 {
@@ -3554,6 +3796,7 @@ pub static TX_CALLS: AtomicU64 = AtomicU64::new(0); // sendmmsg calls of the UDP
 pub static TX_EAGAIN: AtomicU64 = AtomicU64::new(0); // sendmmsg answers WouldBlock: the writer waits for the socket and retries the tail
 pub static TX_SHORT: AtomicU64 = AtomicU64::new(0); // sendmmsg took fewer messages than offered: the writer retries the tail
 pub static TX_ERR: AtomicU64 = AtomicU64::new(0); // sendmmsg failed with another error (or took none): the rest of the batch is dropped
+static CC_WARNED: AtomicBool = AtomicBool::new(false); // the congestion-control warning is printed once, not per lane
 pub static REORDER_ADAPT: AtomicBool = AtomicBool::new(false); // -lane-reorder-adapt 1 (0.0.59)
 pub static TAIL_REPAIR: AtomicBool = AtomicBool::new(false); // -lane-tail-repair 1 (0.0.58): a datagram that slid out of the ack window unjudged is judged lost and repaired
 pub static TX_MSGS: AtomicU64 = AtomicU64::new(0); // messages in them (a UDP_SEGMENT run is one)
@@ -5469,11 +5712,7 @@ fn main() {
     // worker threads: -threads N, else TOKIO_WORKER_THREADS, else 1: on the link one worker cost 15-17 us per received packet against 20-33 with two and 25-45 with one per core (S17), and it does not fight WireGuard
     // for the cores of a small router; use 2 above about 500 Mbit or on a relay that serves several sites at once
     let args: Vec<String> = std::env::args().collect();
-    let from_flag = args
-        .iter()
-        .position(|a| a == "-threads")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<usize>().ok());
+    let from_flag = thread_arg(&args);
     let from_env = std::env::var("TOKIO_WORKER_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok());
@@ -5494,6 +5733,15 @@ async fn real_main() {
             env!("CARGO_PKG_VERSION"),
             env!("U2N_GIT")
         );
+        return;
+    }
+    if args.len() >= 2 && matches!(args[1].as_str(), "help" | "-h" | "--help" | "-help")
+        || args.len() >= 3
+            && args[2..]
+                .iter()
+                .any(|a| matches!(a.as_str(), "-h" | "--help" | "-help"))
+    {
+        print!("{}", help_text());
         return;
     }
     if args.len() >= 2 && args[1] == "genkey" {
@@ -5678,6 +5926,181 @@ mod tests {
                 .unwrap();
             assert_eq!((n, buf[0]), (10, want));
         }
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// the error of a command line that must be refused (Cfg has no Debug, so the Ok side is dropped first)
+    fn perr(a: &[&str]) -> String {
+        try_parse(&args(a)).map(|_| ()).unwrap_err()
+    }
+
+    #[test]
+    fn mistyped_numbers_and_durations_name_the_flag() {
+        for (a, flag) in [
+            (&["-lanes", "x"][..], "-lanes"),
+            (&["-lane-weight", "x"], "-lane-weight"),
+            (&["-batch", "x"], "-batch"),
+            (&["-lane-gather-us", "x"], "-lane-gather-us"),
+            (&["-wait", "x"], "-wait"),
+            (&["-intake-delay", "5xs"], "-intake-delay"),
+            (&["-stats", "x"], "-stats"),
+            (&["-rate-total", "fast"], "-rate-total"),
+            (&["-session-idle", "x"], "-session-idle"),
+            (&["-threads", "x"], "-threads"),
+        ] {
+            let e = try_parse(&args(a))
+                .err()
+                .unwrap_or_else(|| panic!("{a:?} must be an error"));
+            assert!(e.contains(flag) && e.contains("bad value"), "{a:?}: {e}");
+        }
+        // valid values keep their meaning
+        assert_eq!(
+            try_parse(&args(&["-wait", "500ms"])).unwrap().wait,
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            try_parse(&args(&["-wait", "2s"])).unwrap().wait,
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            try_parse(&args(&["-wait", "500"])).unwrap().wait,
+            Duration::from_millis(500)
+        );
+        assert_eq!(try_parse(&args(&["-batch", "500"])).unwrap().batch, 64);
+        assert_eq!(try_parse(&args(&["-lanes", "6"])).unwrap().lanes, 6);
+    }
+
+    #[test]
+    fn a_flag_without_a_value_or_with_a_flag_as_value_is_an_error() {
+        assert!(perr(&["-lossless"]).contains("-lossless needs a value"));
+        let e = perr(&["-lossless", "-lanes", "4"]);
+        assert!(e.contains("-lossless needs a value"), "{e}");
+        assert!(perr(&["-nosuchflag", "1"]).contains("unknown flag -nosuchflag"));
+        // an empty value is a value (-cc "" means the system default)
+        assert_eq!(try_parse(&args(&["-cc", ""])).unwrap().cc, "");
+        // both spellings of a flag work
+        assert_eq!(try_parse(&args(&["--lanes", "6"])).unwrap().lanes, 6);
+    }
+
+    #[test]
+    fn booleans_keep_one_and_zero_and_accept_the_words() {
+        // '1' and '0' mean what they meant for every flag, whether it used to read "== 1" or "!= 0"
+        for f in [
+            "udp-gso",
+            "hedge",
+            "lossless",
+            "lane-rest",
+            "lane-redial",
+            "rtt-auto",
+            "lane-redial-wait",
+            "lane-redial-floor",
+            "lane-tail-repair",
+            "lane-reorder-adapt",
+            "udp-wait-auto",
+            "epoch",
+            "test-kill-rst",
+        ] {
+            assert!(try_parse(&args(&[&format!("-{f}"), "1"])).is_ok(), "{f} 1");
+            assert!(try_parse(&args(&[&format!("-{f}"), "0"])).is_ok(), "{f} 0");
+            assert!(
+                perr(&[&format!("-{f}"), "maybe"]).contains("bad value"),
+                "{f} maybe"
+            );
+        }
+        let c = |a: &[&str]| try_parse(&args(a)).unwrap();
+        assert!(c(&["-lane-gso", "1"]).lane_gso && !c(&["-lane-gso", "0"]).lane_gso);
+        assert!(c(&["-lane-gso", "true"]).lane_gso && !c(&["-lane-gso", "off"]).lane_gso);
+        assert!(
+            c(&["-udp-gso", "true"]).udp_gso
+                && !c(&["-udp-gso", "false"]).udp_gso
+                && c(&["-udp-gso", "on"]).udp_gso
+        );
+        assert!(c(&["-lane-cap", "1"]).lane_cap && !c(&["-lane-cap", "0"]).lane_cap);
+        assert!(c(&["-lane-gro", "1"]).lane_gro && !c(&["-lane-gro", "0"]).lane_gro);
+        assert!(
+            c(&["-behind-proxy", "1"]).behind_proxy && !c(&["-behind-proxy", "0"]).behind_proxy
+        );
+        assert!(c(&["-hedge", "1"]).hedge && !c(&["-hedge", "0"]).hedge);
+    }
+
+    #[test]
+    fn threads_are_read_with_one_or_two_dashes() {
+        assert_eq!(
+            thread_arg(&args(&["udp2nlane", "client", "-threads", "2"])),
+            Some(2)
+        );
+        assert_eq!(
+            thread_arg(&args(&["udp2nlane", "client", "--threads", "3"])),
+            Some(3)
+        );
+        assert_eq!(
+            thread_arg(&args(&["udp2nlane", "client", "-lanes", "4"])),
+            None
+        );
+        assert!(try_parse(&args(&["--threads", "2"])).is_ok());
+        assert!(perr(&["-threads", "0"]).contains("bad value for -threads"));
+    }
+
+    #[test]
+    fn the_help_table_the_parser_and_the_initialiser_cannot_drift() {
+        let c = parse(&[]);
+        // 1. every flag of the table is accepted by the parser with its own default (the default is read from the initialiser)
+        for (name, _, _) in FLAGS {
+            let d = default_of(&c, name);
+            assert_ne!(d, "?", "no default for -{name}");
+            let value_args: Vec<&str> = if d.starts_with('(') || d.contains(' ') {
+                continue;
+            } else {
+                vec![name, &d]
+            };
+            let flag = format!("-{}", value_args[0]);
+            // flags whose default is a path or address string are not parseable as such: only numbers, durations and 0/1 are round-tripped
+            if d.parse::<f64>().is_ok() {
+                let r = try_parse(&args(&[&flag, &d])).map(|_| ());
+                assert!(r.is_ok(), "-{name} {d}: {r:?}");
+            }
+        }
+        // 2. the parser's match arms and the table list exactly the same names (read from this source file)
+        let src = include_str!("main.rs");
+        let start = src.find("fn try_parse(args").unwrap();
+        let end = start
+            + src[start..]
+                .find("_ => return Err(format!(\"unknown flag")
+                .unwrap();
+        let mut arms: Vec<String> = src[start..end]
+            .lines()
+            .filter_map(|l| {
+                let t = l.trim_start();
+                let rest = t.strip_prefix('"')?;
+                let (name, tail) = rest.split_once('"')?;
+                (tail.trim_start().starts_with("=>")
+                    && !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'))
+                .then(|| name.to_string())
+            })
+            .collect();
+        arms.sort();
+        arms.dedup();
+        let mut table: Vec<String> = FLAGS.iter().map(|f| f.0.to_string()).collect();
+        table.sort();
+        assert_eq!(arms, table, "the parser's arms and the FLAGS table differ");
+        // 3. the help text lists every flag with its default
+        let h = help_text();
+        for (name, _, _) in FLAGS {
+            assert!(
+                h.contains(&format!("  -{name} ")),
+                "-{name} missing in the help text"
+            );
+        }
+        assert!(
+            h.contains("-lane-redial-wait 0|1  [1]") && h.contains("-lanes N  [4]"),
+            "defaults come from the initialiser"
+        );
     }
 
     #[tokio::test]

@@ -66,8 +66,9 @@ udp2nlane client -listen 127.0.0.1:3400 -connect 198.51.100.10:8300 -key-file cl
 ```
 
 Then point your home WireGuard at the client: `Endpoint = 127.0.0.1:3400` and `MTU = 1380`.
-These lanes are TCP lanes, which use BBR. If the client or server stops with `cannot set congestion control "bbr"`,
-see [troubleshooting](docs/troubleshooting.md).
+These lanes are TCP lanes, which use BBR. If the client or server prints `warning: cannot set congestion control "bbr"`
+(an unprivileged process on a stock kernel may only choose reno or cubic), the lanes run on the system default; see
+[troubleshooting](docs/troubleshooting.md). `udp2nlane client --help` lists every flag with its default.
 For UDP lanes, setting your line's rate and measuring the result: [getting started](docs/guide/getting-started.md).
 
 ## Behind the curtain

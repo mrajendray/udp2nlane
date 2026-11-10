@@ -16,6 +16,8 @@ udp2nlane --version
 TCP lanes use the BBR congestion control (`-cc bbr`, the default). Check that your kernel offers it to an ordinary user:
 `cat /proc/sys/net/ipv4/tcp_allowed_congestion_control` must list `bbr`. If it does not, load it and allow it
 (`sudo modprobe tcp_bbr`, then add `bbr` to `net.ipv4.tcp_allowed_congestion_control`), or run both ends with `-cc cubic`.
+Without either, udp2nlane prints `warning: cannot set congestion control "bbr"` and the TCP lanes use the system default.
+`udp2nlane client --help` lists every flag with its value and default.
 
 For a small aarch64 router, see [router build](../howto/router-build.md). Both ends must run the **same version**: the wire
 format changes between some 0.0.x versions.

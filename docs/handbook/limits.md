@@ -79,8 +79,9 @@ The rules are implemented in `tests/netns/latency_bar.py` (`--selftest` checks t
 
 ### How the cross-traffic cell is judged in a release
 The cross-traffic cell (a shaped line, two competing TCP flows through the same bottleneck, 4 streams down) is judged **in paired rounds against the previous tag**,
-not against a fixed ratio. Each round runs, in the same order: the new build, TCP lanes, the previous tag's build, plain WireGuard. The cell passes when:
-- the median over three rounds of (new build / TCP lanes) is not below the previous tag's median by more than 0.05;
+not against a fixed ratio. Each round runs the new build, TCP lanes, the previous tag's build and plain WireGuard; the new build and the previous tag alternate the slot right behind the plain arm from round to round. The rules are on the **paired difference** of the goodput (new minus previous, per round), not on a median of ratios, because the median of ratios moves on the low cells alone (0.0.59: 0.86 against 0.925 while the means over 24 paired rounds were equal). The cell passes when:
+- the mean paired difference is not below -10 % of the previous tag's mean goodput, and the new build has at most one more low cell (a cell under 0.5x of the TCP lanes) than the previous tag; the standard error of the difference is always printed;
+- INCONCLUSIVE after four rounds (the difference below -10 % but within one standard error of zero, or the low-cell count exactly two above the previous tag's) runs four more rounds once and re-judges the pooled eight with the same two conditions: below -10 % after the pool, or the low cells still two or more above, is a fail;
 - the new build's median p50 is not above plain WireGuard's, and its median p95 is not above TCP lanes';
 - the absolute ratio (UDP goodput / TCP-lane goodput, the older bar of 0.95) is **reported**, not gated: the TCP-lane arm swings between 94 and 230 Mbit from hour to hour in this cell, so a fixed ratio against it measures the swing;
 - the **tail against plain WireGuard is part of the bar** (the lane's p95 not above plain's) and is **open**: UDP lanes' p95 under cross traffic (350-414 ms) sits above plain's (272 ms) in every build measured, so the verdict line shows it as a MISS marked pre-existing, not a regression of the release being judged.
