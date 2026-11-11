@@ -171,6 +171,11 @@ pub const T_CHAL: u8 = 2;
 pub const T_AUTH: u8 = 3;
 pub const T_ACCEPT: u8 = 4;
 pub const T_DATA: u8 = 5;
+pub const T_REFUSE: u8 = 7; // server -> client: the HELLO names a wire version this server does not speak (T_REFUSE | MAGIC4 | the server's version, 2 bytes LE: 7 bytes, never bigger than the HELLO)
+/// the wire version of the UDP lane: one number for the datagram layout and the handshake. It goes in bytes 1-2 of the HELLO (the rest of the HELLO is padding) and into the signed
+/// handshake transcripts, so two builds that disagree refuse each other at the first datagram with a clear message instead of failing the tag check on every ack. Bump it with any change
+/// of the datagram, the ack block or the handshake. 1 = the 1024-pn ack window.
+pub const WIRE_VERSION: u16 = 1;
 pub const T_RESET: u8 = 6; // server -> client: data for a token the server does not know (it restarted): re-dial now. Unauthenticated in step 2 (the server has lost the lane key by then: the token, a secret 64-bit value, is its only check).
 const DHDR: usize = 14;
 const WINW: usize = 16; // 64-bit words of the ack window
@@ -215,6 +220,7 @@ const DEAD_NO_ACK_NS: i64 = 2_000_000_000; // ack-eliciting datagrams out and no
 const DEAD_SILENCE_NS: i64 = 20_000_000_000; // nothing received at all (a live peer sends a keepalive every 15 s)
 const GATHER_OFF_PPS: u64 = 16_000;
 static WAIT_WARNED: AtomicBool = AtomicBool::new(false);
+static LAST_WIRE_LOG: AtomicI64 = AtomicI64::new(0); // the last wire-version mismatch line a server printed (at most one per 10 s)
 const RING: usize = 4096;
 const BATCH: usize = 32; // datagrams per sendmmsg
 
@@ -1598,6 +1604,49 @@ pub async fn run(
 // ------------------------------------------------------------------ client
 /// one UDP connection of a client lane: handshake over datagrams, then run. Err = it never got to run.
 /// one probe of the UDP transport (the auto fallback's way back): HELLO, wait for the server's CHAL; nothing is authenticated, no lane is taken over
+/// the HELLO: type | wire version (2, LE) | random padding to 40 bytes
+fn hello_msg() -> Vec<u8> {
+    let mut hello = vec![0u8; 40];
+    hello[0] = T_HELLO;
+    getrandom::getrandom(&mut hello[3..]).unwrap();
+    hello[1..3].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+    hello
+}
+
+/// the wire version a HELLO names (bytes 1-2; a build before the wire version sends random padding there, which reads as an unknown version)
+fn hello_version(hello: &[u8]) -> u16 {
+    u16::from_le_bytes([hello[1], hello[2]])
+}
+
+fn refuse_msg() -> [u8; 7] {
+    let mut r = [0u8; 7];
+    r[0] = T_REFUSE;
+    r[1..5].copy_from_slice(MAGIC4);
+    r[5..7].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+    r
+}
+
+/// the server's version, if `d` is a refusal
+fn refusal_version(d: &[u8]) -> Option<u16> {
+    (d.len() == 7 && d[0] == T_REFUSE && &d[1..5] == MAGIC4)
+        .then(|| u16::from_le_bytes([d[5], d[6]]))
+}
+
+fn refusal_error(server: u16) -> std::io::Error {
+    crate::WIRE_MISMATCH.fetch_add(1, Relaxed);
+    std::io::Error::other(format!(
+        "wire version mismatch: the server speaks {server}, this client {WIRE_VERSION}: both ends must be the same udp2nlane build"
+    ))
+}
+
+/// the signed handshake transcripts bind the wire version next to the ephemeral key
+fn wire_ext(cpk: &[u8; 32]) -> [u8; 34] {
+    let mut e = [0u8; 34];
+    e[..32].copy_from_slice(cpk);
+    e[32..].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+    e
+}
+
 pub async fn probe(cfg: &Cfg) -> std::io::Result<()> {
     let addr = lookup_host(&cfg.connect_udp)
         .await?
@@ -1611,12 +1660,13 @@ pub async fn probe(cfg: &Cfg) -> std::io::Result<()> {
     .await?;
     sock.connect(addr).await?;
     let mut buf = vec![0u8; 2048];
-    let mut hello = vec![0u8; 40];
-    hello[0] = T_HELLO;
-    getrandom::getrandom(&mut hello[1..]).unwrap();
+    let hello = hello_msg();
     for _ in 0..3 {
         sock.send(&hello).await?;
         if let Ok(Ok(n)) = timeout(Duration::from_secs(1), sock.recv(&mut buf)).await {
+            if let Some(v) = refusal_version(&buf[..n]) {
+                return Err(refusal_error(v));
+            }
             if n == 1 + CH_LEN && buf[0] == T_CHAL && &buf[1..5] == MAGIC4 {
                 return Ok(());
             }
@@ -1648,14 +1698,15 @@ pub async fn client_lane_once(
     set_udp_bufs(&sock, cfg.udpbuf.max(4 << 20));
     let mut buf = vec![0u8; 2048];
     // HELLO -> CHAL (retransmitted every second, 5 tries)
-    let mut hello = vec![0u8; 40];
-    hello[0] = T_HELLO;
-    getrandom::getrandom(&mut hello[1..]).unwrap();
+    let hello = hello_msg();
     let mut challenge = [0u8; 32];
     let mut got = false;
     for _ in 0..(if cfg.transport == "auto" { 3 } else { 5 }) {
         sock.send(&hello).await?;
         if let Ok(Ok(n)) = timeout(Duration::from_secs(1), sock.recv(&mut buf)).await {
+            if let Some(v) = refusal_version(&buf[..n]) {
+                return Err(refusal_error(v));
+            }
             if n == 1 + CH_LEN && buf[0] == T_CHAL && &buf[1..5] == MAGIC4 {
                 challenge.copy_from_slice(&buf[5..37]);
                 got = true;
@@ -1672,7 +1723,7 @@ pub async fn client_lane_once(
     let mut csk = [0u8; 32];
     getrandom::getrandom(&mut csk).unwrap();
     let cpk = x25519_pub(&csk);
-    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, l.idx, n_lanes, &cpk)?;
+    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, l.idx, n_lanes, &wire_ext(&cpk))?;
     // AUTH = the cookie (the first 16 bytes of the challenge: the server checks it before any signature work) | our ephemeral key | the signed message
     let mut auth = Vec::with_capacity(1 + COOKIE + 32 + CLI_HS);
     auth.push(T_AUTH);
@@ -1695,11 +1746,14 @@ pub async fn client_lane_once(
         }
     }
     let Some((token, spk, ack)) = accepted else {
-        return Err(std::io::Error::other("no ACCEPT"));
+        return Err(std::io::Error::other(
+            "no ACCEPT (a wrong key, or a server built from another udp2nlane version: both ends must be the same build)",
+        ));
     };
-    let mut ext = [0u8; 64];
+    let mut ext = [0u8; 66];
     ext[..32].copy_from_slice(&cpk);
-    ext[32..].copy_from_slice(&spk);
+    ext[32..64].copy_from_slice(&spk);
+    ext[64..].copy_from_slice(&WIRE_VERSION.to_le_bytes());
     let epoch = client_check_ack(
         cfg, &ack, &challenge, &cnonce, &pk, sid, l.idx, n_lanes, &ext,
     )?;
@@ -1822,6 +1876,20 @@ pub async fn serve(
                         if !accept_allowed(&limit, from.ip()) {
                             continue;
                         }
+                        if hello_version(&buf[..n]) != WIRE_VERSION {
+                            // another build: say so (7 bytes, never more than the HELLO), count it, log it at most every 10 s
+                            crate::WIRE_MISMATCH.fetch_add(1, Relaxed);
+                            let _ = sock.send_to(&refuse_msg(), from).await;
+                            let t = now_ns();
+                            if t - LAST_WIRE_LOG.load(Relaxed) > 10_000_000_000 {
+                                LAST_WIRE_LOG.store(t, Relaxed);
+                                eprintln!(
+                                    "udp2nlane: a UDP lane HELLO from {from} names wire version {}, this server speaks {WIRE_VERSION}: the client is another udp2nlane build; both ends must be the same build",
+                                    hello_version(&buf[..n])
+                                );
+                            }
+                            continue;
+                        }
                         crate::HELLOS.fetch_add(1, Relaxed);
                         // stateless: the challenge IS the cookie (HMAC of the source address and the 10 s slot), recomputed when the AUTH comes back
                         let challenge = cookie_challenge(&secret, &from, slot_now());
@@ -1862,7 +1930,7 @@ pub async fn serve(
                             &hs,
                             &challenge,
                             &from.to_string(),
-                            &cpk,
+                            &wire_ext(&cpk),
                         )
                         .await
                         else {
@@ -1878,9 +1946,10 @@ pub async fn serve(
                         getrandom::getrandom(&mut token_b).unwrap();
                         let token = u64::from_le_bytes(token_b);
                         let key = lane_key(&shared, token, &challenge, &cpk, &spk);
-                        let mut ext = [0u8; 64];
+                        let mut ext = [0u8; 66];
                         ext[..32].copy_from_slice(&cpk);
-                        ext[32..].copy_from_slice(&spk);
+                        ext[32..64].copy_from_slice(&spk);
+                        ext[64..].copy_from_slice(&WIRE_VERSION.to_le_bytes());
                         let mut acc = Vec::with_capacity(1 + 8 + 32 + SRV_ACK);
                         acc.push(T_ACCEPT);
                         acc.extend_from_slice(&token.to_le_bytes());
@@ -2492,6 +2561,58 @@ mod tests {
             w[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
         }
         assert!(win_bit(&w, 30) && !win_bit(&w, 1000) && !win_bit(&w, 1023));
+    }
+
+    #[test]
+    fn the_hello_names_the_wire_version_and_a_mismatch_is_refused_clearly() {
+        let h = hello_msg();
+        assert_eq!((h.len(), h[0]), (40, T_HELLO));
+        assert_eq!(
+            hello_version(&h),
+            WIRE_VERSION,
+            "a HELLO of this build names this build's version"
+        );
+        // two HELLOs differ in their padding only
+        assert_eq!(&h[1..3], &hello_msg()[1..3]);
+        assert_ne!(&h[3..], &hello_msg()[3..]);
+        // a HELLO of another build (a version bytes pair that is not ours, or random padding from a build before the version) is a mismatch
+        let mut other = h.clone();
+        other[1..3].copy_from_slice(&(WIRE_VERSION + 1).to_le_bytes());
+        assert_ne!(hello_version(&other), WIRE_VERSION);
+        // the refusal is 7 bytes, carries the server's version, and only a well-formed one is read as a refusal
+        let r = refuse_msg();
+        assert_eq!(r.len(), 7);
+        assert_eq!(refusal_version(&r), Some(WIRE_VERSION));
+        assert_eq!(refusal_version(&r[..6]), None);
+        let mut bad_magic = r;
+        bad_magic[1] = b'X';
+        assert_eq!(refusal_version(&bad_magic), None);
+        let mut chal = vec![0u8; 1 + CH_LEN];
+        chal[0] = T_CHAL;
+        assert_eq!(refusal_version(&chal), None, "a CHAL is not a refusal");
+        // the error names both versions and the remedy, and counts
+        let before = crate::WIRE_MISMATCH.load(Relaxed);
+        let e = refusal_error(WIRE_VERSION + 1).to_string();
+        assert!(
+            e.contains("wire version mismatch")
+                && e.contains("both ends must be the same udp2nlane build"),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!("the server speaks {}", WIRE_VERSION + 1))
+                && e.contains(&format!("this client {WIRE_VERSION}")),
+            "{e}"
+        );
+        assert_eq!(crate::WIRE_MISMATCH.load(Relaxed), before + 1);
+        // the signed transcripts bind the version
+        let cpk = [7u8; 32];
+        let e = wire_ext(&cpk);
+        assert_eq!(
+            (&e[..32], &e[32..]),
+            (&cpk[..], &WIRE_VERSION.to_le_bytes()[..])
+        );
+        // a refusal is never bigger than a HELLO (no amplification)
+        assert!(r.len() < h.len());
     }
 
     #[test]

@@ -10,7 +10,7 @@ dst = ("198.18.0.2", 18390)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("198.18.8.2", 0)); s.setblocking(False)
 def pkt(m):
-    if m == "hello": return b"\x01" + os.urandom(39)
+    if m == "hello": return b"\x01" + (1).to_bytes(2, "little") + os.urandom(37)  # type, wire version 1 (ulane.rs WIRE_VERSION), padding: a HELLO that gets the cookie path, not the refusal
     if m == "auth": return b"\x03" + os.urandom(16 + 32 + 122)
     return b"\x05" + os.urandom(8) + struct.pack("<I", random.getrandbits(32)) + b"\x00" + os.urandom(8) + os.urandom(60)   # type, random token, pn, flags, tag, payload
 modes = ["hello", "auth", "data"] if mode == "mix" else [mode]

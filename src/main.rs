@@ -68,6 +68,7 @@ static LIVE_SESSIONS: AtomicI64 = AtomicI64::new(0);
 pub static BAD_TAG: AtomicU64 = AtomicU64::new(0); // UDP lane datagrams dropped because the header tag did not verify (before any parsing)
 pub static BAD_COOKIE: AtomicU64 = AtomicU64::new(0); // AUTH datagrams dropped because the cookie was not one we issued (before any signature work)
 pub static HELLOS: AtomicU64 = AtomicU64::new(0); // HELLO datagrams answered with a stateless cookie
+pub static WIRE_MISMATCH: AtomicU64 = AtomicU64::new(0); // wire-version mismatches: a server refusing a HELLO of another version, or a client receiving the refusal
 const MAX_DATAGRAM: usize = 16383; // the frame length field has 14 bits
 const HOLD_SLOTS: usize = 8192; // reorder window (power of two)
 
