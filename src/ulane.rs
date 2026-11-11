@@ -2604,7 +2604,7 @@ mod tests {
             "{e}"
         );
         assert!(
-            crate::WIRE_MISMATCH.load(Relaxed) >= before + 1,
+            crate::WIRE_MISMATCH.load(Relaxed) > before,
             "counted (other tests count on the same global)"
         );
         // the signed transcripts bind the version
