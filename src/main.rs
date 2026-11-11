@@ -492,7 +492,7 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("lowat", "BYTES", "TCP_NOTSENT_LOWAT of the TCP lanes"),
     ("sndbuf", "BYTES", "SO_SNDBUF of the lanes (0 = kernel default)"),
     ("rcvbuf", "BYTES", "SO_RCVBUF of the lanes (0 = kernel default)"),
-    ("udpbuf", "BYTES", "kernel UDP buffer of the local socket"),
+    ("udpbuf", "BYTES", "kernel UDP buffer of the local socket (4 MiB while the intake delay is on, 1 MiB with -intake-delay 0; a given value wins)"),
     ("queue", "FRAMES", "per-lane queue length ceiling"),
     ("wait", "MS", "reorder wait before a gap is skipped (500 or 500ms or 2s)"),
     ("queue-ms", "MS", "per-lane queue limit as time at the lane's rate (0 = off)"),
@@ -6533,6 +6533,10 @@ mod tests {
             .udpbuf,
             1 << 20
         );
+        // the help states the rule and shows the value the default intake delay gives; with the intake off the buffer is 1 MiB
+        assert!(help_text().contains("-udpbuf BYTES  [4194304]"));
+        assert!(help_text().contains("1 MiB with -intake-delay 0"));
+        assert_eq!(parse(&["-intake-delay".into(), "0".into()]).udpbuf, 1 << 20);
         assert_eq!(parse(&["-lane-weight".into(), "16".into()]).weight, 16);
         let t = parse(&[
             "-queue-ms".into(),
