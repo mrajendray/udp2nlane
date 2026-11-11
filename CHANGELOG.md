@@ -16,7 +16,7 @@ are in `.agent/release/v0.1-draft.md`.
   lanes, `-hedge 0`; fibre line with a UDP police: TCP lanes with `-rate-total`), unused flags and the experimental rate law
   removed, lane GSO on, the tail repair on (0.0.58), the re-dial wait and floor on and the intake split (0.0.59), formatted and
   clippy-clean, handbook and how-tos checked against the code, command-line hygiene (help, strict values, one boolean parser, a warning for `-cc`; landed on main after 0.0.59, see the next entry).
-- **Open before the tag:** the five gates on the final build in both architectures, the router round on the tag build
+- **Open before the tag:** the spurious tail-repair fix the owner put first (the duplicate retransmits: instrumentation is in; the fix follows the attribution rounds, `.agent/release/spurious-fix.md`), the five gates on the final build in both architectures, the router round on the tag build
   (0.0.59, with the reorder-adapt read on the 5G line), the owner's word.
 - **Open after 0.1:** the goodput under wandering delay (the held-cut state) and the two states under cross traffic (a cap that
   follows the line), needless re-dials (judge the lane by the direction that carries the data), `-lane-reorder-adapt` (its real
