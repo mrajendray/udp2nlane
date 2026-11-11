@@ -2603,7 +2603,10 @@ mod tests {
                 && e.contains(&format!("this client {WIRE_VERSION}")),
             "{e}"
         );
-        assert_eq!(crate::WIRE_MISMATCH.load(Relaxed), before + 1);
+        assert!(
+            crate::WIRE_MISMATCH.load(Relaxed) >= before + 1,
+            "counted (other tests count on the same global)"
+        );
         // the signed transcripts bind the version
         let cpk = [7u8; 32];
         let e = wire_ext(&cpk);
