@@ -24,28 +24,38 @@ are in `.agent/release/v0.1-draft.md`.
   test is the 5G router), the in-kernel data path for small routers, the bimodal single flow at 130 Mbit, a UDP-police
   detector, FEC behind a flag, per-listener `-behind-proxy`, a once-printed warning when the bad-tag count rises steadily on a lane (a peer on another version), and a wrapping compare for the lane's largest acknowledged packet number (acks are ignored after the counter wraps at 2^32 datagrams, about 5.5 days at 9 thousand per second, until the dead-lane rule re-dials).
 
-## Unreleased (wire version)
+## 0.0.60 (2026-11-11)
+Both ends must be this build: the UDP lane's wire format changed (ack block 136 bytes, wire version 1).
+- **Spurious tail repair fix:** the tail repair's probe judges its two oldest stored datagrams first and the rest of its run (up to `-lane-probe-run`) only after one more evidence interval without an advancing ack; the ack window grows from 256 to 1024 packet numbers (ack block 40 to 136 bytes). On the home fibre line the copies fell from 11-15 % to 0.1-0.2 % of the frames received (job 252, `.agent/measurements/real-link.md` section 23). Per-rule loss-judgement counters, two ack-gap histograms and the attribution switches `-lane-slid-repair` and `-lane-probe-run` came with it.
+- **Wire version 1:** the UDP lane's HELLO carries a wire version; a server of another build refuses with a message and counts it (`udp2nlane_udp_wire_mismatch_total`), the client stops with "wire version mismatch ... both ends must be the same udp2nlane build". Any later change of the datagram, the ack block or the handshake bumps it.
+- **Command line:** `-h` / `--help` list every flag with its default, bad values and missing values are errors, one boolean parser, `-udpbuf` help states its rule (4 MiB with the intake delay on, 1 MiB with `-intake-delay 0`, an explicit value wins), a congestion control that cannot be set is a warning.
+- **Gates (binary a8e93cb, sha256 3ef2b495...):** stall rounds PASS (job 256, on the preceding build: 5 stall seconds in 36 runs, gate 11 or fewer), guard 388 Mbit T3 (p50 31.8, p95 39.5 ms), up-then-down 388 Mbit T3 (p50 31.5, p95 39.6), faults 18 of 18 on UDP and TCP lanes. Cross traffic (paired difference -20.2 +-34.2 Mbit over 8 rounds, bar -18.6) and wander goodput (70 and 95 Mbit against TCP lanes 114 and 104) fail their bars as the 0.0.59 tag build did: known limits, `docs/handbook/limits.md`.
+- **Known limits of this release:** UDP lanes carry about 20 ms more median delay than TCP lanes at the same goodput on the fibre line (job 252); needless re-dials; the two states under cross traffic; the router's lane ceiling.
+
+Details of the steps (what, why, result):
+
+### wire version
 - **What:** the UDP lane's HELLO carries a two-byte wire version (the HELLO's padding; 1 = the datagram layout of this build) and the signed handshake transcripts bind it. A server that gets a HELLO naming another version answers a 7-byte refusal, counts it (`udp2nlane_udp_wire_mismatch_total`) and logs it at most once per 10 s; a client that gets the refusal stops with "wire version mismatch: the server speaks N, this client M: both ends must be the same udp2nlane build" (and counts it). A client of this build against an older server fails the signature and says so ("no ACCEPT (a wrong key, or a server built from another udp2nlane version ...)").
 - **Why:** a wire change (the ack block of the 1024-packet window) between two builds used to show only as the bad-tag counter climbing and lanes that re-dial every two seconds; with the tag near, every later wire change needs a defined failure.
 - **Result:** handshake only, no change to datagrams after it; 52 unit tests with the fix merged (4 new: the message helpers, and match, mismatch and a refused client through a real server on loopback). Both ends must be this build (the HELLO of an older build reads as an unknown version).
 - **Rule:** bump `WIRE_VERSION` (src/ulane.rs) with any change of the UDP lane datagram, the ack block or the handshake; two builds of different versions refuse each other at the first datagram.
 
-## Unreleased (duplicate retransmits: 1024-packet ack window)
+### duplicate retransmits: 1024-packet ack window
 - **What:** the UDP lane's ack window grows from 256 to 1024 packet numbers (the ack block from 40 to 136 bytes). **Both ends must match** (the wire format changed).
 - **Why:** with the probe bounded, the residual copies on the fibre line are datagrams that slid out of the 256-packet window across an ack gap of more than about 29 ms (a tenth to a third of a percent of them really lost, the rest delivered); 1024 packets tolerate about 117 ms at 9 thousand datagrams per lane per second.
 - **Result:** a full-size WireGuard frame no longer fits beside an ack block above 1,292 bytes (was 1,388), so its ack goes as a datagram of its own at the end of the batch; 52 unit tests with the fix merged (the window tests moved to the new size, one new). Merged to main; the lab rounds on the merged build are pending (`.agent/release/spurious-fix.md`).
 
-## Unreleased (duplicate retransmits: probe on evidence)
+### duplicate retransmits: probe on evidence
 - **What:** the tail repair's probe judges only its two oldest stored datagrams at first; the rest of the run (up to `-lane-probe-run`, 512) is judged only if no ack has advanced for one more srtt x 9/8 + 5 ms after that probe; an ack that advanced in between resets and the packet and time thresholds judge what is left. The sender's ack gap histogram counts only while ack-eliciting datagrams are outstanding.
 - **Why:** on the fibre line the probe's run judged 65-84 % of all datagrams judged lost, and 99.8 % of the spurious retransmits seen came from it (job 247).
 - **Result:** sender only, no wire change; 52 unit tests with the fix merged (2 new). Merged to main; the lab rounds on the merged build are pending (`.agent/release/spurious-fix.md`).
 
-## Unreleased (duplicate retransmits: instrumentation)
+### duplicate retransmits: instrumentation
 - **What:** per-rule counters for the UDP lane's loss judgements (packet threshold, time threshold, the first two of a probe, the rest of a probe's run, slid out of the ack window): datagrams and frames judged, frames retransmitted, and the datagrams that turned out spurious; two ack-gap histograms (the sender's, between acks that advanced, and the receiver's, between the acks it emitted); two attribution switches, `-lane-slid-repair` and `-lane-probe-run`, whose defaults are today's behaviour.
 - **Why:** 92-98 % of the retransmits of a fibre-line download arrive as copies; which rule makes them is not separable from the counters of 0.0.59 (`.agent/release/spurious-fix.md`).
 - **Result:** counters and two defaults-unchanged flags, no change of behaviour; 45 unit tests (2 new, 1 extended).
 
-## Unreleased (command-line hygiene)
+### command-line hygiene
 - **What:** `udp2nlane -h`, `--help` and `help` (also after `client` or `server`) print every flag with its value, default and meaning; the defaults are read from the same initialiser the program starts with, and a unit test fails when the table, the parser's flags and the initialiser drift. A value that does not parse (`-lanes x`, `-wait x`, `-batch x`, ...) stops with exit code 2 and `bad value for -NAME` instead of falling back silently (the fallback was often not the default: `-lanes x` ran 8 lanes, `-lane-weight x` ran 0). A flag with no value, or whose value starts with `-`, is an error (`-lossless -lanes 4` used to read `-lanes` as the value of `-lossless`). `--threads N` is read like `-threads N`. Booleans: `1` and `0` keep their meaning for every flag, and `true`/`false`/`on`/`off` are accepted for all of them; anything else is an error. Before this, `-behind-proxy`, `-lane-gso`, `-lane-gro` and `-lane-cap` read every value but `0` as on, and `-udp-gso`, `-hedge`, `-lossless`, `-lane-rest`, `-lane-redial`, `-rtt-auto`, `-udp-wait-auto`, `-lane-tail-repair`, `-lane-reorder-adapt`, `-lane-redial-wait` and `-lane-redial-floor` read every value but `1` as off (`-udp-gso true` was off, `-lane-gso true` was on). A congestion control that cannot be set (`-cc bbr` as an unprivileged user on a stock kernel) is a warning printed once and the lanes use the system default, no longer a stop.
 - **Why:** a newcomer's dry run of the README on a fresh clone met all six: no way to list the flags, silent fallbacks, two ways to read a boolean, `--threads` ignored, a flag swallowing the next one, and the BBR stop.
 - **Result:** parser and help only, no lane code; 43 unit tests (5 new).
