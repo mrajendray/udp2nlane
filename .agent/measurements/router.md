@@ -151,3 +151,17 @@ Router 2 cores, 8 streams down, one cell per arm, plain controls before and afte
 Reading: the 0.0.53 build equals the 0.0.58 arms (no regression); the router is CPU-bound in every arm; the cap keeps the latency (cap off: p50 121 ms at 220 Mbit);
 the caps in force sit above the delivered rate (sum 263-330 Mbit); floors of 23-25 ms against an idle ack RTT of 26-28 ms and a full-size ping of 30 ms.
 The tail repair makes spurious retransmits on this path (23-34 % of 18k-112k): CPU and bucket burnt on a saturated router (a reorder-aware threshold is a 0.0.59 flag).
+
+## 24. Round 236: full router round on 0.0.59 (2026-11-11 08:58, job 236, tag build, 2 cores, far server)
+Alternating 15 s cells, plain (P) then lanes (L): P1 L1 P2 L2 P3 L3; L3 ran `-lane-reorder-adapt 1`. D8 = 8 streams down, D1 = 1 stream down, DUP = 200 down + 30 up asked. The server is the sender of a download; the lane path was evidenced by sender counters (the per-cell path check had a lab bug, fixed afterwards).
+| cell | plain Mbit | plain p50 / p95 ms | lanes Mbit | lanes p50 / p95 ms | lanes / plain | router busy (plain / lanes) | lane Recv-Q peak | socket drops | tool % of one core |
+|---|---|---|---|---|---|---|---|---|---|
+| D8 round 1 | 375 | 46.7 / 60.2 | 196 | 70.7 / 147.1 | 0.52 | 89 / 84 | 1.75 MB | 0 | 31 |
+| D8 round 2 | 335 | 45.3 / 58.0 | 216 | 73.1 / 114.2 | 0.64 | 80 / 89 | 2.0 MB | 0 | 32 |
+| D8 round 3 (adapt) | 336 | 49.8 / 128.9 | 230 | 94.8 / 169.9 | 0.68 | 85 / 92 | 4.5 MB | 148 | 33 |
+| D1 | 130 / 67 / 49 | 34.1 / 31.1 / 30.6 | 122 / 219 / 189 | 51.5 / 45.7 / 48.3 (p95 79 / 61 / 71) | not comparable | - | 0.25 MB (round 1) | 0 | 29 |
+| DUP | 41 down, 12 up / 144, 12 / 111, 7 | 36.7 / 37.0 / 36.1 | 7 down, 14 up / 177, 9 / 171, 11 | 264.9 / 59.9 / 61.5 (p95 536 / 115 / 95) | - | 30 / - | 0.06 MB | 0 | 16 |
+Lanes at 0.52-0.68 of plain on 8 streams, p50 +24 to +45 ms: DEGRADED under v2.1, the ceiling of 0.0.58. Server intake (D8): sojourn above 20 ms in 19.9 / 12.1 / 26.6 % of samples, CoDel drops 27 / 17 / 17, cap cuts (delay) 58 / 19 / 9 and (loss) 8 / 30 / 47, grows 250 / 185 / 196.
+D1 is not comparable: plain fell from 130 to 67 to 49 Mbit during the round while the line moved. DUP round 1 collapsed (lanes 7 Mbit, p50 265): the raw line beside it showed delay waves of 40 to 500 ms with 1 probe lost of 142; the lane counters show no re-dial and no park (redials 0, parked 0), 79 cap cuts for delay on the client; plain carried only 41 down / 12 up in its slot, so it did not fill the line's buffer.
+Retransmits per rule (server, D8): pto 17 / 24 / 36 against slid 4,944 / 12,192 / 19,494 of 12,262 / 21,555 / 30,437 retransmitted frames. The slid-datagram rule of the tail repair is nearly all of the duplicates on the router (the probe rule's pto count is small); spurious counted 5,792 / 7,416 / 8,568 (a lower bound, as in section 22). This answers the C1 split of `.agent/release/spurious-plan.md`.
+Source files (lab repo, not in this repo): round `router-accept-20261111-0858`, cell DUP evidence `...-L1-DUP-evidence.txt`.
