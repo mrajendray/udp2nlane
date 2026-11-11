@@ -1,0 +1,39 @@
+# The server cap's delay cut as built, and the standing receiver queue on the router (0.0.60)
+
+Read-only note (general, 2026-11-11, on the thinker's order). Code: `src/main.rs`, the lane cap loop (about lines 1676-2300), on v0.0.60 (edbb643). Data: lab job 269 (router round on 0.0.60, cells L1/L2, 15 s, 8 streams down), job 236 (0.0.59), job 242 (fixed `-rate-total 220`). Measured facts are marked **[m]**, readings of the code **[c]**, inferences **[i]**.
+
+## 1. Which rule runs
+- **[c]** The default is `-cap-rule 4` (`cap_rule: 4` in the defaults, main.rs:695) with lab mask `U2N_CAPX` = 464 (bits 16, 64, 128, 256). The comment on the `cap_rule` field (main.rs:371) still says "default 2": stale, to fix in the comment only.
+- **[c]** With 464, bits 128 and 256 are both set, so `sync_cut` is false and the shared cut never fires (`cuts_shared=0` in SRVM **[m]**): every delay cut is a per-lane cut.
+
+## 2. The delay cut as built (rule 4, per lane, every window of max(50 ms, floor) = 50 ms here)
+- **Signal [c]:** q = srtt - floor (srtt: the 1/8 EWMA of the ack RTT; floor `fkeep`: the minimum raw ack RTT, it may fall at any time and rises only through a 5 s slot in which the lane was never cap-limited, or the drain probe). Threshold `thr4 = max(5 ms, 2 x median |raw RTT step|)` over the last 20 windows. `q_run` counts the windows in which the minimum of the last 4 q is above `thr4`.
+- **Trigger [c]:** `q_run >= 3` AND the lane is limited (used >= 80 % of its cap, or frames queued, or the bucket blocked) AND not muted AND not in loss-only mode. In time: at least 4 + 3 windows of high q, about 350 ms, on an srtt that itself lags the queue (EWMA, and an ack is late by the queue's own sojourn).
+- **Size [c]:** cap x 0.8, never below `floor_eff = max(5 Mbit, 0.5 x best delivered of the last 8 windows)`. `q_run` resets, so the next cut needs 3 more windows.
+- **Effect check [c]:** 10 windows (500 ms) after a cut, if the 4-window mean q is above 0.9 x its value at the cut, the cut is judged ineffective: the pre-cut cap is RESTORED on every lane that was cut (bit 128, bit 8192 off), and delay cuts are muted on all lanes for max(1 s, 20 x floor) = 1 s. Two ineffective cuts in a row plus any real loss start 30 s of loss-only mode.
+- **Growth [c]:** loss < 0.5 %, q not rising (`delay <= q 3 windows ago + 0.5 ms`) and limited: +2 % (at least 1 Mbit) per window, x1.2 per window after 10 clean windows; then clamped to `max(1.1 x best delivered of the last 8 windows, previous cap)` (or up to the session mean for a lane below it).
+- **Floor interaction [c]:** the cut never goes below half the best delivered window, and the growth clamp uses the same *best* window. Both read the maximum of eight 50 ms delivery samples.
+
+## 3. Why the queue stands at about 230 Mbit with 41-50 cuts and 167-216 grows per cell
+**[m]** L1/L2: goodput 238/231 Mbit (plain 335/336/358), p50 114.7/126.3 ms (plain 49.8/48.1/46.7: +65 to +78 ms), router busy 91 %, tool 32-35 % of a core. Router lane sockets: Recv-Q per second 0 to 3.6 MB (L1) and 0.5 to 5.8 MB (L2), back to 0 at least once in each cell; RcvbufErrors 160/372; server `cuts_delay` 41/50, `cuts_loss` 1/2, grows 216/167; at 230 Mbit 3.6 MB is about 125 ms and 5.8 MB about 200 ms (Recv-Q counts kernel memory, so these are upper bounds). The 0.0.59 round (236) had loss cuts 8/30/47 per cell.
+
+**[i]** The bottleneck is the router's CPU reading the lane sockets (the drain rate, about 230 Mbit), not a line. The loop:
+1. **Overshoot by the growth clamp.** The clamp is 1.1 x the *best* of eight 50 ms delivery windows. When the router drains a backlog it reads and acks in bursts, so the best window is well above the mean drain rate; the cap can sit 20-40 % above the drain rate without ever touching the clamp. At +30 % the socket fills at about 70 Mbit/s = 9 MB/s, i.e. to the 5.8 MB peak in under a second: the per-second sawtooth.
+2. **A late, repeated cut.** The cut comes about 350 ms after the queue appears; each cut is 20 %, and while the 4-window minimum stays high it cuts again every 3 windows (0.8^3 = 0.51), so the cap undershoots the drain rate and the queue empties (the Recv-Q zeros).
+3. **The restore.** With a 100-200 ms queue, a 20 % cut drains it in about 0.5-1 s; the effect check reads at 500 ms on a lagging 4-window mean and can call the cut ineffective. Then the pre-cut cap comes back on every cut lane and delay cuts are muted for 1 s: a full second of growth at x1.2 per window toward the overshoot. (No counter shows restores: the count of this step is unmeasured.)
+4. **Why 0.0.59 looked better.** Loss cuts are not checked for effect, not restored and not muted. In 0.0.59 the spurious retransmits made the measured loss (retransmits minus the spurious ones that were recognised) cross 2 % with a delay rise, so loss cuts fired (8/30/47 per cell) and *stuck*: an accidental, sticky congestion signal. In 0.0.60 the measured loss is real only (RcvbufErrors 160/372 of about 470 thousand datagrams, under 0.1 %, far below the 2 % rule), so only the restorable delay cuts remain.
+5. **Why a fixed `-rate-total 220` gives p50 +5.8 ms (job 242).** The bucket is held below the drain rate, so no queue builds at all; nothing depends on a lagging signal.
+
+**Open [m]:** L1's floors at the end of the cell were 37.7/48.7 ms against an idle srtt of 27.2/26.4 ms (L2: 23.6/24.6). If the floor stood that high during the cell, q was under-read by 10-22 ms on L1. The per-second trace answers it without a code change: touch `/tmp/u2n-trace-cap` on the server during a cell; it prints the `lane_cap` line (cap, q/jitter/threshold/best-window per lane, floor, cuts, grows) once per second.
+
+## 4. The smallest rule change that would hold the queue near the drain rate
+**Proposal:** in the rule-4 growth clamp and the cut floor, use the **median** of the last 8 delivery windows instead of the best one: `cap <= max(1.05 x median, previous cap)`, cut floor `max(5 Mbit, 0.5 x median)`. About 4 changed lines in one place; no wire change, no new flag. With the median at the drain rate the cap can exceed it by at most 5 %, so the queue grows at most about 12 Mbit/s (1.4 MB/s) and a cut ~350 ms late meets about 0.5 MB (about 17 ms) instead of 3-6 MB.
+- **Second step only if the trace shows restores dominate:** skip the restore when the lane's delivered median did not change across the cut (the cut cost nothing, so it was not "ineffective" for throughput). Larger and less certain; not the first change.
+- **Not proposed:** re-introducing a loss-like sticky cut; it would only re-create 0.0.59's accident.
+
+## 5. Risk on the fibre (UDP lanes +20 ms median over TCP lanes there)
+- **[i] Gain:** the same overshoot mechanism plausibly makes the fibre's +20 ms (the line's buffer instead of the router's socket); a 1.05 x median clamp should lower it.
+- **Risk 1, goodput under cross traffic:** on a shared line the delivered median falls while another flow takes its share and recovers only at 5 % above the median per window history; the cap climbs back more slowly than today. Cross traffic (job 259) is already a carried FAIL bar; this change can make it worse and must be read there.
+- **Risk 2, wandering delay:** the delay cut triggers as today; only the growth ceiling changes, so the held-cut/released split (job 261) may shift toward held-cut (less goodput, less delay).
+- **Risk 3, a noisy median at low rates:** at a few Mbit a 50 ms window holds few datagrams; the 5 Mbit floor already covers the bottom.
+- **Gates for it (after v0.1, behind the thinker's word):** the router round (the 236/269 cells), the fibre matrix (252), cross (259) and wander (261), the stall rounds and faults. Before any code: one trace cell on the router with `/tmp/u2n-trace-cap` to confirm steps 1-3 (best window vs median, cut timing, restores).
