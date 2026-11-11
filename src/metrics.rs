@@ -111,8 +111,6 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_udp_bad_cookie_total", "UDP lane AUTH datagrams dropped because the cookie was not one this server issued (before any signature work)", crate::BAD_COOKIE.load(Relaxed)),
         ("udp2nlane_udp_wire_mismatch_total", "UDP lane wire-version mismatches: a server refusing a HELLO of another build, or a client receiving the refusal", crate::WIRE_MISMATCH.load(Relaxed)),
         ("udp2nlane_udp_hello_total", "UDP lane HELLO datagrams answered with a stateless cookie", crate::HELLOS.load(Relaxed)),
-        ("udp2nlane_udp_wire_mismatch_total", "UDP lane wire-version mismatches: a server refusing a HELLO that names another version, or a client receiving the refusal (both ends must be the same build)", crate::WIRE_MISMATCH.load(Relaxed)),
-        ("udp2nlane_udp_wire_mismatch_total", "UDP lane wire-version mismatches: HELLOs a server refused because they name another version, or refusals a client received", crate::WIRE_MISMATCH.load(Relaxed)),
         ("udp2nlane_udp_recvmmsg_calls_total", "recvmmsg calls that returned messages (UDP lane and local UDP sockets)", crate::RX_CALLS.load(Relaxed)),
         ("udp2nlane_udp_recv_messages_total", "messages those recvmmsg calls returned (with UDP_GRO one message holds several datagrams)", crate::RX_MSGS.load(Relaxed)),
         ("udp2nlane_udp_recv_datagrams_total", "datagrams in those messages", crate::RX_SEGS.load(Relaxed)),

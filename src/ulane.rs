@@ -2615,6 +2615,104 @@ mod tests {
         assert!(r.len() < h.len());
     }
 
+    /// a real `serve` on loopback with a fresh identity
+    async fn test_server() -> SocketAddr {
+        let mut c = parse(&[]);
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).unwrap();
+        c.ident = Some(Arc::new(SigningKey::from_bytes(&seed)));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = sock.local_addr().unwrap();
+        let sessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        tokio::spawn(serve(
+            sock,
+            c,
+            sessions,
+            None,
+            "127.0.0.1:9".parse().unwrap(),
+        ));
+        at
+    }
+
+    /// send one HELLO to `to`, return the first answer
+    async fn hello_answer(to: SocketAddr, hello: &[u8]) -> Vec<u8> {
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c.connect(to).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        for _ in 0..20 {
+            c.send(hello).await.unwrap();
+            if let Ok(Ok(n)) = timeout(Duration::from_millis(200), c.recv(&mut buf)).await {
+                return buf[..n].to_vec();
+            }
+        }
+        panic!("no answer to the HELLO");
+    }
+
+    #[tokio::test]
+    async fn a_server_answers_a_hello_of_its_version_with_a_challenge() {
+        let at = test_server().await;
+        let r = hello_answer(at, &hello_msg()).await;
+        assert_eq!((r.len(), r[0], &r[1..5]), (1 + CH_LEN, T_CHAL, &MAGIC4[..]));
+        assert_eq!(refusal_version(&r), None);
+        // and the client's own probe goes through
+        let mut c = parse(&[]);
+        c.connect_udp = at.to_string();
+        probe(&c).await.expect("a same-version probe must succeed");
+    }
+
+    #[tokio::test]
+    async fn a_server_refuses_a_hello_of_another_version_and_never_challenges_it() {
+        let at = test_server().await;
+        let before = crate::WIRE_MISMATCH.load(Relaxed);
+        for v in [WIRE_VERSION + 1, 0, u16::MAX] {
+            let mut h = hello_msg();
+            h[1..3].copy_from_slice(&v.to_le_bytes());
+            let r = hello_answer(at, &h).await;
+            assert_eq!(r.len(), 7, "version {v}: a refusal, not a CHAL");
+            assert_eq!(refusal_version(&r), Some(WIRE_VERSION), "version {v}");
+        }
+        // other tests may count too (one global counter): at least our three
+        assert!(crate::WIRE_MISMATCH.load(Relaxed) >= before + 3);
+        // the server is still fine for a same-version client afterwards
+        let r = hello_answer(at, &hello_msg()).await;
+        assert_eq!(r[0], T_CHAL);
+    }
+
+    #[tokio::test]
+    async fn a_client_given_a_refusal_fails_with_the_mismatch_message() {
+        // a server of another build: answers every HELLO with a refusal naming its version
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = srv.local_addr().unwrap();
+        let other = WIRE_VERSION + 1;
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut r = refuse_msg();
+            r[5..7].copy_from_slice(&other.to_le_bytes());
+            while let Ok((n, from)) = srv.recv_from(&mut buf).await {
+                if n >= 40 && buf[0] == T_HELLO {
+                    let _ = srv.send_to(&r, from).await;
+                }
+            }
+        });
+        let mut c = parse(&[]);
+        c.connect_udp = at.to_string();
+        let t0 = Instant::now();
+        let e = probe(&c)
+            .await
+            .expect_err("a refused probe must fail")
+            .to_string();
+        assert!(
+            e.contains("wire version mismatch")
+                && e.contains(&format!("the server speaks {other}"))
+                && e.contains(&format!("this client {WIRE_VERSION}")),
+            "{e}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(900),
+            "fails at the first answer, no retry wait"
+        );
+    }
+
     #[test]
     fn ack_gaps_fall_into_the_documented_buckets() {
         let ms = 1_000_000i64;
