@@ -89,7 +89,7 @@ A few words used in the docs:
 ## Where it comes from
 
 udp2nlane was built for one home fibre line with a lossy uplink and for a small router on mobile data. Every change was
-measured in a lab and on real lines. It is at version 0.0.56 after many small steps: experimental, both ends must run the same
+measured in a lab and on real lines. It is at version 0.0.59 after many small steps: experimental, both ends must run the same
 version, and not yet proven in long production use. The whole story is in the [CHANGELOG](CHANGELOG.md) and
 [docs/why.md](docs/why.md).
 
