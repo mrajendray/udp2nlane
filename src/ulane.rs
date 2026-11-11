@@ -225,6 +225,7 @@ struct Rx {
     pending: bool,
     first_ns: i64,
     count: u32,
+    last_tx_ns: i64, // when the previous standalone ack was taken (0 = none yet): the receiver's ack-send gap
     force: bool, // a gap was seen: acknowledge now (and the next 3 eliciting datagrams too, so the sender gets pn+3 acknowledged without waiting for the timer)
     fast: u8,
 }
@@ -262,8 +263,8 @@ pub struct UState {
     pub retx_hedged: AtomicU64, // lost fast-path frames not retransmitted: -hedge 1 sent a twin
     pub retx_spurious_judged: AtomicU64, // datagrams judged lost whose ORIGINAL was acked afterwards (the retransmit was spurious): counted from the ack window
     pub spur_bytes: AtomicU64,
-    lostpn: Mutex<VecDeque<(u32, u32)>>, // (pn, frame bytes) of datagrams judged lost, until their pn shows up acked (spurious) or leaves the ack window
-    pub ack_rx: AtomicU64,               // acks that advanced the largest pn
+    lostpn: Mutex<VecDeque<(u32, u32, u8)>>, // (pn, frame bytes, rule) of datagrams judged lost, until their pn shows up acked (spurious) or leaves the ack window
+    pub ack_rx: AtomicU64,                   // acks that advanced the largest pn
     pub ack_jump: [AtomicU64; 5], // by how many pn they advanced: <= 8, <= 16, <= 32, <= 64, > 64
     pub pto_count: AtomicU32,     // probe timeouts fired since the last ack that advanced
     pub pto_total: AtomicU64,
@@ -273,9 +274,15 @@ pub struct UState {
     rw_t: AtomicI64,                 // start of the current adaptation window
     rw_judged: AtomicU64,
     rw_spur: AtomicU64,
-    rw_quiet: AtomicU32,        // consecutive windows without a judged loss
-    pub handed_over: AtomicU64, // frames of a dead connection's store given to the other lanes
+    rw_quiet: AtomicU32,           // consecutive windows without a judged loss
+    pub handed_over: AtomicU64,    // frames of a dead connection's store given to the other lanes
     pub slid: AtomicU64, // frames whose datagram slid out of the ack window unjudged (not repaired)
+    pub jdg_dg: [AtomicU64; 5], // datagrams judged lost, by rule (R_PKT .. R_SLID)
+    pub jdg_fr: [AtomicU64; 5], // the frames of those datagrams
+    pub retx_rule: [AtomicU64; 5], // frames actually retransmitted, by the rule that judged them (after the age and attempt limits)
+    pub spur_rule: [AtomicU64; 4], // judged datagrams later seen acked, by rule (a slid pn is never seen again: no count for R_SLID)
+    pub ackgap_rx: [AtomicU64; 9], // sender side: time between acks that advanced the largest pn (buckets of gap_bucket)
+    pub ackgap_tx: [AtomicU64; 9], // receiver side: time between the standalone acks this end emitted
 }
 
 /// the inflight store: datagram (pn, number of frames) in send order, and the frames of all of them flat in the same order (one allocation-free push per frame)
@@ -299,6 +306,22 @@ enum Verdict {
     Lost,
     Keep,
     Slid, // fell out of the 64-bit ack window without being seen acked: unknown (acks are sparse at high rate), freed, not retransmitted
+}
+
+/// the rule that judged a datagram lost (attribution counters; the spurious-fix work): packet threshold, time threshold, the first two of a probe,
+/// the rest of a probe's run (tail repair), a datagram that slid out of the ack window (tail repair)
+const R_PKT: u8 = 0;
+const R_TIME: u8 = 1;
+const R_PROBE2: u8 = 2;
+const R_PROBE_RUN: u8 = 3;
+const R_SLID: u8 = 4;
+const R_NONE: u8 = 255; // not a judgement (the store of an ended connection handed over)
+
+/// ack gap buckets in ms: < 2, 5, 10, 20, 30, 50, 100, 200, and 200 or more
+fn gap_bucket(ns: i64) -> usize {
+    const B: [i64; 8] = [2, 5, 10, 20, 30, 50, 100, 200];
+    let ms = ns / 1_000_000;
+    B.iter().position(|&b| ms < b).unwrap_or(8)
 }
 
 const PKT_THRESHOLD: u32 = 3;
@@ -402,6 +425,7 @@ impl UState {
                 pending: false,
                 first_ns: 0,
                 count: 0,
+                last_tx_ns: 0,
                 force: false,
                 fast: 0,
             }),
@@ -431,6 +455,12 @@ impl UState {
             spur_bytes: AtomicU64::new(0),
             lostpn: Mutex::new(VecDeque::new()),
             slid: AtomicU64::new(0),
+            jdg_dg: Default::default(),
+            jdg_fr: Default::default(),
+            retx_rule: Default::default(),
+            spur_rule: Default::default(),
+            ackgap_rx: Default::default(),
+            ackgap_tx: Default::default(),
             pto_count: AtomicU32::new(0),
             pto_total: AtomicU64::new(0),
             judged_dg: AtomicU64::new(0),
@@ -523,6 +553,10 @@ impl UState {
         r.pending = false;
         r.count = 0;
         r.force = false;
+        if r.last_tx_ns > 0 {
+            self.ackgap_tx[gap_bucket(now - r.last_tx_ns)].fetch_add(1, Relaxed);
+        }
+        r.last_tx_ns = now;
         let mut b = [0u8; ACKB];
         b[..4].copy_from_slice(&r.largest.to_le_bytes());
         b[4..8].copy_from_slice(
@@ -548,6 +582,7 @@ impl UState {
         if !first {
             let j = largest.wrapping_sub(self.acked_largest.load(Relaxed));
             self.ack_rx.fetch_add(1, Relaxed);
+            self.ackgap_rx[gap_bucket(now - self.last_ack_ns.load(Relaxed))].fetch_add(1, Relaxed);
             self.ack_jump[if j <= 8 {
                 0
             } else if j <= 16 {
@@ -630,7 +665,7 @@ impl UState {
             let mut lp = self.lostpn.lock().unwrap();
             if !lp.is_empty() {
                 let (mut n_sp, mut b_sp) = (0u64, 0u64);
-                lp.retain(|&(pn, bytes)| {
+                lp.retain(|&(pn, bytes, rule)| {
                     let dd = largest.wrapping_sub(pn);
                     if (dd as i32) < 0 {
                         return true; // newer than this ack
@@ -641,6 +676,9 @@ impl UState {
                     if win_bit(&win, dd) {
                         n_sp += 1;
                         b_sp += bytes as u64;
+                        if let Some(c) = self.spur_rule.get(rule as usize) {
+                            c.fetch_add(1, Relaxed);
+                        }
                         return false;
                     }
                     true
@@ -722,7 +760,7 @@ impl UState {
 
     /// the probe: the two oldest stored datagrams are treated as lost (tail loss: no later datagram will ever make the packet threshold fire)
     fn pto_fire(&self, s: &Session, l: &Lane, now: i64) {
-        let mut lost: Vec<(Vec<u8>, i64)> = Vec::new();
+        let mut lost: Vec<(Vec<u8>, i64, u8)> = Vec::new();
         {
             let mut g = self.inflight.lock().unwrap();
             let mut lp = self.lostpn.lock().unwrap();
@@ -732,27 +770,32 @@ impl UState {
             let thr = self.srtt_us.load(Relaxed) as i64 * 1000 * 9 / 8
                 + 5_000_000
                 + self.reorder_extra_ns.load(Relaxed);
+            let run_max = crate::PROBE_RUN.load(Relaxed).max(2); // -lane-probe-run (attribution switch, default 512)
             let mut n_lost = 0usize;
             loop {
                 let more = if tail {
                     n_lost < 2
-                        || (n_lost < 512 && g.ents.front().is_some_and(|e| now - e.sent_ns >= thr))
+                        || (n_lost < run_max
+                            && g.ents.front().is_some_and(|e| now - e.sent_ns >= thr))
                 } else {
                     n_lost < 2
                 };
                 if !more {
                     break;
                 }
+                let rule = if n_lost < 2 { R_PROBE2 } else { R_PROBE_RUN };
                 n_lost += 1;
                 let Some(e) = g.ents.pop_front() else { break };
                 let mut eb = 0u32;
                 for _ in 0..e.n {
                     if let Some(f) = g.frames.pop_front() {
                         eb += f.len() as u32;
-                        lost.push((f, e.sent_ns));
+                        lost.push((f, e.sent_ns, rule));
+                        self.jdg_fr[rule as usize].fetch_add(1, Relaxed);
                     }
                 }
-                lp.push_back((e.pn, eb));
+                self.jdg_dg[rule as usize].fetch_add(1, Relaxed);
+                lp.push_back((e.pn, eb, rule));
             }
             self.judged_dg.fetch_add(n_lost as u64, Relaxed);
             while lp.len() > 4096 {
@@ -770,13 +813,13 @@ impl UState {
 
     /// the connection of this lane ended: what is still in the store goes to the other lanes (the age cutoff and the attempt limit of repair() apply)
     fn handover(&self, s: &Session, l: &Lane, now: i64) {
-        let mut lost: Vec<(Vec<u8>, i64)> = Vec::new();
+        let mut lost: Vec<(Vec<u8>, i64, u8)> = Vec::new();
         {
             let mut g = self.inflight.lock().unwrap();
             while let Some(e) = g.ents.pop_front() {
                 for _ in 0..e.n {
                     if let Some(f) = g.frames.pop_front() {
-                        lost.push((f, e.sent_ns));
+                        lost.push((f, e.sent_ns, R_NONE));
                     }
                 }
             }
@@ -793,7 +836,7 @@ impl UState {
         win: &Win,
         largest_sent: i64,
         thr_ns: i64,
-    ) -> (Vec<Vec<u8>>, Vec<(Vec<u8>, i64)>) {
+    ) -> (Vec<Vec<u8>>, Vec<(Vec<u8>, i64, u8)>) {
         let mut g = self.inflight.lock().unwrap();
         let mut tmp_e = std::mem::take(&mut g.tmp_e);
         let mut tmp_f = std::mem::take(&mut g.tmp_f);
@@ -813,7 +856,7 @@ impl UState {
             tmp_e.push(e);
         }
         let (mut freed, mut lost) = (Vec::new(), Vec::new());
-        let mut lost_pn: Vec<(u32, u32)> = Vec::new();
+        let mut lost_pn: Vec<(u32, u32, u8)> = Vec::new();
         let (mut keep_e, mut keep_f): (Vec<Ent>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
         let mut it = tmp_f.drain(..);
         for e in tmp_e.iter() {
@@ -821,6 +864,18 @@ impl UState {
             let v = judge_one_pkt(dd, win_bit(win, dd), e.sent_ns, largest_sent, thr_ns, pkt)
                 .unwrap_or(Verdict::Keep);
             let mut eb = 0u32;
+            let slid_lost = v == Verdict::Slid
+                && crate::TAIL_REPAIR.load(Relaxed)
+                && crate::SLID_REPAIR.load(Relaxed);
+            let rule = if v == Verdict::Lost {
+                if dd >= pkt {
+                    R_PKT
+                } else {
+                    R_TIME
+                }
+            } else {
+                R_SLID
+            };
             for _ in 0..e.n {
                 let Some(f) = it.next() else { break };
                 eb += f.len() as u32;
@@ -828,21 +883,26 @@ impl UState {
                     Verdict::Acked => freed.push(f),
                     Verdict::Slid => {
                         self.slid.fetch_add(1, Relaxed);
-                        if crate::TAIL_REPAIR.load(Relaxed) {
-                            lost.push((f, e.sent_ns)) // 0.0.58 dev: judged lost at the slide, repaired like any lost frame
+                        if slid_lost {
+                            self.jdg_fr[R_SLID as usize].fetch_add(1, Relaxed);
+                            lost.push((f, e.sent_ns, R_SLID)) // 0.0.58 dev: judged lost at the slide, repaired like any lost frame
                         } else {
                             freed.push(f)
                         }
                     }
-                    Verdict::Lost => lost.push((f, e.sent_ns)),
+                    Verdict::Lost => {
+                        self.jdg_fr[rule as usize].fetch_add(1, Relaxed);
+                        lost.push((f, e.sent_ns, rule))
+                    }
                     Verdict::Keep => keep_f.push(f),
                 }
             }
             if v == Verdict::Keep {
                 keep_e.push(*e);
             }
-            if v == Verdict::Lost || (v == Verdict::Slid && crate::TAIL_REPAIR.load(Relaxed)) {
-                lost_pn.push((e.pn, eb));
+            if v == Verdict::Lost || slid_lost {
+                self.jdg_dg[rule as usize].fetch_add(1, Relaxed);
+                lost_pn.push((e.pn, eb, rule));
             }
         }
         drop(it);
@@ -868,7 +928,7 @@ impl UState {
     }
 
     /// loss repair (UDPLANE repair design, decisions A-G): the frames of lost datagrams go to the front of the best other lane, charged to the session bucket
-    fn repair(&self, s: &Session, l: &Lane, lost: Vec<(Vec<u8>, i64)>, now: i64) {
+    fn repair(&self, s: &Session, l: &Lane, lost: Vec<(Vec<u8>, i64, u8)>, now: i64) {
         let wait_ns = s.wait_ns.load(Relaxed) as i64;
         let srtt_ns = self.srtt_us.load(Relaxed) as i64 * 1000;
         if wait_ns < srtt_ns * 5 / 2 + 5_000_000 && !WAIT_WARNED.swap(true, Relaxed) {
@@ -876,7 +936,7 @@ impl UState {
         }
         let mut gave_up: Vec<u32> = Vec::new();
         let mut pool = l.fpool.lock().unwrap();
-        for (fr, sent_ns) in lost {
+        for (fr, sent_ns, rule) in lost {
             if fr.len() < HDR {
                 continue;
             }
@@ -906,6 +966,9 @@ impl UState {
                 }
             } else {
                 self.retx_frames.fetch_add(1, Relaxed);
+                if let Some(c) = self.retx_rule.get(rule as usize) {
+                    c.fetch_add(1, Relaxed);
+                }
                 self.retx_bytes.fetch_add(fr.len() as u64, Relaxed);
                 if !fast {
                     let mut mm = s.retx_meta.lock().unwrap();
@@ -2183,6 +2246,98 @@ mod tests {
         );
         assert!(lost.is_empty());
         assert_eq!(u.slid.load(Relaxed), 3);
+        assert_eq!(u.jdg_dg[R_SLID as usize].load(Relaxed), 0);
+        // with the tail repair the slid datagram is judged lost by the slid rule (3 frames), unless -lane-slid-repair 0 frees it
+        let slid_store = |u: &UState| {
+            let mut g = u.inflight.lock().unwrap();
+            g.ents.push_back(Ent {
+                pn: 0,
+                n: 3,
+                sent_ns: 0,
+            });
+            for t in [1u8, 2, 3] {
+                g.frames.push_back(vec![t]);
+            }
+        };
+        crate::TAIL_REPAIR.store(true, Relaxed);
+        let u2 = UState::new(2);
+        slid_store(&u2);
+        let (freed, lost) = u2.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        assert!(freed.is_empty());
+        assert_eq!(
+            lost.iter().map(|f| (f.0[0], f.2)).collect::<Vec<_>>(),
+            vec![(1, R_SLID), (2, R_SLID), (3, R_SLID)]
+        );
+        assert_eq!(
+            (u2.jdg_dg[4].load(Relaxed), u2.jdg_fr[4].load(Relaxed)),
+            (1, 3)
+        );
+        crate::SLID_REPAIR.store(false, Relaxed);
+        let u3 = UState::new(3);
+        slid_store(&u3);
+        let (freed, lost) = u3.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        crate::SLID_REPAIR.store(true, Relaxed);
+        crate::TAIL_REPAIR.store(false, Relaxed);
+        assert_eq!((freed.len(), lost.len()), (3, 0));
+        assert_eq!(u3.jdg_dg[4].load(Relaxed), 0);
+    }
+
+    #[test]
+    fn judgements_are_attributed_to_the_packet_and_the_time_threshold() {
+        let u = UState::new(1);
+        store(&u, &[(10, 10), (11, 11), (12, 12), (13, 13), (14, 14)]);
+        // ack of largest 14 (sent at 14_000 ns): 10 missing, 4 behind: packet threshold; 13 missing, 1 behind, sent 1_000 ns before the largest: time threshold at 500 ns
+        let mut win: Win = [0; 4];
+        for pn in [11u32, 12, 14] {
+            win_set(&mut win, 14 - pn);
+        }
+        let (freed, lost) = u.sweep(14, &win, 14_000, 500);
+        assert_eq!(freed.len(), 3);
+        assert_eq!(
+            lost.iter().map(|f| (f.0[0], f.2)).collect::<Vec<_>>(),
+            vec![(10, R_PKT), (13, R_TIME)]
+        );
+        assert_eq!(
+            (u.jdg_dg[0].load(Relaxed), u.jdg_dg[1].load(Relaxed)),
+            (1, 1)
+        );
+        assert_eq!(
+            (u.jdg_fr[0].load(Relaxed), u.jdg_fr[1].load(Relaxed)),
+            (1, 1)
+        );
+        // both pn show up acked in a later window: spurious, counted by the rule that judged them
+        let mut later: Win = [0; 4];
+        for pn in [10u32, 13, 20] {
+            win_set(&mut later, 20 - pn);
+        }
+        {
+            let mut lp = u.lostpn.lock().unwrap();
+            assert_eq!(
+                lp.iter().map(|x| (x.0, x.2)).collect::<Vec<_>>(),
+                vec![(10, R_PKT), (13, R_TIME)]
+            );
+            lp.retain(|&(pn, _, rule)| {
+                if win_bit(&later, 20 - pn) {
+                    u.spur_rule[rule as usize].fetch_add(1, Relaxed);
+                    return false;
+                }
+                true
+            });
+        }
+        assert_eq!(
+            (u.spur_rule[0].load(Relaxed), u.spur_rule[1].load(Relaxed)),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn ack_gaps_fall_into_the_documented_buckets() {
+        let ms = 1_000_000i64;
+        let got: Vec<usize> = [0, 1, 2, 4, 9, 19, 29, 49, 99, 199, 200, 5000]
+            .iter()
+            .map(|&m| gap_bucket(m * ms))
+            .collect();
+        assert_eq!(got, vec![0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 8]);
     }
 
     #[test]

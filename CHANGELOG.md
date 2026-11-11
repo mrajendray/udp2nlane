@@ -14,6 +14,11 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
 - **Why:** a newcomer's dry run of the README on a fresh clone met all six: no way to list the flags, silent fallbacks, two ways to read a boolean, `--threads` ignored, a flag swallowing the next one, and the BBR stop.
 - **Result:** parser and help only, no lane code; 43 unit tests (5 new).
 
+## Unreleased (duplicate retransmits: instrumentation)
+- **What:** per-rule counters for the UDP lane's loss judgements (packet threshold, time threshold, the first two of a probe, the rest of a probe's run, slid out of the ack window): datagrams and frames judged, frames retransmitted, and the datagrams that turned out spurious; two ack-gap histograms (the sender's, between acks that advanced, and the receiver's, between the acks it emitted); two attribution switches, `-lane-slid-repair` and `-lane-probe-run`, whose defaults are today's behaviour.
+- **Why:** 92-98 % of the retransmits of a fibre-line download arrive as copies; which rule makes them is not separable from the counters of 0.0.59 (`.agent/release/spurious-fix.md`).
+- **Result:** counters and two defaults-unchanged flags, no change of behaviour; 45 unit tests (2 new, 1 extended).
+
 ## 0.0.59 (2026-11-10)
 - **Gates (binary built from the tag commit):** guard 389 Mbit (p50 31.7 / p95 39.2 ms), up-then-down 389 Mbit (p50 31.0 / p95 39.8), faults 18/18, wander below the goodput bar as in 0.0.58 (known open item), cross traffic: over 18 paired rounds against 0.0.58 the pooled ratio to TCP lanes was 0.86 against 0.925, but the gate template put the new build in the weak slot after the plain-WireGuard arm in 12 rounds against 6; slot-matched medians were not behind (after plain 152.5 against 148.5 Mbit, after TCP 193 against 173). Six more rounds with a 10 s idle gap between arms (after the tag) brought the pool to 24 paired rounds: the builds are indistinguishable (means 156.8 and 156.0 Mbit, wins 12 and 12), low cells occur in both (0.0.59 4, 0.0.58 3 of 24), somewhat more after the plain arm (5 of 24 against 2 of 24, not significant), and the gap did not remove them; the tag message says 'only after the plain arm', which the 18 rounds showed and the 24 do not. Known limits of this release: the needless re-dial and the cross-traffic low state, see `docs/handbook/limits.md`.
 
