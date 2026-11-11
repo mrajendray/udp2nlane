@@ -59,6 +59,9 @@ real internet paths. Tables: [real link](../.agent/measurements/real-link.md), [
   at about 140 Mbit down ([`.agent/kb/UDPLANE.md`](../.agent/kb/UDPLANE.md), opening section). UDP lanes carry about 1.5x that
   and match plain WireGuard on a single stream (217-222 against 105-240 Mbit), but top out near 200 Mbit on many streams
   (177-220) where plain WireGuard reaches 321-371, because the router's two cores are the limit (router round 202, 0.0.58).
+  On 0.0.59 the same ceiling holds, and it costs latency: 196 and 216 Mbit against plain 375 and 335 (0.52-0.64 of plain),
+  p50 24-28 ms above plain, DEGRADED under the latency bar. The router cannot drain the lane socket as fast as the line fills it
+  (receive queue up to 2.0 MB), so the delay queues on the router (round 236, the two default cells, `router.md` section 24).
 
 ## When you do not need it
 
@@ -100,7 +103,8 @@ From the development log (details, dates and setups in [`.agent/measurements/`](
   are held to the policer's rate there, so the TCP tier is the right one on such paths.
 - UDP lanes in network namespaces at 1 % loss per direction, 200 Mbit offered: 200 Mbit delivered (plain WireGuard: 5).
 - On an aarch64 router (MT7981B), UDP lanes cost 1.7-1.9x the CPU of plain WireGuard per Mbit: 177-220 Mbit on 8 streams
-  against plain 321-371, a single stream equal to plain (router round 202, 0.0.58).
+  against plain 321-371, a single stream equal to plain (router round 202, 0.0.58). On 0.0.59, 8 streams: 0.52-0.64 of plain
+  at p50 24-28 ms above it (round 236, two default cells).
 
 Known limits (reordering above about 5 % is read as loss, a standing queue shared with other flows, no flow fairness) are in
 [docs/handbook/limits.md](handbook/limits.md).
