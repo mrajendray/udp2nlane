@@ -21,7 +21,7 @@ are in `.agent/release/v0.1-draft.md`.
 - **Open after 0.1:** the goodput under wandering delay (the held-cut state) and the two states under cross traffic (a cap that
   follows the line), needless re-dials (judge the lane by the direction that carries the data), `-lane-reorder-adapt` (its real
   test is the 5G router), the in-kernel data path for small routers, the bimodal single flow at 130 Mbit, a UDP-police
-  detector, FEC behind a flag, per-listener `-behind-proxy`.
+  detector, FEC behind a flag, per-listener `-behind-proxy`, a once-printed warning when the bad-tag count rises steadily on a lane (a peer on another version), and a wrapping compare for the lane's largest acknowledged packet number (acks are ignored after the counter wraps at 2^32 datagrams, about 5.5 days at 9 thousand per second, until the dead-lane rule re-dials).
 
 ## Unreleased (duplicate retransmits: instrumentation)
 - **What:** per-rule counters for the UDP lane's loss judgements (packet threshold, time threshold, the first two of a probe, the rest of a probe's run, slid out of the ack window): datagrams and frames judged, frames retransmitted, and the datagrams that turned out spurious; two ack-gap histograms (the sender's, between acks that advanced, and the receiver's, between the acks it emitted); two attribution switches, `-lane-slid-repair` and `-lane-probe-run`, whose defaults are today's behaviour.
