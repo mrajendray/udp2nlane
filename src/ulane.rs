@@ -2534,6 +2534,93 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn on_ack_judges_frees_and_counts_spurious_through_the_real_path() {
+        // the real path: a receiver's rx_note/take_ack builds the ack block, the sender's on_ack reads it (sweep, attribution, the lostpn retain, repair)
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.connect("127.0.0.1:9").await.unwrap();
+        let s = Session::new(&parse(&[]), 1, Arc::new(tx), true);
+        let l = &s.lanes[0];
+        let snd = UState::new(1);
+        let rcv = UState::new(1);
+        let ms = 1_000_000i64;
+        let send = |pn: u32| {
+            // a datagram sent at pn x 10 ms (one byte of frame: shorter than a lane header, so repair() skips it and nothing goes on the wire)
+            let mut g = snd.inflight.lock().unwrap();
+            g.ents.push_back(Ent {
+                pn,
+                n: 1,
+                sent_ns: pn as i64 * 10 * ms,
+            });
+            g.frames.push_back(vec![pn as u8]);
+            snd.inflight_n.store(g.ents.len() as u32, Relaxed);
+            snd.sent_ns[pn as usize % RING].store(pn as i64 * 10 * ms, Relaxed);
+        };
+        let ack = |pns: &[u32], at: i64| {
+            for &pn in pns {
+                rcv.rx_note(pn, true, at);
+            }
+            rcv.take_ack(at).expect("an ack is pending")
+        };
+        for pn in 1..=5 {
+            send(pn);
+        }
+        // 1 and 4 do not arrive (yet). Ack of largest 5 one ms after it was sent: 1 is 4 behind (packet threshold), 4 is 1 behind but sent 10 ms before the largest (time threshold)
+        let b1 = ack(&[2, 3, 5], 51 * ms);
+        snd.on_ack(&s, l, &b1, 51 * ms);
+        assert_eq!(snd.acked_largest.load(Relaxed), 5);
+        assert_eq!(
+            snd.inflight_n.load(Relaxed),
+            0,
+            "2, 3, 5 freed; 1 and 4 judged lost and handed to repair"
+        );
+        assert_eq!(
+            (
+                snd.jdg_dg[R_PKT as usize].load(Relaxed),
+                snd.jdg_dg[R_TIME as usize].load(Relaxed)
+            ),
+            (1, 1)
+        );
+        assert_eq!(
+            snd.lostpn
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|x| (x.0, x.2))
+                .collect::<Vec<_>>(),
+            vec![(1, R_PKT), (4, R_TIME)]
+        );
+        assert_eq!(snd.retx_spurious_judged.load(Relaxed), 0);
+        let srtt = snd.srtt_us.load(Relaxed);
+        assert!(
+            (900..=1100).contains(&srtt),
+            "rtt from the largest's send time and the ack delay: {srtt} us"
+        );
+        // the same ack again tells nothing new: no counter moves
+        let rx_before = snd.ack_rx.load(Relaxed);
+        snd.on_ack(&s, l, &b1, 52 * ms);
+        assert_eq!(snd.ack_rx.load(Relaxed), rx_before);
+        // 1 and 4 arrive late, with 6: the next ack shows both originals acked: two spurious, each counted by the rule that judged it, lostpn emptied
+        send(6);
+        let b2 = ack(&[1, 4, 6], 61 * ms);
+        snd.on_ack(&s, l, &b2, 61 * ms);
+        assert_eq!(snd.ack_rx.load(Relaxed), rx_before + 1);
+        assert_eq!(snd.retx_spurious_judged.load(Relaxed), 2);
+        assert_eq!(
+            (
+                snd.spur_rule[R_PKT as usize].load(Relaxed),
+                snd.spur_rule[R_TIME as usize].load(Relaxed)
+            ),
+            (1, 1)
+        );
+        assert!(snd.lostpn.lock().unwrap().is_empty());
+        assert_eq!(snd.inflight_n.load(Relaxed), 0);
+        assert!(
+            l.d_bspur.load(Relaxed) > 0,
+            "the spurious bytes reach the lane's re-dial share"
+        );
+    }
+
     #[test]
     fn the_ack_block_carries_a_pn_a_thousand_back_and_has_the_new_size() {
         assert_eq!(ACKB, 136);
