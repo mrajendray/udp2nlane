@@ -384,6 +384,16 @@ impl UState {
         }
         for k in 0..5 {
             self.ack_jump[k].store(p.ack_jump[k].load(Relaxed), Relaxed);
+            self.jdg_dg[k].store(p.jdg_dg[k].load(Relaxed), Relaxed);
+            self.jdg_fr[k].store(p.jdg_fr[k].load(Relaxed), Relaxed);
+            self.retx_rule[k].store(p.retx_rule[k].load(Relaxed), Relaxed);
+        }
+        for k in 0..4 {
+            self.spur_rule[k].store(p.spur_rule[k].load(Relaxed), Relaxed);
+        }
+        for k in 0..9 {
+            self.ackgap_rx[k].store(p.ackgap_rx[k].load(Relaxed), Relaxed);
+            self.ackgap_tx[k].store(p.ackgap_tx[k].load(Relaxed), Relaxed);
         }
     }
 
@@ -2048,6 +2058,13 @@ mod tests {
         a.lost.store(7, Relaxed);
         a.retx_frames.store(5, Relaxed);
         a.ack_jump[2].store(3, Relaxed);
+        // the per-rule counters and the ack gap histograms are monotonic across a re-dial too (a reset would read as a negative delta)
+        a.jdg_dg[R_PKT as usize].store(11, Relaxed);
+        a.jdg_fr[R_SLID as usize].store(12, Relaxed);
+        a.retx_rule[R_PROBE_RUN as usize].store(13, Relaxed);
+        a.spur_rule[R_TIME as usize].store(14, Relaxed);
+        a.ackgap_rx[4].store(15, Relaxed);
+        a.ackgap_tx[8].store(16, Relaxed);
         let b = UState::new(2);
         b.inherit(&a);
         assert_eq!(
@@ -2057,6 +2074,17 @@ mod tests {
                 b.ack_jump[2].load(Relaxed)
             ),
             (7, 5, 3)
+        );
+        assert_eq!(
+            (
+                b.jdg_dg[0].load(Relaxed),
+                b.jdg_fr[4].load(Relaxed),
+                b.retx_rule[3].load(Relaxed),
+                b.spur_rule[1].load(Relaxed),
+                b.ackgap_rx[4].load(Relaxed),
+                b.ackgap_tx[8].load(Relaxed)
+            ),
+            (11, 12, 13, 14, 15, 16)
         );
     }
 
