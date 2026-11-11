@@ -373,6 +373,8 @@ struct Cfg {
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
     lane_reorder_adapt: bool, // -lane-reorder-adapt 1 (0.0.59): while more than 20 % of the datagrams a lane judged lost turn out to have arrived (spurious), its time threshold grows by srtt/4 per window (up to +1 x srtt) and its packet threshold doubles (up to +192); both decay by half in a quiet window
+    lane_slid_repair: bool, // -lane-slid-repair 0|1 (default 1; attribution switch of the spurious-fix work): 0 frees a datagram that slid out of the ack window unjudged instead of judging it lost (the pre-0.0.58 behaviour)
+    lane_probe_run: usize, // -lane-probe-run N (default 512; attribution switch): the most stored datagrams one probe timeout judges lost together (2 = the probe before the tail repair)
     lane_tail_repair: bool, // -lane-tail-repair 0|1 (default 1 since 0.0.58, 0 switches it off): a probe timeout judges every stored datagram older than srtt x 9/8 + 5 ms lost together (at most 512), and a datagram that slid out of the 256-bit ack window unjudged is judged lost and repaired instead of freed
     lane_gso: bool, // -lane-gso 0|1 (default 1 since 0.0.57; falls back by itself when the kernel refuses): UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String, // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
@@ -459,6 +461,8 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("behind-proxy", "0|1", "the lane socket ends at a reverse proxy: path-steering options and rules are off"),
     ("lane-gso", "0|1", "UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message"),
     ("lane-tail-repair", "0|1", "UDP lane repair of a burst that ends the traffic"),
+    ("lane-slid-repair", "0|1", "attribution switch: judge a datagram that slid out of the ack window lost (0 frees it unjudged)"),
+    ("lane-probe-run", "N", "attribution switch: the most stored datagrams one probe judges lost together (2 = the pre-tail-repair probe)"),
     ("lane-reorder-adapt", "0|1", "experimental: raise the loss thresholds while a lane's judged losses prove spurious"),
     ("cap-rule", "0-4", "UDP lane cap rule (4 = jitter-robust delay signal with a drifting floor)"),
     ("lanes-udp", "K", "with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP"),
@@ -549,6 +553,8 @@ fn default_of(c: &Cfg, name: &str) -> String {
         "behind-proxy" => b(c.behind_proxy),
         "lane-gso" => b(c.lane_gso),
         "lane-tail-repair" => b(c.lane_tail_repair),
+        "lane-slid-repair" => b(c.lane_slid_repair),
+        "lane-probe-run" => c.lane_probe_run.to_string(),
         "lane-reorder-adapt" => b(c.lane_reorder_adapt),
         "cap-rule" => c.cap_rule.to_string(),
         "lanes-udp" => {
@@ -692,6 +698,8 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
         lane_gro: true,
         lane_reorder_adapt: false,
         lane_tail_repair: true,
+        lane_slid_repair: true,
+        lane_probe_run: 512,
         lane_gso: true,
         listen_udp: String::new(),
         connect_udp: String::new(),
@@ -777,6 +785,16 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
             "behind-proxy" => c.behind_proxy = flag_bool(&k, &v)?,
             "lane-gso" => c.lane_gso = flag_bool(&k, &v)?,
             "lane-tail-repair" => c.lane_tail_repair = flag_bool(&k, &v)?,
+            "lane-slid-repair" => c.lane_slid_repair = flag_bool(&k, &v)?,
+            "lane-probe-run" => {
+                c.lane_probe_run = num(&k, &v)?;
+                if c.lane_probe_run < 2 {
+                    return Err(format!(
+                        "-lane-probe-run: at least 2 (got {})",
+                        c.lane_probe_run
+                    ));
+                }
+            }
             "lane-reorder-adapt" => c.lane_reorder_adapt = flag_bool(&k, &v)?,
             "cap-rule" => c.cap_rule = num(&k, &v)?,
             "lanes-udp" => c.lanes_udp = num(&k, &v)?,
@@ -3798,6 +3816,8 @@ pub static TX_SHORT: AtomicU64 = AtomicU64::new(0); // sendmmsg took fewer messa
 pub static TX_ERR: AtomicU64 = AtomicU64::new(0); // sendmmsg failed with another error (or took none): the rest of the batch is dropped
 static CC_WARNED: AtomicBool = AtomicBool::new(false); // the congestion-control warning is printed once, not per lane
 pub static REORDER_ADAPT: AtomicBool = AtomicBool::new(false); // -lane-reorder-adapt 1 (0.0.59)
+pub static SLID_REPAIR: AtomicBool = AtomicBool::new(true); // -lane-slid-repair 0|1 (attribution switch)
+pub static PROBE_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(512); // -lane-probe-run N (attribution switch)
 pub static TAIL_REPAIR: AtomicBool = AtomicBool::new(false); // -lane-tail-repair 1 (0.0.58): a datagram that slid out of the ack window unjudged is judged lost and repaired
 pub static TX_MSGS: AtomicU64 = AtomicU64::new(0); // messages in them (a UDP_SEGMENT run is one)
 pub static TX_DGRAMS: AtomicU64 = AtomicU64::new(0); // datagrams in them
@@ -5776,6 +5796,8 @@ async fn real_main() {
     }
     let mut cfg = parse(&args[2..]);
     TAIL_REPAIR.store(cfg.lane_tail_repair, Relaxed);
+    SLID_REPAIR.store(cfg.lane_slid_repair, Relaxed);
+    PROBE_RUN.store(cfg.lane_probe_run, Relaxed);
     REORDER_ADAPT.store(cfg.lane_reorder_adapt, Relaxed);
     if cfg.listen.is_empty() {
         eprintln!("-listen is required");
@@ -5944,6 +5966,7 @@ mod tests {
             (&["-lane-weight", "x"], "-lane-weight"),
             (&["-batch", "x"], "-batch"),
             (&["-lane-gather-us", "x"], "-lane-gather-us"),
+            (&["-lane-probe-run", "x"], "-lane-probe-run"),
             (&["-wait", "x"], "-wait"),
             (&["-intake-delay", "5xs"], "-intake-delay"),
             (&["-stats", "x"], "-stats"),
@@ -5998,6 +6021,7 @@ mod tests {
             "lane-redial-wait",
             "lane-redial-floor",
             "lane-tail-repair",
+            "lane-slid-repair",
             "lane-reorder-adapt",
             "udp-wait-auto",
             "epoch",
@@ -6479,6 +6503,14 @@ mod tests {
         assert_eq!((c.lanes, c.user_timeout), (4, 3000));
         assert_eq!(parse(&[]).user_timeout, 5000);
         assert_eq!(parse(&["-rate-total".into(), "470".into()]).rate, 470);
+        assert!(parse(&[]).lane_slid_repair);
+        assert!(!parse(&["-lane-slid-repair".into(), "0".into()]).lane_slid_repair);
+        assert_eq!(parse(&[]).lane_probe_run, 512);
+        assert_eq!(
+            parse(&["-lane-probe-run".into(), "2".into()]).lane_probe_run,
+            2
+        );
+        assert!(perr(&["-lane-probe-run", "1"]).contains("at least 2"));
         let a = parse(&[
             "-rate-auto".into(),
             "250:520".into(),
