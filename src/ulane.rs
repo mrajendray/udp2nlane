@@ -4,7 +4,7 @@
 //!
 //! Datagram: type(1) | token(8, LE) | pn(4, LE) | flags(1) | [ack block 16] | frames...      (DHDR = 14)
 //!   flags bit 0: an ack block follows; bit 1: ack-eliciting without frames (keepalive).
-//!   ack block: largest pn (4) | ack delay in us (4) | window (32): bit k = pn (largest - k) was received (256 pns; 64 was too few at 200 Mbit: acks come once per receive batch).
+//!   ack block: largest pn (4) | ack delay in us (4) | window (128): bit k = pn (largest - k) was received (1024 pns; 64 was too few at 200 Mbit, 256 too few for the ack gaps of a fibre line at 9 thousand datagrams per lane per second: acks come once per receive batch).
 //! Handshake (UDP, the U2N4 messages): HELLO (client, >= 40 bytes so the answer is never bigger than the question) -> CHAL (server: magic + challenge, kept per source address
 //! for 10 s) -> AUTH (client: the 122-byte signed message) -> ACCEPT (server: the lane token + the 73-byte signed answer). Both client messages are retransmitted by a timer.
 use super::*;
@@ -171,11 +171,17 @@ pub const T_CHAL: u8 = 2;
 pub const T_AUTH: u8 = 3;
 pub const T_ACCEPT: u8 = 4;
 pub const T_DATA: u8 = 5;
+pub const T_REFUSE: u8 = 7; // server -> client: the HELLO names a wire version this server does not speak (T_REFUSE | MAGIC4 | the server's version, 2 bytes LE: 7 bytes, never bigger than the HELLO)
+/// the wire version of the UDP lane: one number for the datagram layout and the handshake. It goes in bytes 1-2 of the HELLO (the rest of the HELLO is padding) and into the signed
+/// handshake transcripts, so two builds that disagree refuse each other at the first datagram with a clear message instead of failing the tag check on every ack. Bump it with any change
+/// of the datagram, the ack block or the handshake. 1 = the 1024-pn ack window.
+pub const WIRE_VERSION: u16 = 1;
 pub const T_RESET: u8 = 6; // server -> client: data for a token the server does not know (it restarted): re-dial now. Unauthenticated in step 2 (the server has lost the lane key by then: the token, a secret 64-bit value, is its only check).
 const DHDR: usize = 14;
-const WINBITS: u32 = 256;
-const ACKB: usize = 8 + 32; // largest pn (4) | ack delay us (4) | 256-bit window (32)
-type Win = [u64; 4];
+const WINW: usize = 16; // 64-bit words of the ack window
+const WINBITS: u32 = 64 * WINW as u32; // 1024 pn: at 9 thousand datagrams per lane per second about 117 ms of ack gap (256 pn were 29 ms: the slid rule fired on every longer gap)
+const ACKB: usize = 8 + 8 * WINW; // largest pn (4) | ack delay us (4) | window (WINBITS bits)
+type Win = [u64; WINW];
 
 fn win_bit(w: &Win, d: u32) -> bool {
     d < WINBITS && (w[(d / 64) as usize] >> (d % 64)) & 1 == 1
@@ -184,12 +190,12 @@ fn win_bit(w: &Win, d: u32) -> bool {
 /// shift the window towards older pns by d (a newer largest arrived)
 fn win_shift(w: &mut Win, d: u32) {
     if d >= WINBITS {
-        *w = [0; 4];
+        *w = [0; WINW];
         return;
     }
     let (ws, bs) = ((d / 64) as usize, d % 64);
-    let mut n = [0u64; 4];
-    for i in (0..4).rev() {
+    let mut n = [0u64; WINW];
+    for i in (0..WINW).rev() {
         if i >= ws {
             let mut v = w[i - ws] << bs;
             if bs > 0 && i > ws {
@@ -214,6 +220,7 @@ const DEAD_NO_ACK_NS: i64 = 2_000_000_000; // ack-eliciting datagrams out and no
 const DEAD_SILENCE_NS: i64 = 20_000_000_000; // nothing received at all (a live peer sends a keepalive every 15 s)
 const GATHER_OFF_PPS: u64 = 16_000;
 static WAIT_WARNED: AtomicBool = AtomicBool::new(false);
+static LAST_WIRE_LOG: AtomicI64 = AtomicI64::new(0); // the last wire-version mismatch line a server printed (at most one per 10 s)
 const RING: usize = 4096;
 const BATCH: usize = 32; // datagrams per sendmmsg
 
@@ -243,6 +250,8 @@ pub struct UState {
     last_rx_ns: AtomicI64,
     last_ack_ns: AtomicI64,
     eliciting_out: AtomicU32, // ack-eliciting datagrams sent since the last ack arrived
+    first_out_ns: AtomicI64, // when the first of them went out (the ack gap histogram counts from there, so idle time before it is not a gap)
+    last_probe_ns: AtomicI64, // when the last probe timeout fired (probe on evidence: the run is judged only if no ack advanced since)
     srtt_us: AtomicU32,
     pub dg_tx: AtomicU64,
     pub dg_rx: AtomicU64,
@@ -324,8 +333,34 @@ fn gap_bucket(ns: i64) -> usize {
     B.iter().position(|&b| ms < b).unwrap_or(8)
 }
 
+/// the sender's ack gap: only while ack-eliciting datagrams were outstanding (`eliciting_out` > 0), counted from the later of the last ack and the first datagram sent after it,
+/// so idle time before traffic is not a gap
+fn ack_gap_ns(now: i64, last_ack_ns: i64, first_out_ns: i64, eliciting_out: u32) -> Option<i64> {
+    (eliciting_out > 0).then(|| now - last_ack_ns.max(first_out_ns))
+}
+
+/// probe on evidence: how long after a probe the next one is due. The first wait after a probe is the evidence interval (srtt x 9/8 + 5 ms, at least 10 ms): if an ack that
+/// advanced arrives in it, the count resets and the sweep judges what is left by the packet and time thresholds; if not, the path is silent and the run is judged. Later probes back off.
+fn probe_wait(cnt: u32, srtt_ns: i64, base_ns: i64) -> i64 {
+    if cnt <= 1 {
+        (srtt_ns * 9 / 8 + 5_000_000).max(10_000_000)
+    } else {
+        (base_ns << (cnt - 1).min(4)).max(10_000_000)
+    }
+}
+
+/// how many stored datagrams a probe may judge lost: its two oldest, and with the tail repair, from the second probe of a silence on (cnt = probes already fired since the last
+/// advancing ack), the whole run older than the time threshold up to `run_max`
+fn probe_limit(tail: bool, cnt: u32, run_max: usize) -> usize {
+    if tail && cnt >= 1 {
+        run_max.max(2)
+    } else {
+        2
+    }
+}
+
 const PKT_THRESHOLD: u32 = 3;
-const PKT_EXTRA_MAX: u32 = 192; // 3 + 192 stays inside the 256-bit ack window
+const PKT_EXTRA_MAX: u32 = 192; // 3 + 192 stays inside the 1024-bit ack window
 
 /// the loss judgement of one stored datagram against an ack (RFC 9002 section 6.1, pn arithmetic modulo 2^32): None = newer than the largest acked (not judgeable yet).
 /// `d` = largest - pn, `win` bit k = pn (largest - k) was received, `largest_sent` = send time of the largest acked datagram, `thr_ns` = the time threshold.
@@ -430,7 +465,7 @@ impl UState {
             rx: Mutex::new(Rx {
                 any: false,
                 largest: 0,
-                win: [0; 4],
+                win: [0; WINW],
                 largest_ns: 0,
                 pending: false,
                 first_ns: 0,
@@ -443,6 +478,8 @@ impl UState {
             last_rx_ns: AtomicI64::new(now),
             last_ack_ns: AtomicI64::new(now),
             eliciting_out: AtomicU32::new(0),
+            first_out_ns: AtomicI64::new(0),
+            last_probe_ns: AtomicI64::new(0),
             srtt_us: AtomicU32::new(0),
             dg_tx: AtomicU64::new(0),
             dg_rx: AtomicU64::new(0),
@@ -504,7 +541,8 @@ impl UState {
             if !r.any {
                 r.any = true;
                 r.largest = pn;
-                r.win = [1, 0, 0, 0];
+                r.win = [0; WINW];
+                r.win[0] = 1;
                 r.largest_ns = now;
             } else if pn > r.largest {
                 let d = pn - r.largest;
@@ -572,7 +610,7 @@ impl UState {
         b[4..8].copy_from_slice(
             &(((now - r.largest_ns) / 1000).clamp(0, u32::MAX as i64) as u32).to_le_bytes(),
         );
-        for k in 0..4 {
+        for k in 0..WINW {
             b[8 + 8 * k..16 + 8 * k].copy_from_slice(&r.win[k].to_le_bytes());
         }
         Some(b)
@@ -581,8 +619,8 @@ impl UState {
     fn on_ack(&self, s: &Session, l: &Lane, b: &[u8], now: i64) {
         let largest = u32::from_le_bytes(b[..4].try_into().unwrap());
         let delay_us = u32::from_le_bytes(b[4..8].try_into().unwrap()) as i64;
-        let mut win: Win = [0; 4];
-        for k in 0..4 {
+        let mut win: Win = [0; WINW];
+        for k in 0..WINW {
             win[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
         }
         let first = !self.have_ack.swap(true, Relaxed);
@@ -592,7 +630,14 @@ impl UState {
         if !first {
             let j = largest.wrapping_sub(self.acked_largest.load(Relaxed));
             self.ack_rx.fetch_add(1, Relaxed);
-            self.ackgap_rx[gap_bucket(now - self.last_ack_ns.load(Relaxed))].fetch_add(1, Relaxed);
+            if let Some(g) = ack_gap_ns(
+                now,
+                self.last_ack_ns.load(Relaxed),
+                self.first_out_ns.load(Relaxed),
+                self.eliciting_out.load(Relaxed),
+            ) {
+                self.ackgap_rx[gap_bucket(g)].fetch_add(1, Relaxed);
+            }
             self.ack_jump[if j <= 8 {
                 0
             } else if j <= 16 {
@@ -754,7 +799,8 @@ impl UState {
         }
     }
 
-    /// ns until the oldest stored datagram's probe timeout is due (negative or 0 = due now); None = nothing in flight. PTO = (2 x srtt + 5 ms) doubled per consecutive probe (max x16), at least 10 ms.
+    /// ns until the next probe timeout is due (negative or 0 = due now); None = nothing in flight. The first probe: the oldest stored datagram is older than
+    /// (2 x srtt + 5 ms), at least 10 ms. With the tail repair the next probes are timed from the previous probe (probe on evidence, `probe_wait`): an ack that advanced in between resets the count.
     fn pto_due(&self, now: i64) -> Option<i64> {
         let g = self.inflight.lock().unwrap();
         let e = g.ents.front()?;
@@ -764,7 +810,11 @@ impl UState {
         } else {
             srtt * 2 + 5_000_000
         };
-        let pto = (base << self.pto_count.load(Relaxed).min(4)).max(10_000_000);
+        let cnt = self.pto_count.load(Relaxed);
+        if cnt >= 1 && crate::TAIL_REPAIR.load(Relaxed) {
+            return Some(self.last_probe_ns.load(Relaxed) + probe_wait(cnt, srtt, base) - now);
+        }
+        let pto = (base << cnt.min(4)).max(10_000_000);
         Some(e.sent_ns + pto - now)
     }
 
@@ -774,22 +824,22 @@ impl UState {
         {
             let mut g = self.inflight.lock().unwrap();
             let mut lp = self.lostpn.lock().unwrap();
-            // -lane-tail-repair (0.0.58 dev): every stored datagram older than the time threshold (srtt x 9/8 + 5 ms) is judged lost together, at most 512 per probe,
-            // so a burst that ends the traffic is repaired at once instead of two datagrams per probe; the repair() age and attempt limits and the session bucket still apply
+            // -lane-tail-repair (0.0.58 dev): every stored datagram older than the time threshold (srtt x 9/8 + 5 ms) is judged lost together, at most -lane-probe-run (512) per probe,
+            // so a burst that ends the traffic is repaired at once instead of two datagrams per probe. Probe on evidence (0.0.60 dev): the first probe of a silence judges only its two
+            // oldest; the run waits one evidence interval (`probe_wait`) for an ack that advanced, which resets the count; the repair() age and attempt limits and the session bucket still apply
             let tail = crate::TAIL_REPAIR.load(Relaxed);
             let thr = self.srtt_us.load(Relaxed) as i64 * 1000 * 9 / 8
                 + 5_000_000
                 + self.reorder_extra_ns.load(Relaxed);
-            let run_max = crate::PROBE_RUN.load(Relaxed).max(2); // -lane-probe-run (attribution switch, default 512)
+            let limit = probe_limit(
+                tail,
+                self.pto_count.load(Relaxed),
+                crate::PROBE_RUN.load(Relaxed),
+            ); // -lane-probe-run (attribution switch, default 512)
             let mut n_lost = 0usize;
             loop {
-                let more = if tail {
-                    n_lost < 2
-                        || (n_lost < run_max
-                            && g.ents.front().is_some_and(|e| now - e.sent_ns >= thr))
-                } else {
-                    n_lost < 2
-                };
+                let more = n_lost < 2
+                    || (n_lost < limit && g.ents.front().is_some_and(|e| now - e.sent_ns >= thr));
                 if !more {
                     break;
                 }
@@ -814,6 +864,7 @@ impl UState {
             self.inflight_n.store(g.ents.len() as u32, Relaxed);
         }
         self.adapt_reorder(now);
+        self.last_probe_ns.store(now, Relaxed);
         self.pto_count.fetch_add(1, Relaxed);
         self.pto_total.fetch_add(1, Relaxed);
         l.d_bretx
@@ -1250,7 +1301,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                     buf.extend_from_slice(&a);
                 }
                 u.seal(&mut buf, 0);
-                u.eliciting_out.fetch_add(1, Relaxed);
+                if u.eliciting_out.fetch_add(1, Relaxed) == 0 {
+                    u.first_out_ns.store(now, Relaxed);
+                }
                 let _ = tx.send(&buf).await;
                 u.dg_tx.fetch_add(1, Relaxed);
                 last_tx = Instant::now();
@@ -1395,7 +1448,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             pps_t0 = Instant::now();
             pps_n = 0;
         }
-        u.eliciting_out.fetch_add(data_dgs as u32, Relaxed);
+        if u.eliciting_out.fetch_add(data_dgs as u32, Relaxed) == 0 {
+            u.first_out_ns.store(now, Relaxed);
+        }
         let count = done.len();
         {
             // the store is filled BEFORE the datagrams leave, so an ack can never find its entry missing
@@ -1549,6 +1604,49 @@ pub async fn run(
 // ------------------------------------------------------------------ client
 /// one UDP connection of a client lane: handshake over datagrams, then run. Err = it never got to run.
 /// one probe of the UDP transport (the auto fallback's way back): HELLO, wait for the server's CHAL; nothing is authenticated, no lane is taken over
+/// the HELLO: type | wire version (2, LE) | random padding to 40 bytes
+fn hello_msg() -> Vec<u8> {
+    let mut hello = vec![0u8; 40];
+    hello[0] = T_HELLO;
+    getrandom::getrandom(&mut hello[3..]).unwrap();
+    hello[1..3].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+    hello
+}
+
+/// the wire version a HELLO names (bytes 1-2; a build before the wire version sends random padding there, which reads as an unknown version)
+fn hello_version(hello: &[u8]) -> u16 {
+    u16::from_le_bytes([hello[1], hello[2]])
+}
+
+fn refuse_msg() -> [u8; 7] {
+    let mut r = [0u8; 7];
+    r[0] = T_REFUSE;
+    r[1..5].copy_from_slice(MAGIC4);
+    r[5..7].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+    r
+}
+
+/// the server's version, if `d` is a refusal
+fn refusal_version(d: &[u8]) -> Option<u16> {
+    (d.len() == 7 && d[0] == T_REFUSE && &d[1..5] == MAGIC4)
+        .then(|| u16::from_le_bytes([d[5], d[6]]))
+}
+
+fn refusal_error(server: u16) -> std::io::Error {
+    crate::WIRE_MISMATCH.fetch_add(1, Relaxed);
+    std::io::Error::other(format!(
+        "wire version mismatch: the server speaks {server}, this client {WIRE_VERSION}: both ends must be the same udp2nlane build"
+    ))
+}
+
+/// the signed handshake transcripts bind the wire version next to the ephemeral key
+fn wire_ext(cpk: &[u8; 32]) -> [u8; 34] {
+    let mut e = [0u8; 34];
+    e[..32].copy_from_slice(cpk);
+    e[32..].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+    e
+}
+
 pub async fn probe(cfg: &Cfg) -> std::io::Result<()> {
     let addr = lookup_host(&cfg.connect_udp)
         .await?
@@ -1562,12 +1660,13 @@ pub async fn probe(cfg: &Cfg) -> std::io::Result<()> {
     .await?;
     sock.connect(addr).await?;
     let mut buf = vec![0u8; 2048];
-    let mut hello = vec![0u8; 40];
-    hello[0] = T_HELLO;
-    getrandom::getrandom(&mut hello[1..]).unwrap();
+    let hello = hello_msg();
     for _ in 0..3 {
         sock.send(&hello).await?;
         if let Ok(Ok(n)) = timeout(Duration::from_secs(1), sock.recv(&mut buf)).await {
+            if let Some(v) = refusal_version(&buf[..n]) {
+                return Err(refusal_error(v));
+            }
             if n == 1 + CH_LEN && buf[0] == T_CHAL && &buf[1..5] == MAGIC4 {
                 return Ok(());
             }
@@ -1599,14 +1698,15 @@ pub async fn client_lane_once(
     set_udp_bufs(&sock, cfg.udpbuf.max(4 << 20));
     let mut buf = vec![0u8; 2048];
     // HELLO -> CHAL (retransmitted every second, 5 tries)
-    let mut hello = vec![0u8; 40];
-    hello[0] = T_HELLO;
-    getrandom::getrandom(&mut hello[1..]).unwrap();
+    let hello = hello_msg();
     let mut challenge = [0u8; 32];
     let mut got = false;
     for _ in 0..(if cfg.transport == "auto" { 3 } else { 5 }) {
         sock.send(&hello).await?;
         if let Ok(Ok(n)) = timeout(Duration::from_secs(1), sock.recv(&mut buf)).await {
+            if let Some(v) = refusal_version(&buf[..n]) {
+                return Err(refusal_error(v));
+            }
             if n == 1 + CH_LEN && buf[0] == T_CHAL && &buf[1..5] == MAGIC4 {
                 challenge.copy_from_slice(&buf[5..37]);
                 got = true;
@@ -1623,7 +1723,7 @@ pub async fn client_lane_once(
     let mut csk = [0u8; 32];
     getrandom::getrandom(&mut csk).unwrap();
     let cpk = x25519_pub(&csk);
-    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, l.idx, n_lanes, &cpk)?;
+    let (hs, cnonce, pk) = client_auth_msg(cfg, &challenge, sid, l.idx, n_lanes, &wire_ext(&cpk))?;
     // AUTH = the cookie (the first 16 bytes of the challenge: the server checks it before any signature work) | our ephemeral key | the signed message
     let mut auth = Vec::with_capacity(1 + COOKIE + 32 + CLI_HS);
     auth.push(T_AUTH);
@@ -1646,11 +1746,14 @@ pub async fn client_lane_once(
         }
     }
     let Some((token, spk, ack)) = accepted else {
-        return Err(std::io::Error::other("no ACCEPT"));
+        return Err(std::io::Error::other(
+            "no ACCEPT (a wrong key, or a server built from another udp2nlane version: both ends must be the same build)",
+        ));
     };
-    let mut ext = [0u8; 64];
+    let mut ext = [0u8; 66];
     ext[..32].copy_from_slice(&cpk);
-    ext[32..].copy_from_slice(&spk);
+    ext[32..64].copy_from_slice(&spk);
+    ext[64..].copy_from_slice(&WIRE_VERSION.to_le_bytes());
     let epoch = client_check_ack(
         cfg, &ack, &challenge, &cnonce, &pk, sid, l.idx, n_lanes, &ext,
     )?;
@@ -1773,6 +1876,20 @@ pub async fn serve(
                         if !accept_allowed(&limit, from.ip()) {
                             continue;
                         }
+                        if hello_version(&buf[..n]) != WIRE_VERSION {
+                            // another build: say so (7 bytes, never more than the HELLO), count it, log it at most every 10 s
+                            crate::WIRE_MISMATCH.fetch_add(1, Relaxed);
+                            let _ = sock.send_to(&refuse_msg(), from).await;
+                            let t = now_ns();
+                            if t - LAST_WIRE_LOG.load(Relaxed) > 10_000_000_000 {
+                                LAST_WIRE_LOG.store(t, Relaxed);
+                                eprintln!(
+                                    "udp2nlane: a UDP lane HELLO from {from} names wire version {}, this server speaks {WIRE_VERSION}: the client is another udp2nlane build; both ends must be the same build",
+                                    hello_version(&buf[..n])
+                                );
+                            }
+                            continue;
+                        }
                         crate::HELLOS.fetch_add(1, Relaxed);
                         // stateless: the challenge IS the cookie (HMAC of the source address and the 10 s slot), recomputed when the AUTH comes back
                         let challenge = cookie_challenge(&secret, &from, slot_now());
@@ -1813,7 +1930,7 @@ pub async fn serve(
                             &hs,
                             &challenge,
                             &from.to_string(),
-                            &cpk,
+                            &wire_ext(&cpk),
                         )
                         .await
                         else {
@@ -1829,9 +1946,10 @@ pub async fn serve(
                         getrandom::getrandom(&mut token_b).unwrap();
                         let token = u64::from_le_bytes(token_b);
                         let key = lane_key(&shared, token, &challenge, &cpk, &spk);
-                        let mut ext = [0u8; 64];
+                        let mut ext = [0u8; 66];
                         ext[..32].copy_from_slice(&cpk);
-                        ext[32..].copy_from_slice(&spk);
+                        ext[32..64].copy_from_slice(&spk);
+                        ext[64..].copy_from_slice(&WIRE_VERSION.to_le_bytes());
                         let mut acc = Vec::with_capacity(1 + 8 + 32 + SRV_ACK);
                         acc.push(T_ACCEPT);
                         acc.extend_from_slice(&token.to_le_bytes());
@@ -1894,6 +2012,12 @@ pub async fn serve(
 mod tests {
     use super::*;
 
+    fn win_of(first: &[u64]) -> Win {
+        let mut w: Win = [0; WINW];
+        w[..first.len()].copy_from_slice(first);
+        w
+    }
+
     fn store(u: &UState, items: &[(u32, u8)]) {
         let mut g = u.inflight.lock().unwrap();
         for &(pn, tag) in items {
@@ -1924,10 +2048,16 @@ mod tests {
         );
         // newer than the largest acked: not judgeable
         assert_eq!(judge_one(0u32.wrapping_sub(1), true, 0, 0, 0), None);
-        // 255 behind is still judged, 256 behind slid out of the 256-bit window without ever being acked
-        assert_eq!(judge_one(255, false, 0, 0, i64::MAX), Some(Verdict::Lost));
-        assert_eq!(judge_one(256, true, 0, 0, i64::MAX), Some(Verdict::Slid));
-        assert_eq!(judge_one(1000, false, 0, 0, i64::MAX), Some(Verdict::Slid));
+        // one inside the window is still judged, WINBITS (1024) behind slid out of the window without ever being acked
+        assert_eq!(
+            judge_one(WINBITS - 1, false, 0, 0, i64::MAX),
+            Some(Verdict::Lost)
+        );
+        assert_eq!(
+            judge_one(WINBITS, true, 0, 0, i64::MAX),
+            Some(Verdict::Slid)
+        );
+        assert_eq!(judge_one(5000, false, 0, 0, i64::MAX), Some(Verdict::Slid));
     }
 
     #[test]
@@ -2089,6 +2219,43 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_judges_two_datagrams_first_and_the_run_only_after_a_silent_evidence_interval() {
+        // cnt = probes since the last advancing ack
+        assert_eq!(probe_limit(true, 0, 512), 2);
+        assert_eq!(probe_limit(true, 1, 512), 512);
+        assert_eq!(probe_limit(true, 5, 512), 512);
+        assert_eq!(
+            probe_limit(true, 1, 2),
+            2,
+            "-lane-probe-run 2: the pre-tail-repair probe"
+        );
+        assert_eq!(probe_limit(true, 1, 0), 2, "at least the two oldest");
+        assert_eq!(
+            probe_limit(false, 3, 512),
+            2,
+            "no tail repair: two per probe, always"
+        );
+        // srtt 22 ms: base 49 ms; the evidence interval is 22 x 9/8 + 5 = 29.75 ms, then the old back-off
+        let (srtt, base) = (22_000_000i64, 49_000_000i64);
+        assert_eq!(probe_wait(1, srtt, base), 29_750_000);
+        assert_eq!(probe_wait(2, srtt, base), 98_000_000);
+        assert_eq!(probe_wait(3, srtt, base), 196_000_000);
+        assert_eq!(probe_wait(9, srtt, base), 49_000_000 << 4);
+        assert_eq!(probe_wait(1, 0, 100_000_000), 10_000_000, "at least 10 ms");
+    }
+
+    #[test]
+    fn the_ack_gap_counts_only_while_datagrams_are_outstanding_and_from_the_first_one_sent() {
+        let ms = 1_000_000i64;
+        // nothing outstanding: no gap, whatever the time since the last ack
+        assert_eq!(ack_gap_ns(5000 * ms, 100 * ms, 0, 0), None);
+        // outstanding, the first sent right after the last ack: the whole time since it
+        assert_eq!(ack_gap_ns(160 * ms, 100 * ms, 101 * ms, 3), Some(59 * ms));
+        // an idle lane that sent its first datagram long after the last ack: counted from that datagram
+        assert_eq!(ack_gap_ns(5030 * ms, 100 * ms, 5000 * ms, 1), Some(30 * ms));
+    }
+
+    #[test]
     fn pto_due_arithmetic() {
         let u = UState::new(1);
         assert_eq!(u.pto_due(0), None);
@@ -2106,26 +2273,26 @@ mod tests {
 
     #[test]
     fn window_shift_and_bits() {
-        let mut w: Win = [0; 4];
+        let mut w: Win = [0; WINW];
         win_set(&mut w, 0);
         win_set(&mut w, 63);
         win_set(&mut w, 64);
-        win_set(&mut w, 255);
+        win_set(&mut w, 1023);
         assert!(
             win_bit(&w, 0)
                 && win_bit(&w, 63)
                 && win_bit(&w, 64)
-                && win_bit(&w, 255)
+                && win_bit(&w, 1023)
                 && !win_bit(&w, 1)
-                && !win_bit(&w, 256)
+                && !win_bit(&w, 1024)
         );
-        win_shift(&mut w, 1); // bit 255 falls out, the rest move one older
+        win_shift(&mut w, 1); // bit 1023 falls out, the rest move one older
         assert!(
             win_bit(&w, 1)
                 && win_bit(&w, 64)
                 && win_bit(&w, 65)
                 && !win_bit(&w, 0)
-                && !win_bit(&w, 255)
+                && !win_bit(&w, 1023)
         );
         win_shift(&mut w, 70);
         assert!(
@@ -2133,17 +2300,26 @@ mod tests {
                 && win_bit(&w, 134)
                 && win_bit(&w, 135)
                 && !win_bit(&w, 72)
-                && !win_bit(&w, 255)
+                && !win_bit(&w, 1023)
         );
-        let mut v: Win = [0; 4];
+        let mut v: Win = [0; WINW];
         win_set(&mut v, 10);
-        win_shift(&mut v, 200);
-        assert!(win_bit(&v, 210) && !win_bit(&v, 10));
-        win_shift(&mut v, 60); // 270 is out of the window
-        assert_eq!(v, [0; 4]);
-        let mut x: Win = [u64::MAX; 4];
-        win_shift(&mut x, 256);
-        assert_eq!(x, [0; 4]);
+        win_shift(&mut v, 900);
+        assert!(win_bit(&v, 910) && !win_bit(&v, 10));
+        win_shift(&mut v, 200); // 1110 is out of the window
+        assert_eq!(v, [0; WINW]);
+        // across word boundaries high in the window
+        let mut h: Win = [0; WINW];
+        win_set(&mut h, 600);
+        win_shift(&mut h, 300);
+        assert!(win_bit(&h, 900) && !win_bit(&h, 600));
+        win_shift(&mut h, 123);
+        assert!(win_bit(&h, 1023));
+        win_shift(&mut h, 1);
+        assert_eq!(h, [0; WINW]);
+        let mut x: Win = [u64::MAX; WINW];
+        win_shift(&mut x, WINBITS);
+        assert_eq!(x, [0; WINW]);
     }
 
     #[test]
@@ -2207,7 +2383,7 @@ mod tests {
         let items: Vec<(u32, u8)> = (10..20).map(|p| (p, p as u8)).collect();
         store(&u, &items);
         // ack of largest 19: everything received except 12 (7 behind) and 17 (2 behind)
-        let mut win: Win = [0; 4];
+        let mut win: Win = [0; WINW];
         for pn in 10..=19u32 {
             if pn != 12 && pn != 17 {
                 win_set(&mut win, 19 - pn);
@@ -2227,7 +2403,7 @@ mod tests {
         drop(g);
         assert_eq!(u.inflight_n.load(Relaxed), 1);
         // the next ack (largest 22, 17 still missing, 5 behind) judges it lost
-        let (freed, lost) = u.sweep(22, &[0b0111, 0, 0, 0], 22_000, 1_000_000_000);
+        let (freed, lost) = u.sweep(22, &win_of(&[0b0111]), 22_000, 1_000_000_000);
         assert!(freed.is_empty());
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].0, vec![17u8]);
@@ -2238,7 +2414,7 @@ mod tests {
     fn sweep_across_pn_wrap() {
         let u = UState::new(1);
         store(&u, &[(u32::MAX - 1, 1), (u32::MAX, 2), (0, 3), (1, 4)]);
-        let (freed, lost) = u.sweep(1, &[0b1111, 0, 0, 0], 1_000, 1_000_000_000);
+        let (freed, lost) = u.sweep(1, &win_of(&[0b1111]), 1_000, 1_000_000_000);
         assert_eq!(freed.len(), 4);
         assert!(lost.is_empty());
         assert_eq!(u.inflight_n.load(Relaxed), 0);
@@ -2258,7 +2434,7 @@ mod tests {
                 g.frames.push_back(vec![t]);
             }
             g.ents.push_back(Ent {
-                pn: 300,
+                pn: 1100,
                 n: 2,
                 sent_ns: 0,
             });
@@ -2266,8 +2442,8 @@ mod tests {
                 g.frames.push_back(vec![t]);
             }
         }
-        // largest 300 acked: pn 0 is 300 behind = slid out of the window = freed unjudged (3 frames, counted), pn 300 acked (2 frames)
-        let (freed, lost) = u.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        // largest 1100 acked: pn 0 is 1100 behind = slid out of the window = freed unjudged (3 frames, counted), pn 300 acked (2 frames)
+        let (freed, lost) = u.sweep(1100, &win_of(&[1]), 70_000, 1_000_000_000);
         assert_eq!(
             freed.iter().map(|v| v[0]).collect::<Vec<_>>(),
             vec![1, 2, 3, 4, 5]
@@ -2290,7 +2466,7 @@ mod tests {
         crate::TAIL_REPAIR.store(true, Relaxed);
         let u2 = UState::new(2);
         slid_store(&u2);
-        let (freed, lost) = u2.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        let (freed, lost) = u2.sweep(1100, &win_of(&[1]), 70_000, 1_000_000_000);
         assert!(freed.is_empty());
         assert_eq!(
             lost.iter().map(|f| (f.0[0], f.2)).collect::<Vec<_>>(),
@@ -2303,7 +2479,7 @@ mod tests {
         crate::SLID_REPAIR.store(false, Relaxed);
         let u3 = UState::new(3);
         slid_store(&u3);
-        let (freed, lost) = u3.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        let (freed, lost) = u3.sweep(1100, &win_of(&[1]), 70_000, 1_000_000_000);
         crate::SLID_REPAIR.store(true, Relaxed);
         crate::TAIL_REPAIR.store(false, Relaxed);
         assert_eq!((freed.len(), lost.len()), (3, 0));
@@ -2315,7 +2491,7 @@ mod tests {
         let u = UState::new(1);
         store(&u, &[(10, 10), (11, 11), (12, 12), (13, 13), (14, 14)]);
         // ack of largest 14 (sent at 14_000 ns): 10 missing, 4 behind: packet threshold; 13 missing, 1 behind, sent 1_000 ns before the largest: time threshold at 500 ns
-        let mut win: Win = [0; 4];
+        let mut win: Win = [0; WINW];
         for pn in [11u32, 12, 14] {
             win_set(&mut win, 14 - pn);
         }
@@ -2334,7 +2510,7 @@ mod tests {
             (1, 1)
         );
         // both pn show up acked in a later window: spurious, counted by the rule that judged them
-        let mut later: Win = [0; 4];
+        let mut later: Win = [0; WINW];
         for pn in [10u32, 13, 20] {
             win_set(&mut later, 20 - pn);
         }
@@ -2359,6 +2535,188 @@ mod tests {
     }
 
     #[test]
+    fn the_ack_block_carries_a_pn_a_thousand_back_and_has_the_new_size() {
+        assert_eq!(ACKB, 136);
+        let u = UState::new(1);
+        let t = 1_000_000_000i64;
+        u.rx_note(0, true, t);
+        u.rx_note(1000, true, t + 1_000_000); // a gap of 999 pn: everything between is missing
+        let b = u.take_ack(t + 2_000_000).expect("an ack is pending");
+        assert_eq!(b.len(), ACKB);
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 1000);
+        let mut w: Win = [0; WINW];
+        for k in 0..WINW {
+            w[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
+        }
+        assert!(win_bit(&w, 0), "the largest itself");
+        assert!(
+            win_bit(&w, 1000),
+            "pn 0 is 1000 behind and still in the window"
+        );
+        assert!(!win_bit(&w, 500) && !win_bit(&w, 999));
+        u.rx_note(1030, true, t + 3_000_000); // pn 0 is now 1030 behind: out of the window
+        let b = u.take_ack(t + 4_000_000).unwrap();
+        let mut w: Win = [0; WINW];
+        for k in 0..WINW {
+            w[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
+        }
+        assert!(win_bit(&w, 30) && !win_bit(&w, 1000) && !win_bit(&w, 1023));
+    }
+
+    #[test]
+    fn the_hello_names_the_wire_version_and_a_mismatch_is_refused_clearly() {
+        let h = hello_msg();
+        assert_eq!((h.len(), h[0]), (40, T_HELLO));
+        assert_eq!(
+            hello_version(&h),
+            WIRE_VERSION,
+            "a HELLO of this build names this build's version"
+        );
+        // two HELLOs differ in their padding only
+        assert_eq!(&h[1..3], &hello_msg()[1..3]);
+        assert_ne!(&h[3..], &hello_msg()[3..]);
+        // a HELLO of another build (a version bytes pair that is not ours, or random padding from a build before the version) is a mismatch
+        let mut other = h.clone();
+        other[1..3].copy_from_slice(&(WIRE_VERSION + 1).to_le_bytes());
+        assert_ne!(hello_version(&other), WIRE_VERSION);
+        // the refusal is 7 bytes, carries the server's version, and only a well-formed one is read as a refusal
+        let r = refuse_msg();
+        assert_eq!(r.len(), 7);
+        assert_eq!(refusal_version(&r), Some(WIRE_VERSION));
+        assert_eq!(refusal_version(&r[..6]), None);
+        let mut bad_magic = r;
+        bad_magic[1] = b'X';
+        assert_eq!(refusal_version(&bad_magic), None);
+        let mut chal = vec![0u8; 1 + CH_LEN];
+        chal[0] = T_CHAL;
+        assert_eq!(refusal_version(&chal), None, "a CHAL is not a refusal");
+        // the error names both versions and the remedy, and counts
+        let before = crate::WIRE_MISMATCH.load(Relaxed);
+        let e = refusal_error(WIRE_VERSION + 1).to_string();
+        assert!(
+            e.contains("wire version mismatch")
+                && e.contains("both ends must be the same udp2nlane build"),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!("the server speaks {}", WIRE_VERSION + 1))
+                && e.contains(&format!("this client {WIRE_VERSION}")),
+            "{e}"
+        );
+        assert!(
+            crate::WIRE_MISMATCH.load(Relaxed) > before,
+            "counted (other tests count on the same global)"
+        );
+        // the signed transcripts bind the version
+        let cpk = [7u8; 32];
+        let e = wire_ext(&cpk);
+        assert_eq!(
+            (&e[..32], &e[32..]),
+            (&cpk[..], &WIRE_VERSION.to_le_bytes()[..])
+        );
+        // a refusal is never bigger than a HELLO (no amplification)
+        assert!(r.len() < h.len());
+    }
+
+    /// a real `serve` on loopback with a fresh identity
+    async fn test_server() -> SocketAddr {
+        let mut c = parse(&[]);
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).unwrap();
+        c.ident = Some(Arc::new(SigningKey::from_bytes(&seed)));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = sock.local_addr().unwrap();
+        let sessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        tokio::spawn(serve(
+            sock,
+            c,
+            sessions,
+            None,
+            "127.0.0.1:9".parse().unwrap(),
+        ));
+        at
+    }
+
+    /// send one HELLO to `to`, return the first answer
+    async fn hello_answer(to: SocketAddr, hello: &[u8]) -> Vec<u8> {
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c.connect(to).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        for _ in 0..20 {
+            c.send(hello).await.unwrap();
+            if let Ok(Ok(n)) = timeout(Duration::from_millis(200), c.recv(&mut buf)).await {
+                return buf[..n].to_vec();
+            }
+        }
+        panic!("no answer to the HELLO");
+    }
+
+    #[tokio::test]
+    async fn a_server_answers_a_hello_of_its_version_with_a_challenge() {
+        let at = test_server().await;
+        let r = hello_answer(at, &hello_msg()).await;
+        assert_eq!((r.len(), r[0], &r[1..5]), (1 + CH_LEN, T_CHAL, &MAGIC4[..]));
+        assert_eq!(refusal_version(&r), None);
+        // and the client's own probe goes through
+        let mut c = parse(&[]);
+        c.connect_udp = at.to_string();
+        probe(&c).await.expect("a same-version probe must succeed");
+    }
+
+    #[tokio::test]
+    async fn a_server_refuses_a_hello_of_another_version_and_never_challenges_it() {
+        let at = test_server().await;
+        let before = crate::WIRE_MISMATCH.load(Relaxed);
+        for v in [WIRE_VERSION + 1, 0, u16::MAX] {
+            let mut h = hello_msg();
+            h[1..3].copy_from_slice(&v.to_le_bytes());
+            let r = hello_answer(at, &h).await;
+            assert_eq!(r.len(), 7, "version {v}: a refusal, not a CHAL");
+            assert_eq!(refusal_version(&r), Some(WIRE_VERSION), "version {v}");
+        }
+        // other tests may count too (one global counter): at least our three
+        assert!(crate::WIRE_MISMATCH.load(Relaxed) >= before + 3);
+        // the server is still fine for a same-version client afterwards
+        let r = hello_answer(at, &hello_msg()).await;
+        assert_eq!(r[0], T_CHAL);
+    }
+
+    #[tokio::test]
+    async fn a_client_given_a_refusal_fails_with_the_mismatch_message() {
+        // a server of another build: answers every HELLO with a refusal naming its version
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = srv.local_addr().unwrap();
+        let other = WIRE_VERSION + 1;
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut r = refuse_msg();
+            r[5..7].copy_from_slice(&other.to_le_bytes());
+            while let Ok((n, from)) = srv.recv_from(&mut buf).await {
+                if n >= 40 && buf[0] == T_HELLO {
+                    let _ = srv.send_to(&r, from).await;
+                }
+            }
+        });
+        let mut c = parse(&[]);
+        c.connect_udp = at.to_string();
+        let t0 = Instant::now();
+        let e = probe(&c)
+            .await
+            .expect_err("a refused probe must fail")
+            .to_string();
+        assert!(
+            e.contains("wire version mismatch")
+                && e.contains(&format!("the server speaks {other}"))
+                && e.contains(&format!("this client {WIRE_VERSION}")),
+            "{e}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(900),
+            "fails at the first answer, no retry wait"
+        );
+    }
+
+    #[test]
     fn ack_gaps_fall_into_the_documented_buckets() {
         let ms = 1_000_000i64;
         let got: Vec<usize> = [0, 1, 2, 4, 9, 19, 29, 49, 99, 199, 200, 5000]
@@ -2374,7 +2732,7 @@ mod tests {
         let old = UState::new(1);
         store(&old, &[(5, 1), (6, 2), (7, 3)]);
         let fresh = UState::new(2);
-        let (freed, lost) = fresh.sweep(7, &[0b111, 0, 0, 0], 7_000, 1_000_000_000);
+        let (freed, lost) = fresh.sweep(7, &win_of(&[0b111]), 7_000, 1_000_000_000);
         assert!(freed.is_empty() && lost.is_empty());
         assert_eq!(old.inflight_n.load(Relaxed), 3);
         assert_eq!(old.inflight.lock().unwrap().ents.len(), 3);

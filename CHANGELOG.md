@@ -23,6 +23,22 @@ are in `.agent/release/v0.1-draft.md`.
   test is the 5G router), the in-kernel data path for small routers, the bimodal single flow at 130 Mbit, a UDP-police
   detector, FEC behind a flag, per-listener `-behind-proxy`, a once-printed warning when the bad-tag count rises steadily on a lane (a peer on another version), and a wrapping compare for the lane's largest acknowledged packet number (acks are ignored after the counter wraps at 2^32 datagrams, about 5.5 days at 9 thousand per second, until the dead-lane rule re-dials).
 
+## Unreleased (wire version)
+- **What:** the UDP lane's HELLO carries a two-byte wire version (the HELLO's padding; 1 = the datagram layout of this build) and the signed handshake transcripts bind it. A server that gets a HELLO naming another version answers a 7-byte refusal, counts it (`udp2nlane_udp_wire_mismatch_total`) and logs it at most once per 10 s; a client that gets the refusal stops with "wire version mismatch: the server speaks N, this client M: both ends must be the same udp2nlane build" (and counts it). A client of this build against an older server fails the signature and says so ("no ACCEPT (a wrong key, or a server built from another udp2nlane version ...)").
+- **Why:** a wire change (the ack block of the 1024-packet window) between two builds used to show only as the bad-tag counter climbing and lanes that re-dial every two seconds; with the tag near, every later wire change needs a defined failure.
+- **Result:** handshake only, no change to datagrams after it; 52 unit tests with the fix merged (4 new: the message helpers, and match, mismatch and a refused client through a real server on loopback). Both ends must be this build (the HELLO of an older build reads as an unknown version).
+- **Rule:** bump `WIRE_VERSION` (src/ulane.rs) with any change of the UDP lane datagram, the ack block or the handshake; two builds of different versions refuse each other at the first datagram.
+
+## Unreleased (duplicate retransmits: 1024-packet ack window)
+- **What:** the UDP lane's ack window grows from 256 to 1024 packet numbers (the ack block from 40 to 136 bytes). **Both ends must match** (the wire format changed).
+- **Why:** with the probe bounded, the residual copies on the fibre line are datagrams that slid out of the 256-packet window across an ack gap of more than about 29 ms (a tenth to a third of a percent of them really lost, the rest delivered); 1024 packets tolerate about 117 ms at 9 thousand datagrams per lane per second.
+- **Result:** a full-size WireGuard frame no longer fits beside an ack block above 1,292 bytes (was 1,388), so its ack goes as a datagram of its own at the end of the batch; 48 unit tests (the window tests moved to the new size, one new). Rounds pending (`.agent/release/spurious-fix.md`).
+
+## Unreleased (duplicate retransmits: probe on evidence)
+- **What:** the tail repair's probe judges only its two oldest stored datagrams at first; the rest of the run (up to `-lane-probe-run`, 512) is judged only if no ack has advanced for one more srtt x 9/8 + 5 ms after that probe; an ack that advanced in between resets and the packet and time thresholds judge what is left. The sender's ack gap histogram counts only while ack-eliciting datagrams are outstanding.
+- **Why:** on the fibre line the probe's run judged 65-84 % of all datagrams judged lost, and 99.8 % of the spurious retransmits seen came from it (job 247).
+- **Result:** sender only, no wire change; 47 unit tests (2 new). Rounds pending (`.agent/release/spurious-fix.md`).
+
 ## Unreleased (duplicate retransmits: instrumentation)
 - **What:** per-rule counters for the UDP lane's loss judgements (packet threshold, time threshold, the first two of a probe, the rest of a probe's run, slid out of the ack window): datagrams and frames judged, frames retransmitted, and the datagrams that turned out spurious; two ack-gap histograms (the sender's, between acks that advanced, and the receiver's, between the acks it emitted); two attribution switches, `-lane-slid-repair` and `-lane-probe-run`, whose defaults are today's behaviour.
 - **Why:** 92-98 % of the retransmits of a fibre-line download arrive as copies; which rule makes them is not separable from the counters of 0.0.59 (`.agent/release/spurious-fix.md`).
