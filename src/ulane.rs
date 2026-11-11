@@ -4,7 +4,7 @@
 //!
 //! Datagram: type(1) | token(8, LE) | pn(4, LE) | flags(1) | [ack block 16] | frames...      (DHDR = 14)
 //!   flags bit 0: an ack block follows; bit 1: ack-eliciting without frames (keepalive).
-//!   ack block: largest pn (4) | ack delay in us (4) | window (32): bit k = pn (largest - k) was received (256 pns; 64 was too few at 200 Mbit: acks come once per receive batch).
+//!   ack block: largest pn (4) | ack delay in us (4) | window (128): bit k = pn (largest - k) was received (1024 pns; 64 was too few at 200 Mbit, 256 too few for the ack gaps of a fibre line at 9 thousand datagrams per lane per second: acks come once per receive batch).
 //! Handshake (UDP, the U2N4 messages): HELLO (client, >= 40 bytes so the answer is never bigger than the question) -> CHAL (server: magic + challenge, kept per source address
 //! for 10 s) -> AUTH (client: the 122-byte signed message) -> ACCEPT (server: the lane token + the 73-byte signed answer). Both client messages are retransmitted by a timer.
 use super::*;
@@ -173,9 +173,10 @@ pub const T_ACCEPT: u8 = 4;
 pub const T_DATA: u8 = 5;
 pub const T_RESET: u8 = 6; // server -> client: data for a token the server does not know (it restarted): re-dial now. Unauthenticated in step 2 (the server has lost the lane key by then: the token, a secret 64-bit value, is its only check).
 const DHDR: usize = 14;
-const WINBITS: u32 = 256;
-const ACKB: usize = 8 + 32; // largest pn (4) | ack delay us (4) | 256-bit window (32)
-type Win = [u64; 4];
+const WINW: usize = 16; // 64-bit words of the ack window
+const WINBITS: u32 = 64 * WINW as u32; // 1024 pn: at 9 thousand datagrams per lane per second about 117 ms of ack gap (256 pn were 29 ms: the slid rule fired on every longer gap)
+const ACKB: usize = 8 + 8 * WINW; // largest pn (4) | ack delay us (4) | window (WINBITS bits)
+type Win = [u64; WINW];
 
 fn win_bit(w: &Win, d: u32) -> bool {
     d < WINBITS && (w[(d / 64) as usize] >> (d % 64)) & 1 == 1
@@ -184,12 +185,12 @@ fn win_bit(w: &Win, d: u32) -> bool {
 /// shift the window towards older pns by d (a newer largest arrived)
 fn win_shift(w: &mut Win, d: u32) {
     if d >= WINBITS {
-        *w = [0; 4];
+        *w = [0; WINW];
         return;
     }
     let (ws, bs) = ((d / 64) as usize, d % 64);
-    let mut n = [0u64; 4];
-    for i in (0..4).rev() {
+    let mut n = [0u64; WINW];
+    for i in (0..WINW).rev() {
         if i >= ws {
             let mut v = w[i - ws] << bs;
             if bs > 0 && i > ws {
@@ -353,7 +354,7 @@ fn probe_limit(tail: bool, cnt: u32, run_max: usize) -> usize {
 }
 
 const PKT_THRESHOLD: u32 = 3;
-const PKT_EXTRA_MAX: u32 = 192; // 3 + 192 stays inside the 256-bit ack window
+const PKT_EXTRA_MAX: u32 = 192; // 3 + 192 stays inside the 1024-bit ack window
 
 /// the loss judgement of one stored datagram against an ack (RFC 9002 section 6.1, pn arithmetic modulo 2^32): None = newer than the largest acked (not judgeable yet).
 /// `d` = largest - pn, `win` bit k = pn (largest - k) was received, `largest_sent` = send time of the largest acked datagram, `thr_ns` = the time threshold.
@@ -458,7 +459,7 @@ impl UState {
             rx: Mutex::new(Rx {
                 any: false,
                 largest: 0,
-                win: [0; 4],
+                win: [0; WINW],
                 largest_ns: 0,
                 pending: false,
                 first_ns: 0,
@@ -534,7 +535,8 @@ impl UState {
             if !r.any {
                 r.any = true;
                 r.largest = pn;
-                r.win = [1, 0, 0, 0];
+                r.win = [0; WINW];
+                r.win[0] = 1;
                 r.largest_ns = now;
             } else if pn > r.largest {
                 let d = pn - r.largest;
@@ -602,7 +604,7 @@ impl UState {
         b[4..8].copy_from_slice(
             &(((now - r.largest_ns) / 1000).clamp(0, u32::MAX as i64) as u32).to_le_bytes(),
         );
-        for k in 0..4 {
+        for k in 0..WINW {
             b[8 + 8 * k..16 + 8 * k].copy_from_slice(&r.win[k].to_le_bytes());
         }
         Some(b)
@@ -611,8 +613,8 @@ impl UState {
     fn on_ack(&self, s: &Session, l: &Lane, b: &[u8], now: i64) {
         let largest = u32::from_le_bytes(b[..4].try_into().unwrap());
         let delay_us = u32::from_le_bytes(b[4..8].try_into().unwrap()) as i64;
-        let mut win: Win = [0; 4];
-        for k in 0..4 {
+        let mut win: Win = [0; WINW];
+        for k in 0..WINW {
             win[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
         }
         let first = !self.have_ack.swap(true, Relaxed);
@@ -1941,6 +1943,12 @@ pub async fn serve(
 mod tests {
     use super::*;
 
+    fn win_of(first: &[u64]) -> Win {
+        let mut w: Win = [0; WINW];
+        w[..first.len()].copy_from_slice(first);
+        w
+    }
+
     fn store(u: &UState, items: &[(u32, u8)]) {
         let mut g = u.inflight.lock().unwrap();
         for &(pn, tag) in items {
@@ -1971,10 +1979,16 @@ mod tests {
         );
         // newer than the largest acked: not judgeable
         assert_eq!(judge_one(0u32.wrapping_sub(1), true, 0, 0, 0), None);
-        // 255 behind is still judged, 256 behind slid out of the 256-bit window without ever being acked
-        assert_eq!(judge_one(255, false, 0, 0, i64::MAX), Some(Verdict::Lost));
-        assert_eq!(judge_one(256, true, 0, 0, i64::MAX), Some(Verdict::Slid));
-        assert_eq!(judge_one(1000, false, 0, 0, i64::MAX), Some(Verdict::Slid));
+        // one inside the window is still judged, WINBITS (1024) behind slid out of the window without ever being acked
+        assert_eq!(
+            judge_one(WINBITS - 1, false, 0, 0, i64::MAX),
+            Some(Verdict::Lost)
+        );
+        assert_eq!(
+            judge_one(WINBITS, true, 0, 0, i64::MAX),
+            Some(Verdict::Slid)
+        );
+        assert_eq!(judge_one(5000, false, 0, 0, i64::MAX), Some(Verdict::Slid));
     }
 
     #[test]
@@ -2190,26 +2204,26 @@ mod tests {
 
     #[test]
     fn window_shift_and_bits() {
-        let mut w: Win = [0; 4];
+        let mut w: Win = [0; WINW];
         win_set(&mut w, 0);
         win_set(&mut w, 63);
         win_set(&mut w, 64);
-        win_set(&mut w, 255);
+        win_set(&mut w, 1023);
         assert!(
             win_bit(&w, 0)
                 && win_bit(&w, 63)
                 && win_bit(&w, 64)
-                && win_bit(&w, 255)
+                && win_bit(&w, 1023)
                 && !win_bit(&w, 1)
-                && !win_bit(&w, 256)
+                && !win_bit(&w, 1024)
         );
-        win_shift(&mut w, 1); // bit 255 falls out, the rest move one older
+        win_shift(&mut w, 1); // bit 1023 falls out, the rest move one older
         assert!(
             win_bit(&w, 1)
                 && win_bit(&w, 64)
                 && win_bit(&w, 65)
                 && !win_bit(&w, 0)
-                && !win_bit(&w, 255)
+                && !win_bit(&w, 1023)
         );
         win_shift(&mut w, 70);
         assert!(
@@ -2217,17 +2231,26 @@ mod tests {
                 && win_bit(&w, 134)
                 && win_bit(&w, 135)
                 && !win_bit(&w, 72)
-                && !win_bit(&w, 255)
+                && !win_bit(&w, 1023)
         );
-        let mut v: Win = [0; 4];
+        let mut v: Win = [0; WINW];
         win_set(&mut v, 10);
-        win_shift(&mut v, 200);
-        assert!(win_bit(&v, 210) && !win_bit(&v, 10));
-        win_shift(&mut v, 60); // 270 is out of the window
-        assert_eq!(v, [0; 4]);
-        let mut x: Win = [u64::MAX; 4];
-        win_shift(&mut x, 256);
-        assert_eq!(x, [0; 4]);
+        win_shift(&mut v, 900);
+        assert!(win_bit(&v, 910) && !win_bit(&v, 10));
+        win_shift(&mut v, 200); // 1110 is out of the window
+        assert_eq!(v, [0; WINW]);
+        // across word boundaries high in the window
+        let mut h: Win = [0; WINW];
+        win_set(&mut h, 600);
+        win_shift(&mut h, 300);
+        assert!(win_bit(&h, 900) && !win_bit(&h, 600));
+        win_shift(&mut h, 123);
+        assert!(win_bit(&h, 1023));
+        win_shift(&mut h, 1);
+        assert_eq!(h, [0; WINW]);
+        let mut x: Win = [u64::MAX; WINW];
+        win_shift(&mut x, WINBITS);
+        assert_eq!(x, [0; WINW]);
     }
 
     #[test]
@@ -2291,7 +2314,7 @@ mod tests {
         let items: Vec<(u32, u8)> = (10..20).map(|p| (p, p as u8)).collect();
         store(&u, &items);
         // ack of largest 19: everything received except 12 (7 behind) and 17 (2 behind)
-        let mut win: Win = [0; 4];
+        let mut win: Win = [0; WINW];
         for pn in 10..=19u32 {
             if pn != 12 && pn != 17 {
                 win_set(&mut win, 19 - pn);
@@ -2311,7 +2334,7 @@ mod tests {
         drop(g);
         assert_eq!(u.inflight_n.load(Relaxed), 1);
         // the next ack (largest 22, 17 still missing, 5 behind) judges it lost
-        let (freed, lost) = u.sweep(22, &[0b0111, 0, 0, 0], 22_000, 1_000_000_000);
+        let (freed, lost) = u.sweep(22, &win_of(&[0b0111]), 22_000, 1_000_000_000);
         assert!(freed.is_empty());
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].0, vec![17u8]);
@@ -2322,7 +2345,7 @@ mod tests {
     fn sweep_across_pn_wrap() {
         let u = UState::new(1);
         store(&u, &[(u32::MAX - 1, 1), (u32::MAX, 2), (0, 3), (1, 4)]);
-        let (freed, lost) = u.sweep(1, &[0b1111, 0, 0, 0], 1_000, 1_000_000_000);
+        let (freed, lost) = u.sweep(1, &win_of(&[0b1111]), 1_000, 1_000_000_000);
         assert_eq!(freed.len(), 4);
         assert!(lost.is_empty());
         assert_eq!(u.inflight_n.load(Relaxed), 0);
@@ -2342,7 +2365,7 @@ mod tests {
                 g.frames.push_back(vec![t]);
             }
             g.ents.push_back(Ent {
-                pn: 300,
+                pn: 1100,
                 n: 2,
                 sent_ns: 0,
             });
@@ -2350,8 +2373,8 @@ mod tests {
                 g.frames.push_back(vec![t]);
             }
         }
-        // largest 300 acked: pn 0 is 300 behind = slid out of the window = freed unjudged (3 frames, counted), pn 300 acked (2 frames)
-        let (freed, lost) = u.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        // largest 1100 acked: pn 0 is 1100 behind = slid out of the window = freed unjudged (3 frames, counted), pn 300 acked (2 frames)
+        let (freed, lost) = u.sweep(1100, &win_of(&[1]), 70_000, 1_000_000_000);
         assert_eq!(
             freed.iter().map(|v| v[0]).collect::<Vec<_>>(),
             vec![1, 2, 3, 4, 5]
@@ -2374,7 +2397,7 @@ mod tests {
         crate::TAIL_REPAIR.store(true, Relaxed);
         let u2 = UState::new(2);
         slid_store(&u2);
-        let (freed, lost) = u2.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        let (freed, lost) = u2.sweep(1100, &win_of(&[1]), 70_000, 1_000_000_000);
         assert!(freed.is_empty());
         assert_eq!(
             lost.iter().map(|f| (f.0[0], f.2)).collect::<Vec<_>>(),
@@ -2387,7 +2410,7 @@ mod tests {
         crate::SLID_REPAIR.store(false, Relaxed);
         let u3 = UState::new(3);
         slid_store(&u3);
-        let (freed, lost) = u3.sweep(300, &[1, 0, 0, 0], 70_000, 1_000_000_000);
+        let (freed, lost) = u3.sweep(1100, &win_of(&[1]), 70_000, 1_000_000_000);
         crate::SLID_REPAIR.store(true, Relaxed);
         crate::TAIL_REPAIR.store(false, Relaxed);
         assert_eq!((freed.len(), lost.len()), (3, 0));
@@ -2399,7 +2422,7 @@ mod tests {
         let u = UState::new(1);
         store(&u, &[(10, 10), (11, 11), (12, 12), (13, 13), (14, 14)]);
         // ack of largest 14 (sent at 14_000 ns): 10 missing, 4 behind: packet threshold; 13 missing, 1 behind, sent 1_000 ns before the largest: time threshold at 500 ns
-        let mut win: Win = [0; 4];
+        let mut win: Win = [0; WINW];
         for pn in [11u32, 12, 14] {
             win_set(&mut win, 14 - pn);
         }
@@ -2418,7 +2441,7 @@ mod tests {
             (1, 1)
         );
         // both pn show up acked in a later window: spurious, counted by the rule that judged them
-        let mut later: Win = [0; 4];
+        let mut later: Win = [0; WINW];
         for pn in [10u32, 13, 20] {
             win_set(&mut later, 20 - pn);
         }
@@ -2443,6 +2466,35 @@ mod tests {
     }
 
     #[test]
+    fn the_ack_block_carries_a_pn_a_thousand_back_and_has_the_new_size() {
+        assert_eq!(ACKB, 136);
+        let u = UState::new(1);
+        let t = 1_000_000_000i64;
+        u.rx_note(0, true, t);
+        u.rx_note(1000, true, t + 1_000_000); // a gap of 999 pn: everything between is missing
+        let b = u.take_ack(t + 2_000_000).expect("an ack is pending");
+        assert_eq!(b.len(), ACKB);
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 1000);
+        let mut w: Win = [0; WINW];
+        for k in 0..WINW {
+            w[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
+        }
+        assert!(win_bit(&w, 0), "the largest itself");
+        assert!(
+            win_bit(&w, 1000),
+            "pn 0 is 1000 behind and still in the window"
+        );
+        assert!(!win_bit(&w, 500) && !win_bit(&w, 999));
+        u.rx_note(1030, true, t + 3_000_000); // pn 0 is now 1030 behind: out of the window
+        let b = u.take_ack(t + 4_000_000).unwrap();
+        let mut w: Win = [0; WINW];
+        for k in 0..WINW {
+            w[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
+        }
+        assert!(win_bit(&w, 30) && !win_bit(&w, 1000) && !win_bit(&w, 1023));
+    }
+
+    #[test]
     fn ack_gaps_fall_into_the_documented_buckets() {
         let ms = 1_000_000i64;
         let got: Vec<usize> = [0, 1, 2, 4, 9, 19, 29, 49, 99, 199, 200, 5000]
@@ -2458,7 +2510,7 @@ mod tests {
         let old = UState::new(1);
         store(&old, &[(5, 1), (6, 2), (7, 3)]);
         let fresh = UState::new(2);
-        let (freed, lost) = fresh.sweep(7, &[0b111, 0, 0, 0], 7_000, 1_000_000_000);
+        let (freed, lost) = fresh.sweep(7, &win_of(&[0b111]), 7_000, 1_000_000_000);
         assert!(freed.is_empty() && lost.is_empty());
         assert_eq!(old.inflight_n.load(Relaxed), 3);
         assert_eq!(old.inflight.lock().unwrap().ents.len(), 3);

@@ -9,6 +9,11 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## Unreleased (duplicate retransmits: 1024-packet ack window)
+- **What:** the UDP lane's ack window grows from 256 to 1024 packet numbers (the ack block from 40 to 136 bytes). **Both ends must match** (the wire format changed).
+- **Why:** with the probe bounded, the residual copies on the fibre line are datagrams that slid out of the 256-packet window across an ack gap of more than about 29 ms (a tenth to a third of a percent of them really lost, the rest delivered); 1024 packets tolerate about 117 ms at 9 thousand datagrams per lane per second.
+- **Result:** a full-size WireGuard frame no longer fits beside an ack block above 1,292 bytes (was 1,388), so its ack goes as a datagram of its own at the end of the batch; 48 unit tests (the window tests moved to the new size, one new). Rounds pending (`.agent/release/spurious-fix.md`).
+
 ## Unreleased (duplicate retransmits: probe on evidence)
 - **What:** the tail repair's probe judges only its two oldest stored datagrams at first; the rest of the run (up to `-lane-probe-run`, 512) is judged only if no ack has advanced for one more srtt x 9/8 + 5 ms after that probe; an ack that advanced in between resets and the packet and time thresholds judge what is left. The sender's ack gap histogram counts only while ack-eliciting datagrams are outstanding.
 - **Why:** on the fibre line the probe's run judged 65-84 % of all datagrams judged lost, and 99.8 % of the spurious retransmits seen came from it (job 247).

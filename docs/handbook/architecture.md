@@ -32,7 +32,7 @@ Details: [scheduler](scheduler.md), [lanes](lanes.md), [repair](repair.md).
   frames) + optional `channel u8` + payload. Overhead 6 bytes per datagram (about 0.4 %); datagrams over 16,383 bytes are refused.
 - Channel 0 is the local WireGuard. Channels 1..63 are static relay routes and 64..255 dynamic device channels
   ([relay how-to](../howto/relay.md)).
-- UDP lanes wrap frames in their own datagram: `type | token | pn | flags | [ack block: largest pn, ack delay, 256-bit window] |
+- UDP lanes wrap frames in their own datagram: `type | token | pn | flags | [ack block: largest pn, ack delay, 1024-bit window] |
   frames`, at most 1450 bytes, with a SipHash tag over the header.
 - The handshake (U2N4) authenticates both ends with Ed25519 keys ([security](security.md)). The tool adds no payload
   encryption: lanes carry WireGuard ciphertext untouched.

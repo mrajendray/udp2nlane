@@ -7,7 +7,7 @@ one difference: a lost frame is retransmitted on **another** lane.
 
 - **Inflight store.** Every sent datagram's frames stay in a per-lane store (no copy, at most 4,096 datagrams) until they are
   acknowledged or judged.
-- **Acks.** The receiver sends an ack block (largest packet number, ack delay, a 256-bit window) attached to a data datagram when
+- **Acks.** The receiver sends an ack block (largest packet number, ack delay, a 1024-bit window) attached to a data datagram when
   it fits, otherwise as its own datagram; at once on a gap and on a 2 ms timer otherwise. Lost acks are covered by the next
   ack's window (netns: 10 % loss on the ack direction, 0 retransmits, 0 skipped).
 - **Loss judging** on every ack: packet threshold 3, time threshold 9/8 x max(smoothed RTT, latest RTT). Datagrams that slid out
