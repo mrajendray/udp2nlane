@@ -28,7 +28,7 @@ Read-only note (general, 2026-11-11, on the thinker's order). Code: `src/main.rs
 
 ## 4. The smallest rule change that would hold the queue near the drain rate
 **Proposal:** in the rule-4 growth clamp and the cut floor, use the **median** of the last 8 delivery windows instead of the best one: `cap <= max(1.05 x median, previous cap)`, cut floor `max(5 Mbit, 0.5 x median)`. About 4 changed lines in one place; no wire change, no new flag. With the median at the drain rate the cap can exceed it by at most 5 %, so the queue grows at most about 12 Mbit/s (1.4 MB/s) and a cut ~350 ms late meets about 0.5 MB (about 17 ms) instead of 3-6 MB.
-- **Second step only if the trace shows restores dominate:** skip the restore when the lane's delivered median did not change across the cut (the cut cost nothing, so it was not "ineffective" for throughput). Larger and less certain; not the first change.
+- **Second step only if the trace shows restores or the level-up dominate (section 3, items 3 and 5):** skip the restore when the lane's delivered median did not change across the cut (the cut cost nothing, so it was not "ineffective" for throughput). Larger and less certain; not the first change.
 - **Not proposed:** re-introducing a loss-like sticky cut; it would only re-create 0.0.59's accident.
 
 ## 5. Risk on the fibre (UDP lanes +20 ms median over TCP lanes there)
@@ -36,4 +36,4 @@ Read-only note (general, 2026-11-11, on the thinker's order). Code: `src/main.rs
 - **Risk 1, goodput under cross traffic:** on a shared line the delivered median falls while another flow takes its share and recovers only at 5 % above the median per window history; the cap climbs back more slowly than today. Cross traffic (job 259) is already a carried FAIL bar; this change can make it worse and must be read there.
 - **Risk 2, wandering delay:** the delay cut triggers as today; only the growth ceiling changes, so the held-cut/released split (job 261) may shift toward held-cut (less goodput, less delay).
 - **Risk 3, a noisy median at low rates:** at a few Mbit a 50 ms window holds few datagrams; the 5 Mbit floor already covers the bottom.
-- **Gates for it (after v0.1, behind the thinker's word):** the router round (the 236/269 cells), the fibre matrix (252), cross (259) and wander (261), the stall rounds and faults. Before any code: one trace cell on the router with `/tmp/u2n-trace-cap` to confirm steps 1-3 (best window vs median, cut timing, restores).
+- **Gates for it (after v0.1, behind the thinker's word):** the router round (the 236/269 cells), the fibre matrix (252), cross (259) and wander (261), the stall rounds and faults. Before any code: one trace cell on the router with `/tmp/u2n-trace-cap` to confirm steps 1-3 and 5 (best window vs median, cut timing, restores, cut lanes back at the mean, the summed cap).
