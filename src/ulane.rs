@@ -243,6 +243,8 @@ pub struct UState {
     last_rx_ns: AtomicI64,
     last_ack_ns: AtomicI64,
     eliciting_out: AtomicU32, // ack-eliciting datagrams sent since the last ack arrived
+    first_out_ns: AtomicI64, // when the first of them went out (the ack gap histogram counts from there, so idle time before it is not a gap)
+    last_probe_ns: AtomicI64, // when the last probe timeout fired (probe on evidence: the run is judged only if no ack advanced since)
     srtt_us: AtomicU32,
     pub dg_tx: AtomicU64,
     pub dg_rx: AtomicU64,
@@ -322,6 +324,32 @@ fn gap_bucket(ns: i64) -> usize {
     const B: [i64; 8] = [2, 5, 10, 20, 30, 50, 100, 200];
     let ms = ns / 1_000_000;
     B.iter().position(|&b| ms < b).unwrap_or(8)
+}
+
+/// the sender's ack gap: only while ack-eliciting datagrams were outstanding (`eliciting_out` > 0), counted from the later of the last ack and the first datagram sent after it,
+/// so idle time before traffic is not a gap
+fn ack_gap_ns(now: i64, last_ack_ns: i64, first_out_ns: i64, eliciting_out: u32) -> Option<i64> {
+    (eliciting_out > 0).then(|| now - last_ack_ns.max(first_out_ns))
+}
+
+/// probe on evidence: how long after a probe the next one is due. The first wait after a probe is the evidence interval (srtt x 9/8 + 5 ms, at least 10 ms): if an ack that
+/// advanced arrives in it, the count resets and the sweep judges what is left by the packet and time thresholds; if not, the path is silent and the run is judged. Later probes back off.
+fn probe_wait(cnt: u32, srtt_ns: i64, base_ns: i64) -> i64 {
+    if cnt <= 1 {
+        (srtt_ns * 9 / 8 + 5_000_000).max(10_000_000)
+    } else {
+        (base_ns << (cnt - 1).min(4)).max(10_000_000)
+    }
+}
+
+/// how many stored datagrams a probe may judge lost: its two oldest, and with the tail repair, from the second probe of a silence on (cnt = probes already fired since the last
+/// advancing ack), the whole run older than the time threshold up to `run_max`
+fn probe_limit(tail: bool, cnt: u32, run_max: usize) -> usize {
+    if tail && cnt >= 1 {
+        run_max.max(2)
+    } else {
+        2
+    }
 }
 
 const PKT_THRESHOLD: u32 = 3;
@@ -443,6 +471,8 @@ impl UState {
             last_rx_ns: AtomicI64::new(now),
             last_ack_ns: AtomicI64::new(now),
             eliciting_out: AtomicU32::new(0),
+            first_out_ns: AtomicI64::new(0),
+            last_probe_ns: AtomicI64::new(0),
             srtt_us: AtomicU32::new(0),
             dg_tx: AtomicU64::new(0),
             dg_rx: AtomicU64::new(0),
@@ -592,7 +622,14 @@ impl UState {
         if !first {
             let j = largest.wrapping_sub(self.acked_largest.load(Relaxed));
             self.ack_rx.fetch_add(1, Relaxed);
-            self.ackgap_rx[gap_bucket(now - self.last_ack_ns.load(Relaxed))].fetch_add(1, Relaxed);
+            if let Some(g) = ack_gap_ns(
+                now,
+                self.last_ack_ns.load(Relaxed),
+                self.first_out_ns.load(Relaxed),
+                self.eliciting_out.load(Relaxed),
+            ) {
+                self.ackgap_rx[gap_bucket(g)].fetch_add(1, Relaxed);
+            }
             self.ack_jump[if j <= 8 {
                 0
             } else if j <= 16 {
@@ -754,7 +791,8 @@ impl UState {
         }
     }
 
-    /// ns until the oldest stored datagram's probe timeout is due (negative or 0 = due now); None = nothing in flight. PTO = (2 x srtt + 5 ms) doubled per consecutive probe (max x16), at least 10 ms.
+    /// ns until the next probe timeout is due (negative or 0 = due now); None = nothing in flight. The first probe: the oldest stored datagram is older than
+    /// (2 x srtt + 5 ms), at least 10 ms. With the tail repair the next probes are timed from the previous probe (probe on evidence, `probe_wait`): an ack that advanced in between resets the count.
     fn pto_due(&self, now: i64) -> Option<i64> {
         let g = self.inflight.lock().unwrap();
         let e = g.ents.front()?;
@@ -764,7 +802,11 @@ impl UState {
         } else {
             srtt * 2 + 5_000_000
         };
-        let pto = (base << self.pto_count.load(Relaxed).min(4)).max(10_000_000);
+        let cnt = self.pto_count.load(Relaxed);
+        if cnt >= 1 && crate::TAIL_REPAIR.load(Relaxed) {
+            return Some(self.last_probe_ns.load(Relaxed) + probe_wait(cnt, srtt, base) - now);
+        }
+        let pto = (base << cnt.min(4)).max(10_000_000);
         Some(e.sent_ns + pto - now)
     }
 
@@ -774,22 +816,22 @@ impl UState {
         {
             let mut g = self.inflight.lock().unwrap();
             let mut lp = self.lostpn.lock().unwrap();
-            // -lane-tail-repair (0.0.58 dev): every stored datagram older than the time threshold (srtt x 9/8 + 5 ms) is judged lost together, at most 512 per probe,
-            // so a burst that ends the traffic is repaired at once instead of two datagrams per probe; the repair() age and attempt limits and the session bucket still apply
+            // -lane-tail-repair (0.0.58 dev): every stored datagram older than the time threshold (srtt x 9/8 + 5 ms) is judged lost together, at most -lane-probe-run (512) per probe,
+            // so a burst that ends the traffic is repaired at once instead of two datagrams per probe. Probe on evidence (0.0.60 dev): the first probe of a silence judges only its two
+            // oldest; the run waits one evidence interval (`probe_wait`) for an ack that advanced, which resets the count; the repair() age and attempt limits and the session bucket still apply
             let tail = crate::TAIL_REPAIR.load(Relaxed);
             let thr = self.srtt_us.load(Relaxed) as i64 * 1000 * 9 / 8
                 + 5_000_000
                 + self.reorder_extra_ns.load(Relaxed);
-            let run_max = crate::PROBE_RUN.load(Relaxed).max(2); // -lane-probe-run (attribution switch, default 512)
+            let limit = probe_limit(
+                tail,
+                self.pto_count.load(Relaxed),
+                crate::PROBE_RUN.load(Relaxed),
+            ); // -lane-probe-run (attribution switch, default 512)
             let mut n_lost = 0usize;
             loop {
-                let more = if tail {
-                    n_lost < 2
-                        || (n_lost < run_max
-                            && g.ents.front().is_some_and(|e| now - e.sent_ns >= thr))
-                } else {
-                    n_lost < 2
-                };
+                let more = n_lost < 2
+                    || (n_lost < limit && g.ents.front().is_some_and(|e| now - e.sent_ns >= thr));
                 if !more {
                     break;
                 }
@@ -814,6 +856,7 @@ impl UState {
             self.inflight_n.store(g.ents.len() as u32, Relaxed);
         }
         self.adapt_reorder(now);
+        self.last_probe_ns.store(now, Relaxed);
         self.pto_count.fetch_add(1, Relaxed);
         self.pto_total.fetch_add(1, Relaxed);
         l.d_bretx
@@ -1250,7 +1293,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                     buf.extend_from_slice(&a);
                 }
                 u.seal(&mut buf, 0);
-                u.eliciting_out.fetch_add(1, Relaxed);
+                if u.eliciting_out.fetch_add(1, Relaxed) == 0 {
+                    u.first_out_ns.store(now, Relaxed);
+                }
                 let _ = tx.send(&buf).await;
                 u.dg_tx.fetch_add(1, Relaxed);
                 last_tx = Instant::now();
@@ -1395,7 +1440,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             pps_t0 = Instant::now();
             pps_n = 0;
         }
-        u.eliciting_out.fetch_add(data_dgs as u32, Relaxed);
+        if u.eliciting_out.fetch_add(data_dgs as u32, Relaxed) == 0 {
+            u.first_out_ns.store(now, Relaxed);
+        }
         let count = done.len();
         {
             // the store is filled BEFORE the datagrams leave, so an ack can never find its entry missing
@@ -2086,6 +2133,43 @@ mod tests {
             ),
             (11, 12, 13, 14, 15, 16)
         );
+    }
+
+    #[test]
+    fn a_probe_judges_two_datagrams_first_and_the_run_only_after_a_silent_evidence_interval() {
+        // cnt = probes since the last advancing ack
+        assert_eq!(probe_limit(true, 0, 512), 2);
+        assert_eq!(probe_limit(true, 1, 512), 512);
+        assert_eq!(probe_limit(true, 5, 512), 512);
+        assert_eq!(
+            probe_limit(true, 1, 2),
+            2,
+            "-lane-probe-run 2: the pre-tail-repair probe"
+        );
+        assert_eq!(probe_limit(true, 1, 0), 2, "at least the two oldest");
+        assert_eq!(
+            probe_limit(false, 3, 512),
+            2,
+            "no tail repair: two per probe, always"
+        );
+        // srtt 22 ms: base 49 ms; the evidence interval is 22 x 9/8 + 5 = 29.75 ms, then the old back-off
+        let (srtt, base) = (22_000_000i64, 49_000_000i64);
+        assert_eq!(probe_wait(1, srtt, base), 29_750_000);
+        assert_eq!(probe_wait(2, srtt, base), 98_000_000);
+        assert_eq!(probe_wait(3, srtt, base), 196_000_000);
+        assert_eq!(probe_wait(9, srtt, base), 49_000_000 << 4);
+        assert_eq!(probe_wait(1, 0, 100_000_000), 10_000_000, "at least 10 ms");
+    }
+
+    #[test]
+    fn the_ack_gap_counts_only_while_datagrams_are_outstanding_and_from_the_first_one_sent() {
+        let ms = 1_000_000i64;
+        // nothing outstanding: no gap, whatever the time since the last ack
+        assert_eq!(ack_gap_ns(5000 * ms, 100 * ms, 0, 0), None);
+        // outstanding, the first sent right after the last ack: the whole time since it
+        assert_eq!(ack_gap_ns(160 * ms, 100 * ms, 101 * ms, 3), Some(59 * ms));
+        // an idle lane that sent its first datagram long after the last ack: counted from that datagram
+        assert_eq!(ack_gap_ns(5030 * ms, 100 * ms, 5000 * ms, 1), Some(30 * ms));
     }
 
     #[test]

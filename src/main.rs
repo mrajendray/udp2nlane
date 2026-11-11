@@ -374,7 +374,7 @@ struct Cfg {
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
     lane_reorder_adapt: bool, // -lane-reorder-adapt 1 (0.0.59): while more than 20 % of the datagrams a lane judged lost turn out to have arrived (spurious), its time threshold grows by srtt/4 per window (up to +1 x srtt) and its packet threshold doubles (up to +192); both decay by half in a quiet window
     lane_slid_repair: bool, // -lane-slid-repair 0|1 (default 1; attribution switch of the spurious-fix work): 0 frees a datagram that slid out of the ack window unjudged instead of judging it lost (the pre-0.0.58 behaviour)
-    lane_probe_run: usize, // -lane-probe-run N (default 512; attribution switch): the most stored datagrams one probe timeout judges lost together (2 = the probe before the tail repair)
+    lane_probe_run: usize, // -lane-probe-run N (default 512): the most stored datagrams a probe judges lost together; the first probe of a silence judges its two oldest, the run only after one more evidence interval without an advancing ack (2 = the probe before the tail repair)
     lane_tail_repair: bool, // -lane-tail-repair 0|1 (default 1 since 0.0.58, 0 switches it off): a probe timeout judges every stored datagram older than srtt x 9/8 + 5 ms lost together (at most 512), and a datagram that slid out of the 256-bit ack window unjudged is judged lost and repaired instead of freed
     lane_gso: bool, // -lane-gso 0|1 (default 1 since 0.0.57; falls back by itself when the kernel refuses): UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String, // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
@@ -462,7 +462,7 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("lane-gso", "0|1", "UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message"),
     ("lane-tail-repair", "0|1", "UDP lane repair of a burst that ends the traffic"),
     ("lane-slid-repair", "0|1", "attribution switch: judge a datagram that slid out of the ack window lost (0 frees it unjudged)"),
-    ("lane-probe-run", "N", "attribution switch: the most stored datagrams one probe judges lost together (2 = the pre-tail-repair probe)"),
+    ("lane-probe-run", "N", "the most stored datagrams a probe judges lost together once the silence has lasted one more evidence interval (2 = the pre-tail-repair probe)"),
     ("lane-reorder-adapt", "0|1", "experimental: raise the loss thresholds while a lane's judged losses prove spurious"),
     ("cap-rule", "0-4", "UDP lane cap rule (4 = jitter-robust delay signal with a drifting floor)"),
     ("lanes-udp", "K", "with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP"),
