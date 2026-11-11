@@ -20,7 +20,7 @@ Without either, udp2nlane prints `warning: cannot set congestion control "bbr"` 
 `udp2nlane client --help` lists every flag with its value and default.
 
 For a small aarch64 router, see [router build](../howto/router-build.md). Both ends must run the **same version**: the wire
-format changes between some 0.0.x versions.
+format changes between some 0.0.x versions. UDP lanes check this in the handshake: a server of another build answers with a refusal and the client stops with "wire version mismatch: ... both ends must be the same udp2nlane build" (`udp2nlane_udp_wire_mismatch_total` counts it).
 
 ## 2. Keys
 

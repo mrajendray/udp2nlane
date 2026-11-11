@@ -16,7 +16,7 @@ are in `.agent/release/v0.1-draft.md`.
   lanes, `-hedge 0`; fibre line with a UDP police: TCP lanes with `-rate-total`), unused flags and the experimental rate law
   removed, lane GSO on, the tail repair on (0.0.58), the re-dial wait and floor on and the intake split (0.0.59), formatted and
   clippy-clean, handbook and how-tos checked against the code, command-line hygiene (help, strict values, one boolean parser, a warning for `-cc`; landed on main after 0.0.59, see the next entry).
-- **Open before the tag:** the spurious tail-repair fix the owner put first (the duplicate retransmits: instrumentation is in; the fix follows the attribution rounds, `.agent/release/spurious-fix.md`), the five gates on the final build in both architectures, the router round on the final build
+- **Open before the tag:** the lab rounds on the spurious tail-repair fix the owner put first (merged to main with the wire version: probe on evidence, 1024-packet ack window; the rounds decide it, `.agent/release/spurious-fix.md`), the five gates on the final build in both architectures, the router round on the final build
   (with the fix; the reorder-adapt read on the 5G line was round 236 on 0.0.59, `.agent/measurements/router.md` section 24), the owner's word.
 - **Open after 0.1:** the goodput under wandering delay (the held-cut state) and the two states under cross traffic (a cap that
   follows the line), needless re-dials (judge the lane by the direction that carries the data), `-lane-reorder-adapt` (its real
@@ -32,12 +32,12 @@ are in `.agent/release/v0.1-draft.md`.
 ## Unreleased (duplicate retransmits: 1024-packet ack window)
 - **What:** the UDP lane's ack window grows from 256 to 1024 packet numbers (the ack block from 40 to 136 bytes). **Both ends must match** (the wire format changed).
 - **Why:** with the probe bounded, the residual copies on the fibre line are datagrams that slid out of the 256-packet window across an ack gap of more than about 29 ms (a tenth to a third of a percent of them really lost, the rest delivered); 1024 packets tolerate about 117 ms at 9 thousand datagrams per lane per second.
-- **Result:** a full-size WireGuard frame no longer fits beside an ack block above 1,292 bytes (was 1,388), so its ack goes as a datagram of its own at the end of the batch; 48 unit tests (the window tests moved to the new size, one new). Rounds pending (`.agent/release/spurious-fix.md`).
+- **Result:** a full-size WireGuard frame no longer fits beside an ack block above 1,292 bytes (was 1,388), so its ack goes as a datagram of its own at the end of the batch; 52 unit tests with the fix merged (the window tests moved to the new size, one new). Merged to main; the lab rounds on the merged build are pending (`.agent/release/spurious-fix.md`).
 
 ## Unreleased (duplicate retransmits: probe on evidence)
 - **What:** the tail repair's probe judges only its two oldest stored datagrams at first; the rest of the run (up to `-lane-probe-run`, 512) is judged only if no ack has advanced for one more srtt x 9/8 + 5 ms after that probe; an ack that advanced in between resets and the packet and time thresholds judge what is left. The sender's ack gap histogram counts only while ack-eliciting datagrams are outstanding.
 - **Why:** on the fibre line the probe's run judged 65-84 % of all datagrams judged lost, and 99.8 % of the spurious retransmits seen came from it (job 247).
-- **Result:** sender only, no wire change; 47 unit tests (2 new). Rounds pending (`.agent/release/spurious-fix.md`).
+- **Result:** sender only, no wire change; 52 unit tests with the fix merged (2 new). Merged to main; the lab rounds on the merged build are pending (`.agent/release/spurious-fix.md`).
 
 ## Unreleased (duplicate retransmits: instrumentation)
 - **What:** per-rule counters for the UDP lane's loss judgements (packet threshold, time threshold, the first two of a probe, the rest of a probe's run, slid out of the ack window): datagrams and frames judged, frames retransmitted, and the datagrams that turned out spurious; two ack-gap histograms (the sender's, between acks that advanced, and the receiver's, between the acks it emitted); two attribution switches, `-lane-slid-repair` and `-lane-probe-run`, whose defaults are today's behaviour.

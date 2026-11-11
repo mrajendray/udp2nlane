@@ -13,6 +13,8 @@ with its public key, session id, lane index and count, a nonce and a signature o
 looks the key up in the peers file, verifies, and answers with the epoch and its own signature over the transcript; the client
 refuses a server that cannot sign with the expected key. A lane of another key cannot join a session.
 
+UDP lane handshake and versions: the HELLO carries a two-byte wire version and the signed transcripts bind it, so a build with a different datagram layout is refused with a message at the first datagram instead of being dropped tag by tag; the refusal is 7 bytes and carries no signature (a magic and the server's version), so an attacker on the path who can forge it can make a client stop with the mismatch message; it cannot admit anyone.
+
 **UDP lanes (since 0.0.52):** the first datagram from a new source gets a **stateless cookie** (SipHash of address, port and a
 rotating secret); signatures are verified only when the cookie comes back, and an unvalidated source is never answered with
 more than it sent. An **ephemeral X25519** exchange is bound into the Ed25519 transcripts, and the derived lane key gives every
