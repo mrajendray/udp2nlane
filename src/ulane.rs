@@ -2606,12 +2606,12 @@ mod tests {
         assert!(is_fast(&f));
     }
 
-    /// datagrams the sink received, as runs: a gap longer than `gap` starts a new run
-    fn runs_of(ts: &[Instant], gap: Duration) -> Vec<usize> {
+    /// datagrams the sink received, as runs: a gap longer than `gap_ns` starts a new run
+    fn runs_of(ts: &[i64], gap_ns: i64) -> Vec<usize> {
         let mut runs = vec![];
         let mut n = 0;
         for (i, t) in ts.iter().enumerate() {
-            if i > 0 && t.duration_since(ts[i - 1]) > gap {
+            if i > 0 && t - ts[i - 1] > gap_ns {
                 runs.push(n);
                 n = 0;
             }
@@ -2623,19 +2623,48 @@ mod tests {
         runs
     }
 
-    /// a lane writer on loopback with a 64-frame backlog; the sink is a blocking socket on its own thread (timestamps at receipt)
+    /// one datagram from a socket with SO_TIMESTAMPNS on: the kernel's receive time (ns), so a reader scheduled late does not merge runs
+    fn recv_stamped(fd: i32) -> Option<i64> {
+        let mut data = [0u8; 2048];
+        let mut ctrl = [0u64; 16];
+        let mut iov = libc::iovec {
+            iov_base: data.as_mut_ptr() as *mut libc::c_void,
+            iov_len: data.len(),
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = std::mem::size_of_val(&ctrl) as _;
+        if unsafe { libc::recvmsg(fd, &mut msg, 0) } < 0 {
+            return None;
+        }
+        let mut c = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        while !c.is_null() {
+            unsafe {
+                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_TIMESTAMPNS {
+                    let t = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const libc::timespec);
+                    return Some(t.tv_sec as i64 * 1_000_000_000 + t.tv_nsec as i64);
+                }
+                c = libc::CMSG_NXTHDR(&msg, c);
+            }
+        }
+        None
+    }
+
+    /// a lane writer on loopback with a 64-frame backlog; the sink is a blocking socket on its own thread, with the kernel's receive timestamps
     async fn writer_runs(cap_on: bool) -> (Vec<usize>, Duration, u32) {
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        crate::setsockopt_int(sink.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1);
         let sink_addr = sink.local_addr().unwrap();
         let rx = std::thread::spawn(move || {
             let mut ts = Vec::new();
-            let mut b = [0u8; 2048];
             while ts.len() < 64 {
-                if sink.recv(&mut b).is_err() {
-                    break;
+                match recv_stamped(sink.as_raw_fd()) {
+                    Some(t) => ts.push(t),
+                    None => break,
                 }
-                ts.push(Instant::now());
             }
             ts
         });
@@ -2663,12 +2692,8 @@ mod tests {
             .unwrap();
         w.abort();
         assert_eq!(ts.len(), 64, "every datagram arrived");
-        let span = ts[63].duration_since(ts[0]);
-        (
-            runs_of(&ts, Duration::from_micros(200)),
-            span,
-            u.pace_run_max.load(Relaxed),
-        )
+        let span = Duration::from_nanos((ts[63] - ts[0]).max(0) as u64);
+        (runs_of(&ts, 200_000), span, u.pace_run_max.load(Relaxed))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
