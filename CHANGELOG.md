@@ -24,8 +24,10 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
     loss there, which drove the loss cuts and the loss-lock starvation.
   - **Test:** the pacer's arithmetic (spacing at the rate, no saved credit, urgent runs never wait, run limits) and the writer
     on loopback: a 64-datagram backlog leaves as 8 runs of 8 over 5.4 ms (unpaced: one train of 64).
-- **Checks:** unit tests; the lab's short pacing job: pending (filled in by the thinker); not run through the full gates,
-  which come with 0.1.2.
+- **Checks:** unit tests (incl. a loopback test of spaced runs); the lab's short pacing job on a 64 KB-buffer path (job 315,
+  60 s cells, the paced writer against the unpaced one on one build): goodput 169/182 against 107/111 Mbit, longest run 8
+  against 33 datagrams, bottleneck drops 4-5x lower; sender CPU +35-45 %; judged loss per frame unchanged in that model. Not
+  run through the full gates, which come with 0.1.2.
 - **Compatibility:** no wire change; 0.1.1-burstfix, 0.1.1-3fix, 0.1.1-weightfix, 0.1.1, 0.1.0 and 0.0.60 interoperate.
 
 ## 0.1.1-3fix (2026-12-04, prerelease)
