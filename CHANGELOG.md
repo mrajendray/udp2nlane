@@ -23,7 +23,9 @@ One scheduler change for the UDP lanes; no wire change.
     p50 74.8/75.6 against 74.7/74.5 ms.
 - **Metrics** (no behaviour change): `udp2nlane_lane_cap_weight`, `udp2nlane_lane_cap_restores_total`,
   `udp2nlane_lane_cap_loss_percent` and `udp2nlane_lane_cap_growth_limited` (see `docs/howto/metrics.md`).
-- **Checks:** unit tests and the lab's loss-model confirmation (job 288, filled in by the thinker); not run through the full
+- **Checks:** unit tests (57) and the lab's loss-model confirmation on this code (job 288, build d60391c, which differs only
+  in the version text: the default against the old weight rule, 0 % against 37/30 % starved lane-seconds, 250/250 against
+  246/246 Mbit, ping p50 71/71 against 99/95 ms, p95 113/121 against 188/181 ms; all cells valid). Not run through the full
   release gates, which come with 0.1.2.
 - **Compatibility:** no wire change; 0.1.1-weightfix, 0.1.1, 0.1.0 and 0.0.60 interoperate.
 
