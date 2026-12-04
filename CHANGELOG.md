@@ -9,6 +9,25 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.1-burstfix (2026-12-04, prerelease)
+0.1.1-3fix plus pacing of the UDP lanes; no wire change.
+- **Writer pacing for UDP lanes.**
+  - **What:** while the lane cap runs, a UDP lane's writer sends runs of at most 8 datagrams spaced at 1.25 x the lane's cap,
+    where it used to drain its queue in back-to-back trains of up to 32 (one GSO message at the NIC's line rate). Waits use a
+    per-lane timerfd (sub-millisecond); the run is stamped after the wait, so RTT samples, loss judgements and the probe
+    timer do not count pacer time. Acks, keepalives and fast-path frames are charged but never wait; retransmits are paced
+    like new data (a long tail-probe repair is spread instead of sent in trains). No pacing while the cap rule is off. New
+    metrics `udp2nlane_lane_udp_pace_waits_total`, `_pace_wait_seconds_total`, `_pace_coarse_total` and the gauge
+    `_pace_run_max` (the longest run in the last second).
+  - **Why:** on a real path, loss followed the burst size, not the rate: plain UDP at 195 Mbit lost 1.7 % smooth, 6.3 % in
+    bursts of 32 and 9.8 % in bursts of 128; at 65 Mbit 0.27 % smooth against 6.5 % in bursts of 32. The lanes judged 2-9 %
+    loss there, which drove the loss cuts and the loss-lock starvation.
+  - **Test:** the pacer's arithmetic (spacing at the rate, no saved credit, urgent runs never wait, run limits) and the writer
+    on loopback: a 64-datagram backlog leaves as 8 runs of 8 over 5.4 ms (unpaced: one train of 64).
+- **Checks:** unit tests; the lab's short pacing job: pending (filled in by the thinker); not run through the full gates,
+  which come with 0.1.2.
+- **Compatibility:** no wire change; 0.1.1-burstfix, 0.1.1-3fix, 0.1.1-weightfix, 0.1.1, 0.1.0 and 0.0.60 interoperate.
+
 ## 0.1.1-3fix (2026-12-04, prerelease)
 0.1.1-weightfix plus two small fixes; no wire change.
 - **Packet-number wrap on UDP lanes.**
