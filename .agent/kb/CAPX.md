@@ -19,6 +19,7 @@ It is not a user setting and is not in the handbook. The default when the variab
 | 2048 | effect on all lanes | the cut effect is judged on the queue of all live lanes, waiting a drain time | no | UDPLANE 23a: worse (99 against 138 Mbit under cross traffic) |
 | 4096 | no loss-only | disables the loss-only mode of bit 128 (keeps the restore) | no | the guard bisect of 0.0.56 |
 | 8192 | no restore | disables the restore of bit 128 (keeps the loss-only mode) | no | the guard bisect of 0.0.56 (UDPLANE 23a) |
+| 32768 | weight on UDP lanes | the 0.1.1 rule: the `-lane-weight` penalty applies to UDP lanes under the lane cap too (0.1.2 exempts them) | no | for the A/B of the 0.1.2 gate (lab jobs 276, 278, 279); delete after that gate |
 
 Removed: bit 32 (pure proportional split of the cut over the lanes) is gone in 0.0.57. It starved the lane that was cut first,
 whose delivered rate shrinks with its cap, so it never recovered (lanes at 10-20 Mbit against 200-400 Mbit in a 180 s run).

@@ -499,7 +499,7 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("queue-ms", "MS", "per-lane queue limit as time at the lane's rate (0 = off)"),
     ("lowat-ms", "MS", "TCP_NOTSENT_LOWAT as time at the lane's rate (0 = off)"),
     ("udpbuf-ms", "MS", "kernel UDP buffer as time at the lane rates (0 = off)"),
-    ("lane-weight", "K", "queue-depth penalty of a lane with a high retransmitted share (0 = off)"),
+    ("lane-weight", "K", "queue-depth penalty of a lane with a high retransmitted share (0 = off; UDP lanes under the lane cap are exempt)"),
     ("hold", "SLOTS", "reorder window in packets (0 = grows with the packet rate)"),
     ("rtt-auto", "0|1", "reorder wait and CoDel interval follow the largest lane RTT"),
     ("udp-wait-auto", "0|1", "with only UDP lanes the reorder wait follows the lane RTT"),
@@ -1147,12 +1147,14 @@ struct Lane {
     cap_q_us: AtomicU64,
     cap_jit_us: AtomicU64,
     cap_thr_us: AtomicU64,
-    cap_bw_kbit: AtomicU64, // cap rule 4 signals, for metrics and the trace
-    cap_w: AtomicUsize,     // pick() weight x256 from the caps (0 = rule off, neutral)
-    cap_allow: AtomicU64,   // bytes the lane may take per 10 ms tick (0 = no cap)
-    cap_base: AtomicU64,    // d_bsent at the start of the tick
-    penalty: AtomicUsize,   // -lane-weight: extra queue-depth score for a degrading lane
-    lowat_cur: AtomicU64,   // last TCP_NOTSENT_LOWAT applied by -lowat-ms
+    cap_bw_kbit: AtomicU64,    // cap rule 4 signals, for metrics and the trace
+    cap_loss_milli: AtomicU64, // the loss share (% x 1000) the cap's growth test reads: the last 1 MB judgement, however old (metrics only)
+    cap_grow_lim: AtomicBool, // the lane counted as limited (its own signal, the growth gate) in its last window (metrics only)
+    cap_w: AtomicUsize,       // pick() weight x256 from the caps (0 = rule off, neutral)
+    cap_allow: AtomicU64,     // bytes the lane may take per 10 ms tick (0 = no cap)
+    cap_base: AtomicU64,      // d_bsent at the start of the tick
+    penalty: AtomicUsize,     // -lane-weight: extra queue-depth score for a degrading lane
+    lowat_cur: AtomicU64,     // last TCP_NOTSENT_LOWAT applied by -lowat-ms
 }
 
 impl Lane {
@@ -1228,6 +1230,8 @@ impl Lane {
             cap_jit_us: AtomicU64::new(0),
             cap_thr_us: AtomicU64::new(0),
             cap_bw_kbit: AtomicU64::new(0),
+            cap_loss_milli: AtomicU64::new(0),
+            cap_grow_lim: AtomicBool::new(false),
             cap_w: AtomicUsize::new(0),
             cap_allow: AtomicU64::new(0),
             cap_base: AtomicU64::new(0),
@@ -1258,6 +1262,36 @@ fn auto_next(
         cur
     };
     next.clamp(min * 1000, max * 1000)
+}
+
+/// lab bit mask of the lane cap switches (U2N_CAPX), default 464 = 16+64+128+256; bits and results: .agent/kb/CAPX.md
+fn capx() -> u32 {
+    std::env::var("U2N_CAPX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(464)
+}
+
+/// -lane-weight, 0.1.2: a UDP lane gets no penalty while the session's lane cap is on (every live lane UDP, the cap rule running). The cap already reacts to
+/// that lane's loss and delay and the repair resends its loss; the penalty on top starved such lanes for up to 18 s after a retransmit burst (lab job 276:
+/// starved lane-seconds 35-59 % with it, 0-0.3 % without, ping p95 185-194 against 120-155 ms). TCP and WebSocket lanes, and UDP lanes in a session without
+/// the cap (mixed transports, -lane-cap 0), keep the rule. `keep_udp` is lab bit 32768 (the 0.1.1 behaviour).
+fn weight_exempt(udp: bool, cap_on: bool, keep_udp: bool) -> bool {
+    udp && cap_on && !keep_udp
+}
+
+/// -lane-weight K: the penalty (in queued frames) for a lane whose retransmitted share `share` (%) is above 0.3 % with at least MIN_RETX_BYTES retransmitted:
+/// K x (share - median of the others) / max(median, 0.1), the ratio capped at 20
+fn weight_penalty(share: Option<f64>, retxb: u64, others: &[f64], k: usize) -> usize {
+    match share {
+        Some(sh) if sh > 0.3 && retxb >= MIN_RETX_BYTES => {
+            let mut o = others.to_vec();
+            o.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = if o.is_empty() { 0.0 } else { o[o.len() / 2] };
+            (((sh - med).max(0.0) / med.max(0.1)).min(20.0) * k as f64) as usize
+        }
+        _ => 0,
+    }
 }
 
 /// one estimator for -lane-redial and -lane-weight: a lane's retransmitted share (%) and retransmitted bytes over a window of 1-second samples of
@@ -1385,6 +1419,7 @@ struct Session {
     cap_cuts: AtomicU64,     // lane cap cuts (loss > 2 % or queueing delay)
     cap_grows: AtomicU64,
     cap_shared: AtomicU64, // cap rule 4: session cuts because every lane showed the same queue (a shared bottleneck)
+    cap_restores: AtomicU64, // cap rule 4 (bit 128): effect checks that gave the pre-cut caps back (the cut did not lower the delay)
     cap_drains: AtomicU64, // cap rule 4: drain probes run (bucket at half the delivered rate for 2 x queue + 2 x srtt)
     late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
     skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
@@ -1482,6 +1517,7 @@ impl Session {
             cap_grows: AtomicU64::new(0),
             cap_drains: AtomicU64::new(0),
             cap_shared: AtomicU64::new(0),
+            cap_restores: AtomicU64::new(0),
             late_skip: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -1605,9 +1641,12 @@ impl Session {
     /// lane, at most 10 re-dials per minute.
     /// -lane-weight: once per second, each lane's retransmitted share over the last 3 s against the median of the others;
     /// a lane that is worse than its peers gets a penalty (in queued frames) in pick(), so traffic leaves it before a re-dial fires
+    ///
+    /// 0.1.2: a UDP lane is exempt while the session's lane cap is on (see `weight_exempt`); lab bit 32768 of U2N_CAPX keeps the rule for them.
     async fn weight_loop(self: Arc<Self>) {
         let n = self.lanes.len();
         let mut hist: Vec<VecDeque<(u64, u64)>> = vec![VecDeque::new(); n];
+        let keep_udp = capx() & 32768 != 0;
         loop {
             sleep(Duration::from_secs(1)).await;
             let mut share: Vec<Option<f64>> = vec![None; n];
@@ -1631,24 +1670,19 @@ impl Session {
                     retxb[i] = rb;
                 }
             }
+            let capped = self.cap_on.load(Relaxed);
             for i in 0..n {
-                let pen = match share[i] {
-                    Some(sh) if sh > 0.3 && retxb[i] >= MIN_RETX_BYTES => {
-                        let mut others: Vec<f64> = (0..n)
-                            .filter(|&j| j != i)
-                            .filter_map(|j| share[j])
-                            .collect();
-                        others.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                        let med = if others.is_empty() {
-                            0.0
-                        } else {
-                            others[others.len() / 2]
-                        };
-                        ((sh - med).max(0.0) / med.max(0.1)).min(20.0) * self.cfg.weight as f64
-                    }
-                    _ => 0.0,
+                let l = &self.lanes[i];
+                let pen = if weight_exempt(l.transport.load(Relaxed) == 3, capped, keep_udp) {
+                    0
+                } else {
+                    let others: Vec<f64> = (0..n)
+                        .filter(|&j| j != i)
+                        .filter_map(|j| share[j])
+                        .collect();
+                    weight_penalty(share[i], retxb[i], &others, self.cfg.weight)
                 };
-                self.lanes[i].penalty.store(pen as usize, Relaxed);
+                l.penalty.store(pen, Relaxed);
             }
         }
     }
@@ -1757,10 +1791,7 @@ impl Session {
             l.cap_kbit.store(cap[i] as u64, Relaxed);
         }
         let mut last_trace = Instant::now();
-        let xmask: u32 = std::env::var("U2N_CAPX")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(464); // lab bit mask of the lane cap switches, default 464 = 16+64+128+256; bits and results: .agent/kb/CAPX.md
+        let xmask: u32 = capx();
         let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
         let mut lossonly_q0: f64 = 0.0; // shared queue (ms) when loss-only mode was entered
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
@@ -1790,6 +1821,7 @@ impl Session {
                 if !l.alive.load(Relaxed) {
                     cap[i] = start; // a lane that comes back is a fresh path
                     clean[i] = 0;
+                    l.cap_grow_lim.store(false, Relaxed);
                     w[i].slots = [f64::INFINITY; 12];
                     w[i].t0 = now;
                     w[i].sent0 = l.d_bsent.load(Relaxed);
@@ -1928,6 +1960,9 @@ impl Session {
                 if limited {
                     w[i].slot_unlim = false;
                 }
+                l.cap_grow_lim.store(limited, Relaxed);
+                l.cap_loss_milli
+                    .store((w[i].last_loss * 1000.0) as u64, Relaxed);
                 let prev_cap = cap[i];
                 let by_loss = loss_eval
                     && if self.cfg.cap_rule == 0 {
@@ -2016,13 +2051,18 @@ impl Session {
                     if w[i].eff_left == 0 && qcur > eff_f * w[i].eff_q {
                         if xmask & 128 != 0 {
                             // the cut did not lower the delay: give the share back (every lane that was cut), and after two such cuts stop cutting by delay for 30 s
+                            let mut restored = false;
                             for j in 0..n {
                                 if xmask & 8192 == 0 && w[j].cap_pre > cap[j] {
                                     cap[j] = w[j].cap_pre;
                                     self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed);
+                                    restored = true;
                                 }
                                 w[j].cap_pre = 0.0;
                                 w[j].q_run = 0;
+                            }
+                            if restored {
+                                self.cap_restores.fetch_add(1, Relaxed);
                             }
                             inef += 1;
                             if inef >= 2 && xmask & 4096 == 0 && w.iter().any(|x| x.last_loss > 0.0)
@@ -5881,6 +5921,45 @@ async fn real_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_udp_lane_under_the_cap_gets_no_weight_penalty() {
+        // a UDP lane with the cap on: exempt; lab bit 32768 restores the rule
+        assert!(weight_exempt(true, true, false));
+        assert!(!weight_exempt(true, true, true));
+        // no cap (a mixed session, -lane-cap 0): the rule applies to UDP lanes as before
+        assert!(!weight_exempt(true, false, false));
+        // TCP and WebSocket lanes: always the rule
+        assert!(!weight_exempt(false, true, false));
+        assert!(!weight_exempt(false, false, false));
+    }
+
+    #[test]
+    fn the_weight_penalty_is_unchanged_for_the_lanes_that_keep_it() {
+        let k = 16;
+        // 0.3 % against siblings at 0: 3 x 16 = 48 frames; 2 % and above: capped at 20 x 16 = 320
+        assert_eq!(
+            weight_penalty(Some(0.31), MIN_RETX_BYTES, &[0.0, 0.0], k),
+            49
+        );
+        assert_eq!(
+            weight_penalty(Some(2.0), MIN_RETX_BYTES, &[0.0, 0.0], k),
+            320
+        );
+        assert_eq!(
+            weight_penalty(Some(9.0), MIN_RETX_BYTES, &[0.0, 0.0], k),
+            320
+        );
+        // relative to the median of the others
+        assert_eq!(
+            weight_penalty(Some(1.5), MIN_RETX_BYTES, &[0.5, 0.4], k),
+            32
+        );
+        // at or below 0.3 %, too few bytes, or no window yet: none
+        assert_eq!(weight_penalty(Some(0.3), MIN_RETX_BYTES, &[0.0], k), 0);
+        assert_eq!(weight_penalty(Some(5.0), MIN_RETX_BYTES - 1, &[0.0], k), 0);
+        assert_eq!(weight_penalty(None, MIN_RETX_BYTES, &[0.0], k), 0);
+    }
 
     fn cfg() -> Cfg {
         let mut c = parse(&[]);

@@ -9,6 +9,23 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.2 (2026-12-04)
+One scheduler change for the UDP lanes; no wire change.
+- **What:** UDP lanes under the lane cap are exempt from the `-lane-weight` penalty. TCP and WebSocket lanes, and UDP lanes in
+  a session without the cap, keep it.
+- **Why:** the penalty starved a healthy UDP lane of data for 3-17 s after a retransmit burst (seen on a 300/300 fibre site on
+  0.1.1: a starved lane in 41 % of the seconds of a 300 s download, the lane's cap healthy). Under the cap the cap already
+  reacts to the lane's loss and delay, and the repair resends its loss.
+- **Lab numbers:**
+  - Job 278 (loss model: a 3 % loss step on one lane at a time), 0.1.2 against 0.1.1: 0 % against 65 % starved, goodput
+    252/251 against 250/250 Mbit, ping p95 115/112 against 160/169 ms.
+  - Job 279 (wander model: smooth per-lane delay wander), 0.1.2 against 0.1.1: 175/157 against 180/166 Mbit, ping p50
+    74.8/75.6 against 74.7/74.5 ms.
+- **Metrics** (no behaviour change): `udp2nlane_lane_cap_weight`, `udp2nlane_lane_cap_restores_total`,
+  `udp2nlane_lane_cap_loss_percent` and `udp2nlane_lane_cap_growth_limited` (see `docs/howto/metrics.md`).
+- gates: pending
+- **Compatibility:** no wire change; 0.1.2, 0.1.1, 0.1.0 and 0.0.60 interoperate.
+
 ## 0.1.1 (2026-12-04)
 One bug fix in the UDP lanes; no wire change.
 - **What:** a UDP lane that had been idle (everything acknowledged) for more than 2 s was declared dead on its first send. The

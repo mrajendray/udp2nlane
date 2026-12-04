@@ -16,7 +16,7 @@ Rules that keep TCP lanes healthy, each switchable:
 | Rule | Flag (default) | What it does | Measured |
 |---|---|---|---|
 | Rest | `-lane-rest 1` | BBR drops a lane to cwnd 4 for about 200 ms every 10 s (ProbeRTT); the lane gets no new frames across it, one lane at a time | netns p99 one-way delay 194 -> 40 ms |
-| Weight | `-lane-weight 16` | the scheduler penalises a lane whose retransmitted share over 3 s is above the median | netns: p50 back to the clean value |
+| Weight | `-lane-weight 16` | the scheduler penalises a lane whose retransmitted share over 3 s is above the median (not UDP lanes under the lane cap, since 0.1.2) | netns: p50 back to the clean value |
 | Re-dial | `-lane-redial 1` | a lane with > 1 % retransmitted share and > 3x the median, twice in a row, is reset and dialled from a new source port (at most 10/min, 5 s cooldown; needs >= 2 MB and >= 30 retransmitted segments in the window) | netns: 3 % loss on one lane gone in about 3 s |
 | Park | (with re-dial) | a lane re-dialled 3 times in 5 minutes without a cure is parked for 10 minutes | |
 | Lossless | `-lossless 1` | a per-lane ring of written frames, trimmed by the bytes TCP acknowledged, replayed on another lane when the lane dies | hard kill: 0 lost |

@@ -18,7 +18,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-udp-wait-auto` | 0 | shorter reorder wait when every lane is UDP |
 | `-lane-rest` | 1 | rest a TCP lane across BBR ProbeRTT |
 | `-lane-redial` | 1 | re-dial a lane that retransmits far more than the others |
-| `-lane-weight` | 16 | how strongly the scheduler avoids a degrading lane |
+| `-lane-weight` | 16 | how strongly the scheduler avoids a degrading lane (TCP and WebSocket lanes; UDP lanes under the lane cap are exempt since 0.1.2) |
 | `-lossless` | 1 | replay a dead TCP lane's unacknowledged frames |
 | `-fast BYTES` | 150 | fast-path threshold |
 | `-hedge` | 1 | send fast-path datagrams on two lanes |

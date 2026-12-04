@@ -27,6 +27,10 @@ scrape_configs:
 | `udp2nlane_udp_sendmmsg_calls_total`, `_send_messages_total`, `_send_datagrams_total`, `_recvmmsg_calls_total`, `_recv_messages_total`, `_recv_datagrams_total` | datagrams per message above 1 on a busy UDP lane | batching of the UDP lanes: with `-lane-gso 1` a sender message holds a run of equal-size datagrams (up to the batch of 32), and with GRO a received message holds several (about 9 on average in the lab runs); a ratio near 1 under load means GSO or GRO is not working on that host |
 | `udp2nlane_lane_udp_*` | | UDP lane repair: lost, retransmitted, probe timeouts, handed over, inflight |
 | `udp2nlane_lane_cap_*` | | UDP lane send-rate cap: current cap, floor, cuts by cause |
+| `udp2nlane_lane_cap_weight{lane}` | 256 when the caps are equal | the weight `pick()` gives the lane from the caps, x256 (0 = cap rule off). A lane cut far below the others gets up to 4096 and carries little traffic until its cap grows back |
+| `udp2nlane_lane_cap_loss_percent{lane}` | below 0.5 | the loss share the cap's growth test reads (the cap grows only below 0.5 %). It is judged once per 1 MB sent, so on a lane carrying little it can be many seconds old |
+| `udp2nlane_lane_cap_growth_limited{lane}` | 1 on a busy lane | 1 if the lane counted as limited for cap growth in its last window (its own signal: 80 % of its cap used, frames queued, or the bucket binding); a lane at 0 does not grow |
+| `udp2nlane_lane_cap_restores_total` | rare | effect checks that gave the pre-cut caps back because a delay cut did not lower the delay (the queue was not ours) |
 | `udp2nlane_lane_transport{lane,transport,proxied}` | | the current tier of each lane |
 | `udp2nlane_relay_*`, `udp2nlane_site_info` | | relay mode: routes, channels, connected sites |
 
