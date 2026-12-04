@@ -207,6 +207,23 @@ fn win_shift(w: &mut Win, d: u32) {
     *w = n;
 }
 
+/// packet numbers are u32 and wrap after 2^32 datagrams on one lane connection (about 5.5 days at 9 thousand a second): order them as serial numbers
+/// (RFC 1982): `a` is after `b` when it is less than 2^31 ahead of it, modulo 2^32. Identical to `a > b` while both are below 2^31 apart without a wrap.
+fn pn_after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+/// the pns an ack of `largest` judges for the acked/lost counters: those at least 3 behind it, after `scanned` (the last one judged), and within the
+/// window (WINBITS - 1 behind); (first pn, count), counted modulo 2^32. None when nothing new is 3 behind.
+fn scan_span(largest: u32, scanned: u32) -> Option<(u32, u32)> {
+    let to = largest.wrapping_sub(3);
+    if !pn_after(to, scanned) {
+        return None;
+    }
+    let n = to.wrapping_sub(scanned).min(WINBITS - 3);
+    Some((to.wrapping_sub(n - 1), n))
+}
+
 fn win_set(w: &mut Win, d: u32) {
     if d < WINBITS {
         w[(d / 64) as usize] |= 1u64 << (d % 64);
@@ -550,8 +567,8 @@ impl UState {
                 r.win = [0; WINW];
                 r.win[0] = 1;
                 r.largest_ns = now;
-            } else if pn > r.largest {
-                let d = pn - r.largest;
+            } else if pn_after(pn, r.largest) {
+                let d = pn.wrapping_sub(r.largest);
                 if d > 1 {
                     r.fast = 4; // a hole opened
                 }
@@ -560,7 +577,7 @@ impl UState {
                 r.largest = pn;
                 r.largest_ns = now;
             } else {
-                let back = r.largest - pn;
+                let back = r.largest.wrapping_sub(pn);
                 win_set(&mut r.win, back);
             }
             if eliciting {
@@ -630,7 +647,7 @@ impl UState {
             win[k] = u64::from_le_bytes(b[8 + 8 * k..16 + 8 * k].try_into().unwrap());
         }
         let first = !self.have_ack.swap(true, Relaxed);
-        if !first && largest <= self.acked_largest.load(Relaxed) {
+        if !first && !pn_after(largest, self.acked_largest.load(Relaxed)) {
             return; // an old ack, or one that tells nothing new
         }
         if !first {
@@ -678,20 +695,16 @@ impl UState {
             l.rtt_us.store(srtt, Relaxed);
         }
         // judge every datagram at least 3 behind the largest: in the peer's window = acknowledged, not in it = lost
-        let to = largest.saturating_sub(3);
-        let from = (self.scanned.load(Relaxed) + 1).max(largest.saturating_sub(WINBITS - 1));
         let (mut ok, mut bad) = (0u64, 0u64);
-        let mut pn = from;
-        while pn <= to {
-            if win_bit(&win, largest - pn) {
-                ok += 1;
-            } else {
-                bad += 1;
+        if let Some((from, cnt)) = scan_span(largest, self.scanned.load(Relaxed)) {
+            for k in 0..cnt {
+                if win_bit(&win, largest.wrapping_sub(from.wrapping_add(k))) {
+                    ok += 1;
+                } else {
+                    bad += 1;
+                }
             }
-            pn += 1;
-        }
-        if to > self.scanned.load(Relaxed) {
-            self.scanned.store(to, Relaxed);
+            self.scanned.store(largest.wrapping_sub(3), Relaxed);
         }
         self.acked.fetch_add(ok, Relaxed);
         self.lost.fetch_add(bad, Relaxed);
@@ -2605,6 +2618,119 @@ mod tests {
             (u.spur_rule[0].load(Relaxed), u.spur_rule[1].load(Relaxed)),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn pn_order_and_scan_span_across_the_wrap() {
+        // serial order: as plain order away from the wrap, and across it
+        assert!(pn_after(6, 5) && !pn_after(5, 6) && !pn_after(5, 5));
+        assert!(pn_after(0, u32::MAX) && pn_after(3, u32::MAX - 2));
+        assert!(!pn_after(u32::MAX, 0) && !pn_after(u32::MAX - 2, 3));
+        // the span as before the fix away from the wrap: the first ack (scanned 0), a small step, a jump past the window, nothing 3 behind yet
+        assert_eq!(scan_span(5, 0), Some((1, 2)));
+        assert_eq!(scan_span(2000, 0), Some((977, 1021)));
+        assert_eq!(scan_span(30, 20), Some((21, 7)));
+        assert_eq!(scan_span(2, 0), None);
+        assert_eq!(scan_span(23, 20), None);
+        // across the wrap: scanned u32::MAX - 1, largest 4: judges u32::MAX, 0 and 1
+        assert_eq!(scan_span(4, u32::MAX - 1), Some((u32::MAX, 3)));
+        // scanned just before the wrap, a jump past the window: the last WINBITS - 3 before largest - 3
+        assert_eq!(scan_span(2000, u32::MAX - 10), Some((977, WINBITS - 3)));
+        // an old ack across the wrap: nothing to judge
+        assert_eq!(scan_span(u32::MAX - 5, 4), None);
+    }
+
+    #[test]
+    fn rx_note_advances_across_the_wrap() {
+        let u = UState::new(1);
+        u.rx_note(u32::MAX - 2, true, 1);
+        // u32::MAX - 2 -> 1 is 4 ahead, then 0 arrives late (1 behind); u32::MAX - 1 and u32::MAX stay missing
+        u.rx_note(1, true, 2);
+        u.rx_note(0, true, 3);
+        let r = u.rx.lock().unwrap();
+        assert_eq!(r.largest, 1);
+        assert!(win_bit(&r.win, 0), "1 itself");
+        assert!(win_bit(&r.win, 1), "0, late");
+        assert!(
+            !win_bit(&r.win, 2) && !win_bit(&r.win, 3),
+            "u32::MAX and u32::MAX - 1 missing"
+        );
+        assert!(win_bit(&r.win, 4), "u32::MAX - 2, shifted by 4");
+        drop(r);
+        // an old pn across the wrap does not move the largest
+        u.rx_note(u32::MAX - 1, true, 4);
+        let r = u.rx.lock().unwrap();
+        assert_eq!(r.largest, 1);
+        assert!(win_bit(&r.win, 3), "u32::MAX - 1 is 3 behind 1");
+        assert!(!win_bit(&r.win, 2), "u32::MAX still missing");
+    }
+
+    #[tokio::test]
+    async fn on_ack_advances_across_the_pn_wrap_through_the_real_path() {
+        // before the fix every ack after the sender's pn wrapped read as old (largest <= acked_largest) and the lane died by the no-ack rule
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.connect("127.0.0.1:9").await.unwrap();
+        let _flags = repair_flags(); // no await below
+        let s = Session::new(&parse(&[]), 1, Arc::new(tx), true);
+        let l = &s.lanes[0];
+        let snd = UState::new(1);
+        let rcv = UState::new(1);
+        let ms = 1_000_000i64;
+        let t0 = 1_000 * ms;
+        let pns: Vec<u32> = (0..10u32).map(|k| (u32::MAX - 5).wrapping_add(k)).collect(); // u32::MAX - 5 ..= 3
+        snd.scanned.store(u32::MAX - 6, Relaxed); // a connection that has run to here: everything before u32::MAX - 5 judged
+        let send = |k: usize| {
+            let pn = pns[k];
+            let at = t0 + k as i64 * ms;
+            let mut g = snd.inflight.lock().unwrap();
+            g.ents.push_back(Ent {
+                pn,
+                n: 1,
+                sent_ns: at,
+            });
+            g.frames.push_back(vec![k as u8]);
+            snd.inflight_n.store(g.ents.len() as u32, Relaxed);
+            snd.sent_ns[pn as usize % RING].store(at, Relaxed);
+        };
+        let ack = |ks: std::ops::Range<usize>, at: i64| {
+            for k in ks {
+                rcv.rx_note(pns[k], true, at);
+            }
+            rcv.take_ack(at).expect("an ack is pending")
+        };
+        for k in 0..5 {
+            send(k);
+        }
+        // an ack of u32::MAX - 1 (before the wrap)
+        let b_old = ack(0..5, t0 + 10 * ms);
+        snd.on_ack(&s, l, &b_old, t0 + 10 * ms);
+        assert_eq!(snd.acked_largest.load(Relaxed), u32::MAX - 1);
+        for k in 5..10 {
+            send(k);
+        }
+        assert_eq!(
+            snd.acked.load(Relaxed),
+            2,
+            "u32::MAX - 5 and u32::MAX - 4: 3 behind"
+        );
+        // an ack of 3, across the wrap: it advances, frees everything and counts no loss
+        let b_new = ack(5..10, t0 + 20 * ms);
+        let rx0 = snd.ack_rx.load(Relaxed);
+        snd.on_ack(&s, l, &b_new, t0 + 20 * ms);
+        assert_eq!(snd.acked_largest.load(Relaxed), 3);
+        assert_eq!(snd.ack_rx.load(Relaxed), rx0 + 1);
+        assert_eq!(snd.inflight_n.load(Relaxed), 0);
+        assert_eq!(snd.lost.load(Relaxed), 0);
+        assert_eq!(
+            snd.acked.load(Relaxed),
+            7,
+            "u32::MAX - 5 ..= 0: 3 behind the largest"
+        );
+        assert_eq!(snd.scanned.load(Relaxed), 0);
+        // the old ack again, from before the wrap: ignored
+        snd.on_ack(&s, l, &b_old, t0 + 21 * ms);
+        assert_eq!(snd.acked_largest.load(Relaxed), 3);
+        assert_eq!(snd.ack_rx.load(Relaxed), rx0 + 1);
     }
 
     #[tokio::test]
