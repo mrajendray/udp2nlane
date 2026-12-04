@@ -2022,6 +2022,13 @@ pub async fn serve(
 mod tests {
     use super::*;
 
+    /// tests that read or set the process-wide repair switches (TAIL_REPAIR, SLID_REPAIR) hold this, so one that flips them cannot change another's
+    /// expected values while the tests run in parallel (pto_due_arithmetic failed 2 of 15 full runs before)
+    fn repair_flags() -> std::sync::MutexGuard<'static, ()> {
+        static FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        FLAGS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn win_of(first: &[u64]) -> Win {
         let mut w: Win = [0; WINW];
         w[..first.len()].copy_from_slice(first);
@@ -2318,6 +2325,7 @@ mod tests {
 
     #[test]
     fn pto_due_arithmetic() {
+        let _flags = repair_flags();
         let u = UState::new(1);
         assert_eq!(u.pto_due(0), None);
         store(&u, &[(1, 1)]); // sent_ns = 1000
@@ -2440,6 +2448,7 @@ mod tests {
 
     #[test]
     fn sweep_frees_acked_keeps_doubtful_returns_lost() {
+        let _flags = repair_flags();
         let u = UState::new(1);
         let items: Vec<(u32, u8)> = (10..20).map(|p| (p, p as u8)).collect();
         store(&u, &items);
@@ -2473,6 +2482,7 @@ mod tests {
 
     #[test]
     fn sweep_across_pn_wrap() {
+        let _flags = repair_flags();
         let u = UState::new(1);
         store(&u, &[(u32::MAX - 1, 1), (u32::MAX, 2), (0, 3), (1, 4)]);
         let (freed, lost) = u.sweep(1, &win_of(&[0b1111]), 1_000, 1_000_000_000);
@@ -2483,6 +2493,7 @@ mod tests {
 
     #[test]
     fn sweep_multi_frame_datagram_and_old_entries() {
+        let _flags = repair_flags();
         let u = UState::new(1);
         {
             let mut g = u.inflight.lock().unwrap();
@@ -2549,6 +2560,7 @@ mod tests {
 
     #[test]
     fn judgements_are_attributed_to_the_packet_and_the_time_threshold() {
+        let _flags = repair_flags();
         let u = UState::new(1);
         store(&u, &[(10, 10), (11, 11), (12, 12), (13, 13), (14, 14)]);
         // ack of largest 14 (sent at 14_000 ns): 10 missing, 4 behind: packet threshold; 13 missing, 1 behind, sent 1_000 ns before the largest: time threshold at 500 ns
@@ -2600,6 +2612,7 @@ mod tests {
         // the real path: a receiver's rx_note/take_ack builds the ack block, the sender's on_ack reads it (sweep, attribution, the lostpn retain, repair)
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         tx.connect("127.0.0.1:9").await.unwrap();
+        let _flags = repair_flags(); // no await below
         let s = Session::new(&parse(&[]), 1, Arc::new(tx), true);
         let l = &s.lanes[0];
         let snd = UState::new(1);
@@ -2876,6 +2889,7 @@ mod tests {
 
     #[test]
     fn a_new_lane_connection_never_judges_the_old_store() {
+        let _flags = repair_flags();
         // a re-dial creates a fresh UState (fresh pn space): an ack on it cannot touch what the old connection still holds
         let old = UState::new(1);
         store(&old, &[(5, 1), (6, 2), (7, 3)]);
