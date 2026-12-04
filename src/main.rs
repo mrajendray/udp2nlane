@@ -23,7 +23,7 @@ use std::sync::atomic::{
     Ordering::Relaxed,
 };
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -1140,7 +1140,7 @@ struct Lane {
     transport: AtomicU8, // 0 tcp, 1 ws, 2 wss: the transport of the lane's current connection
     dr_ewma: AtomicU64, // smoothed tcpi_delivery_rate (bytes/s): the lane's real share, which -queue-ms / -lowat-ms size against
     fdrop: AtomicU64,   // fast-path frames dropped because the lane's queue was far over its limit
-    parked_until: AtomicI64, // re-dial rule: after 3 re-dials within 5 min without cure the lane is parked (no more re-dials) until this now_ns() (10 min)
+    parked_until: AtomicI64, // re-dial rule: after 3 re-dials within 5 min without cure the lane is parked (no more re-dials) until this mono_ns() (10 min)
     rtt_min_slot: AtomicU32, // minimum raw ack rtt (us) in the current 5 s slot (the cap rule's floor)
     cap_kbit: AtomicU64,     // UDP lane send-rate cap (kbit/s), moved by lane_cap_loop
     probe_min: AtomicU32, // min raw ack rtt (us) since the last reset by the drain probe (cap rule 4 floor)
@@ -1609,7 +1609,7 @@ impl Session {
             skipped: AtomicU64::new(0),
             reordered: AtomicU64::new(0),
             drops: AtomicU64::new(0),
-            last_rx: AtomicI64::new(now_ns()),
+            last_rx: AtomicI64::new(mono_ns()),
         });
         let h = tokio::spawn(s.clone().reorder_task(rrx));
         s.tasks.lock().unwrap().push(h.abort_handle());
@@ -2361,7 +2361,7 @@ impl Session {
         let mut hist5: Vec<VecDeque<i64>> = vec![VecDeque::new(); n]; // per lane: the times of its re-dials in the last 5 minutes
         loop {
             sleep(Duration::from_secs(1)).await;
-            let now = now_ns();
+            let now = mono_ns();
             let mut share: Vec<Option<f64>> = vec![None; n];
             let mut retxb = vec![0u64; n];
             for (i, l) in self.lanes.iter().enumerate() {
@@ -2747,7 +2747,7 @@ impl Session {
         v.extend_from_slice(p);
         let n = self.iq_bytes.fetch_add(p.len(), Relaxed) + p.len();
         self.iq_peak.fetch_max(n, Relaxed);
-        self.iq.lock().unwrap().push_back((now_ns(), v, chan));
+        self.iq.lock().unwrap().push_back((mono_ns(), v, chan));
         self.iq_wake.notify_one();
     }
 
@@ -2825,7 +2825,7 @@ impl Session {
                 let unacked = u32at(24); // offsets from linux/tcp.h on this kernel
                 {
                     // lane-state counters: episodes with a congestion window of 4 packets or less while data is outstanding, and entries into Recovery / Loss
-                    let (cwnd, now) = (u32at(80), now_ns());
+                    let (cwnd, now) = (u32at(80), mono_ns());
                     let low = cwnd <= 4 && unacked > 0;
                     let since = l.cw4_since.load(Relaxed);
                     if low && since == 0 {
@@ -3172,7 +3172,7 @@ impl Session {
         if self.first_tx.load(Relaxed) == 0 {
             let _ = self
                 .first_tx
-                .compare_exchange(0, now_ns(), Relaxed, Relaxed);
+                .compare_exchange(0, mono_ns(), Relaxed, Relaxed);
         }
         let seq = self.seq.fetch_add(1, Relaxed);
         let mut fr = self.frame();
@@ -3351,7 +3351,7 @@ impl Session {
             self.chan_drop.fetch_add(1, Relaxed);
             return;
         };
-        let now = now_ns();
+        let now = mono_ns();
         let existing = self.dyn_socks.lock().unwrap().get(&chan).cloned();
         let ds = match existing {
             Some(d) => d,
@@ -3382,7 +3382,7 @@ impl Session {
                 let h = tokio::spawn(async move {
                     let mut buf = vec![0u8; 65536];
                     while let Ok(n) = ds2.sock.recv(&mut buf).await {
-                        ds2.last.store(now_ns(), Relaxed);
+                        ds2.last.store(mono_ns(), Relaxed);
                         me2.intake(&buf[..n], chan).await;
                     }
                 });
@@ -3655,13 +3655,17 @@ impl Session {
                     self.drain_out(&mut out, &mut rb.pool);
                 }
                 _ = tick.tick(), if ticking => {
-                    self.rate_window(&mut rb, &mut pk, &mut pk_t);
+                    let _ = self.rate_window(&mut rb, &mut pk, &mut pk_t);
                     self.lane_end_check(&mut rb, &mut seen_ends);
                     self.expire(&mut rb, &mut out);
                     self.drain_out(&mut out, &mut rb.pool);
                 }
                 _ = &mut win, if window_due.is_some() => {
-                    self.rate_window(&mut rb, &mut pk, &mut pk_t);
+                    if !self.rate_window(&mut rb, &mut pk, &mut pk_t) {
+                        // cannot happen (a timer never fires early), but an elapsed `win` left at the same deadline would make select spin:
+                        // look again in 1 ms (win_at stays equal to the due time, so the top of the loop does not re-arm it in the past)
+                        win.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(1));
+                    }
                 }
                 _ = self.lane_end_wake.notified(), if !ticking => {
                     self.lane_end_check(&mut rb, &mut seen_ends);
@@ -3672,9 +3676,10 @@ impl Session {
     }
 
     /// the reorder window = 0.5 s of packets at the measured rate (next power of two, 8192..65536), measured over 1 s; it only grows
-    fn rate_window(&self, rb: &mut Reorder, pk: &mut u64, pk_t: &mut Instant) {
+    /// true when the window closed (or there is none: -hold set)
+    fn rate_window(&self, rb: &mut Reorder, pk: &mut u64, pk_t: &mut Instant) -> bool {
         if self.cfg.hold != 0 {
-            return;
+            return true;
         }
         let now = Instant::now();
         let e = now.saturating_duration_since(*pk_t);
@@ -3688,7 +3693,9 @@ impl Session {
             );
             *pk = 0;
             *pk_t = now;
+            return true;
         }
+        false
     }
 
     /// -lane-redial-wait: a lane ended since the last look: gaps that open within the next three waits wait twice as long
@@ -4159,24 +4166,48 @@ async fn read_batch(udp: &UdpSocket, rb: &mut RecvBatch) -> std::io::Result<usiz
     }
 }
 
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
+/// the base of the lane clock: a fixed constant (about 31.7 years in ns), so every "0 = never / long ago" rule keeps working
+/// on a host that booted seconds ago, with no dependence on the real-time clock (a router can boot before NTP, near 1970)
+const MONO_BASE: i64 = 1_000_000_000_000_000_000;
+static MONO_T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// the lane clock, in ns: CLOCK_MONOTONIC (via Instant) on a fixed base. NOT wall time: it never steps when the wall clock is set
+/// (NTP, a router's first sync after boot), so RTT samples, ack delays, death and probe timers, CoDel and every other local
+/// interval stay right. It only means something compared with other mono_ns() values of the same process; it never goes on
+/// the wire (the ack delay crosses as a difference).
+fn mono_ns() -> i64 {
+    mono_of(Instant::now())
 }
 
-/// the clock for a run of datagrams handled without waiting (one receive batch, one dispatcher wake): each clock is read once, on
-/// first use, instead of once per datagram. `stale()` after anything that waited, so a stamp never carries a wait.
+/// the lane clock at an Instant already read
+fn mono_of(t: Instant) -> i64 {
+    let t0 = *MONO_T0.get_or_init(Instant::now);
+    MONO_BASE + t.saturating_duration_since(t0).as_nanos() as i64
+}
+
+/// wall time in ns, for the test that steps it (the lane clock does not use it)
+#[cfg(test)]
+static WALL_SKEW_NS: AtomicI64 = AtomicI64::new(0);
+#[cfg(test)]
+fn wall_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+        + WALL_SKEW_NS.load(Relaxed)
+}
+
+/// the clock for a run of datagrams handled without waiting (one receive batch, one dispatcher wake): read once, on first use,
+/// instead of once per datagram (the lane clock and the Instant come from the same read). `stale()` after anything that waited,
+/// so a stamp never carries a wait.
 #[derive(Default)]
 struct Clk {
-    ns: Option<i64>,
     at: Option<Instant>,
 }
 
 impl Clk {
     fn ns(&mut self) -> i64 {
-        *self.ns.get_or_insert_with(now_ns)
+        mono_of(self.at())
     }
     fn at(&mut self) -> Instant {
         *self.at.get_or_insert_with(Instant::now)
@@ -4845,10 +4876,10 @@ async fn client_lane_once(
 /// the session-wide transport level of an auto client and the probe-back timing (decisions 4 and 6 of the transports page)
 struct Fb {
     level: AtomicU8,
-    next_probe: AtomicI64, // now_ns() at which the next probe of a better transport is due (0 = none: already on the best)
+    next_probe: AtomicI64, // mono_ns() at which the next probe of a better transport is due (0 = none: already on the best)
     gap_s: AtomicU64,      // current probe interval: 60, 120, 240, 480, 600 (x probe_s/60)
     base: u64,             // -probe-s
-    up_at: AtomicI64,      // now_ns() of the last switch to a better transport
+    up_at: AtomicI64,      // mono_ns() of the last switch to a better transport
 }
 
 impl Fb {
@@ -4880,7 +4911,7 @@ impl Fb {
         {
             return; // a sibling lane got there first
         }
-        let now = now_ns();
+        let now = mono_ns();
         // a switch back up that held for less than 2 minutes does not reset the interval: a transport that connects but then fails must not flap every minute
         let gap = if now - self.up_at.load(Relaxed) < 2 * self.base as i64 * 1_000_000_000
             && self.up_at.load(Relaxed) != 0
@@ -4985,7 +5016,7 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
         sleep(Duration::from_secs(1)).await;
         let cur = fb.level.load(Relaxed);
         let due = fb.next_probe.load(Relaxed);
-        if due == 0 || now_ns() < due {
+        if due == 0 || mono_ns() < due {
             continue;
         }
         let Some(&better) = lv.iter().rev().find(|&&x| rank(x) < rank(cur)) else {
@@ -5000,11 +5031,11 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
                     tname(cur)
                 );
                 fb.level.store(better, Relaxed);
-                fb.up_at.store(now_ns(), Relaxed);
+                fb.up_at.store(mono_ns(), Relaxed);
                 let more = lv.iter().any(|&x| rank(x) < rank(better));
                 fb.next_probe.store(
                     if more {
-                        now_ns() + fb.gap_s.load(Relaxed) as i64 * 1_000_000_000
+                        mono_ns() + fb.gap_s.load(Relaxed) as i64 * 1_000_000_000
                     } else {
                         0
                     },
@@ -5019,7 +5050,7 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
                 let gap = (fb.gap_s.load(Relaxed) * 2).min(fb.base * 10);
                 fb.gap_s.store(gap, Relaxed);
                 fb.next_probe
-                    .store(now_ns() + gap as i64 * 1_000_000_000, Relaxed);
+                    .store(mono_ns() + gap as i64 * 1_000_000_000, Relaxed);
                 eprintln!(
                     "[transport] probe of {} failed ({e}); next in {gap} s",
                     tname(better)
@@ -5056,7 +5087,7 @@ async fn run_client_session(cfg: Cfg) {
         let h = tokio::spawn(async move {
             loop {
                 sleep(Duration::from_secs(10)).await;
-                let now = now_ns();
+                let now = mono_ns();
                 s2.dyn_socks
                     .lock()
                     .unwrap()
@@ -5442,7 +5473,7 @@ async fn run_server(cfg: Cfg) {
                     .iter()
                     .filter(|(_, s)| {
                         !s.lanes.iter().any(|l| l.alive.load(Relaxed))
-                            && now_ns() - s.last_rx.load(Relaxed) > idle
+                            && mono_ns() - s.last_rx.load(Relaxed) > idle
                     })
                     .map(|(k, _)| *k)
                     .collect();
@@ -5961,9 +5992,10 @@ fn print_stats(name: &str, s: &Session) {
 }
 
 fn main() {
-    // glibc malloc fragments badly across many threads when sessions come and go (measured: server RSS grew 7-12 MB per 100 client restarts
-    // with the defaults and stayed flat with these two limits): few arenas, and big blocks (the 8192-slot tables) always returned to the OS.
-    // This must happen BEFORE the runtime starts its worker threads, so main builds the runtime by hand.
+    let _ = mono_ns(); // the lane clock's origin: process start
+                       // glibc malloc fragments badly across many threads when sessions come and go (measured: server RSS grew 7-12 MB per 100 client restarts
+                       // with the defaults and stayed flat with these two limits): few arenas, and big blocks (the 8192-slot tables) always returned to the OS.
+                       // This must happen BEFORE the runtime starts its worker threads, so main builds the runtime by hand.
     #[cfg(target_env = "gnu")]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);

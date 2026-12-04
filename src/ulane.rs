@@ -484,7 +484,7 @@ impl UState {
     }
 
     pub fn new(token: u64) -> UState {
-        let now = now_ns();
+        let now = mono_ns();
         UState {
             token,
             pn_tx: AtomicU32::new(0),
@@ -1434,7 +1434,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         } else if let Ok(f) = nrx.try_recv() {
             Some(f)
         } else {
-            let now = now_ns();
+            let now = mono_ns();
             let (_, pending, left) = u.ack_state(now);
             let mut wait = Duration::from_millis(500);
             if pending {
@@ -1456,7 +1456,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 _ = sleep(wait) => None,
             }
         };
-        let now = now_ns();
+        let now = mono_ns();
         // death: ack-eliciting datagrams went out and nothing was acknowledged for 2 s since the first of them, or nothing at all arrived for 20 s
         if dead_no_ack(
             now,
@@ -1535,9 +1535,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         let mut urgent = is_fast(&first);
         let mut jumped = false;
         if rate > 0.0 {
-            jumped = urgent && pace.wait_ns(now_ns(), false) > 0;
+            jumped = urgent && pace.wait_ns(mono_ns(), false) > 0;
             loop {
-                let t = now_ns();
+                let t = mono_ns();
                 let w = pace.wait_ns(t, urgent);
                 if w == 0 {
                     break;
@@ -1557,7 +1557,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                     _ = u.ack_now.notified() => None,
                     _ = pace_sleep(&timer, w2, &u) => None,
                 };
-                let t2 = now_ns();
+                let t2 = mono_ns();
                 u.pace_wait_ns.fetch_add((t2 - t).max(0) as u64, Relaxed);
                 match got {
                     Some(None) => return,
@@ -1586,7 +1586,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             }
         }
         // after the pacer: the run's stamps and its ack delay start here (no pacer: nothing waited since `now` was read)
-        let now = if rate > 0.0 { now_ns() } else { now };
+        let now = if rate > 0.0 { mono_ns() } else { now };
         // up to BATCH datagrams (with pacing: a run of at most N) from what is queued now (no waiting for more): each = header, (an ack in the first one), frames until the next does not fit
         big.clear();
         sizes.clear();
@@ -1799,7 +1799,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         }
         u.dg_tx.fetch_add(sizes.len() as u64, Relaxed);
         if rate > 0.0 {
-            pace.charge(now_ns(), big.len(), rate); // (without a rate the pacer ignores the time)
+            pace.charge(mono_ns(), big.len(), rate); // (without a rate the pacer ignores the time)
         }
         let t_sent = Instant::now(); // one read for the run gauge and the keepalive clock
         run_max = run_max.max(sizes.len());
@@ -1885,7 +1885,7 @@ pub async fn run(
     tokio::select! { _ = wr => {}, _ = reader => {}, _ = l.kick.notified() => {} }
     if l.gen.load(Relaxed) == my {
         l.alive.store(false, Relaxed);
-        u.handover(&s, &l, now_ns());
+        u.handover(&s, &l, mono_ns());
         s.requeue(&l).await;
     }
 }
@@ -2178,7 +2178,7 @@ pub async fn serve(
                             // another build: say so (7 bytes, never more than the HELLO), count it, log it at most every 10 s
                             crate::WIRE_MISMATCH.fetch_add(1, Relaxed);
                             let _ = sock.send_to(&refuse_msg(), from).await;
-                            let t = now_ns();
+                            let t = mono_ns();
                             if t - LAST_WIRE_LOG.load(Relaxed) > 10_000_000_000 {
                                 LAST_WIRE_LOG.store(t, Relaxed);
                                 eprintln!(
@@ -2757,7 +2757,7 @@ mod tests {
         let l = s.lanes[0].clone();
         let u = Arc::new(UState::new(1));
         let ms = 1_000_000i64;
-        u.last_ack_ns.store(now_ns() - 10_000 * ms, Relaxed);
+        u.last_ack_ns.store(mono_ns() - 10_000 * ms, Relaxed);
         let tx = Arc::new(USock { sock, peer: None });
         let w = tokio::spawn(writer(s.clone(), l.clone(), u.clone(), tx));
         let pause = || tokio::time::sleep(Duration::from_millis(50));
@@ -2772,7 +2772,7 @@ mod tests {
         );
         assert_eq!(u.eliciting_out.load(Relaxed), 2);
         // the rule still holds: the first unacknowledged datagram 2.1 s old ends the writer
-        u.first_out_ns.store(now_ns() - 2_100 * ms, Relaxed);
+        u.first_out_ns.store(mono_ns() - 2_100 * ms, Relaxed);
         l.ntx.send(vec![9u8; 100]).unwrap();
         pause().await;
         assert!(
@@ -3176,6 +3176,65 @@ mod tests {
         snd.on_ack(&s, l, &b_old, t0 + 21 * ms);
         assert_eq!(snd.acked_largest.load(Relaxed), 3);
         assert_eq!(snd.ack_rx.load(Relaxed), rx0 + 1);
+    }
+
+    #[tokio::test]
+    async fn a_wall_clock_step_moves_neither_the_rtt_nor_the_death_judgement() {
+        // the lane clock is monotonic: the wall clock set an hour ahead or back while a datagram waits for its ack changes nothing.
+        // The same sequence stamped with wall time (the lane clock before 0.1.1-monoclock) would have declared the lane dead or gone negative.
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.connect("127.0.0.1:9").await.unwrap();
+        let _flags = repair_flags(); // no await below
+        let s = Session::new(&parse(&[]), 1, Arc::new(tx), true);
+        let l = &s.lanes[0];
+        let hour = 3_600_000_000_000i64;
+        for step in [hour, -hour] {
+            let (snd, rcv) = (UState::new(1), UState::new(1));
+            crate::WALL_SKEW_NS.store(0, Relaxed);
+            let (t_send, w_send) = (mono_ns(), crate::wall_ns());
+            {
+                let mut g = snd.inflight.lock().unwrap();
+                g.ents.push_back(Ent {
+                    pn: 1,
+                    n: 1,
+                    sent_ns: t_send,
+                });
+                g.frames.push_back(vec![1]);
+                snd.inflight_n.store(1, Relaxed);
+                snd.sent_ns[1].store(t_send, Relaxed);
+            }
+            snd.last_ack_ns.store(t_send, Relaxed);
+            snd.first_out_ns.store(t_send, Relaxed);
+            snd.eliciting_out.store(1, Relaxed);
+            crate::WALL_SKEW_NS.store(step, Relaxed); // the wall clock is set (NTP, a router's first sync after boot)
+            std::thread::sleep(Duration::from_millis(3));
+            let (t_ack, w_ack) = (mono_ns(), crate::wall_ns());
+            crate::WALL_SKEW_NS.store(0, Relaxed);
+            // the lane clock saw 3 ms: not dead, not silent, no probe overdue by an hour
+            assert!(!dead_no_ack(t_ack, t_send, t_send, 1), "step {step}");
+            assert!(t_ack - snd.last_rx_ns.load(Relaxed) < DEAD_SILENCE_NS);
+            assert!((3_000_000..1_000_000_000).contains(&(t_ack - t_send)));
+            // the old clock: an hour ahead is a lane dead by the no-ack rule; an hour back is a negative interval
+            if step > 0 {
+                assert!(
+                    dead_no_ack(w_ack, w_send, w_send, 1),
+                    "wall time would have killed the lane"
+                );
+            } else {
+                assert!(w_ack - w_send < 0, "wall time would have gone back");
+            }
+            // the real ack path: the RTT sample is the 3 ms, nothing is judged lost
+            rcv.rx_note(1, true, t_ack);
+            let b = rcv.take_ack(t_ack).expect("an ack is pending");
+            snd.on_ack(&s, l, &b, t_ack);
+            assert_eq!(snd.inflight_n.load(Relaxed), 0);
+            assert_eq!(snd.lost.load(Relaxed), 0);
+            let srtt = snd.srtt_us.load(Relaxed) as i64;
+            assert!(
+                (2_500..1_000_000).contains(&srtt),
+                "rtt from the lane clock: {srtt} us (step {step})"
+            );
+        }
     }
 
     #[tokio::test]

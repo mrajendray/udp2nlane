@@ -296,7 +296,7 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
     for (name, help, f) in [
         ("udp2nlane_lane_up", "1 if the lane is connected", (|_: &Session, l: &Lane| l.alive.load(Relaxed) as u8 as f64) as fn(&Session, &Lane) -> f64),
         ("udp2nlane_lane_resting", "1 while the lane rests across its BBR timer", |_, l| l.resting.load(Relaxed) as u8 as f64),
-        ("udp2nlane_lane_redial_parked", "1 while the re-dial rule has parked the lane (3 re-dials in 5 minutes without cure; re-armed after 10 minutes)", |_, l| (l.parked_until.load(Relaxed) > now_ns()) as u8 as f64),
+        ("udp2nlane_lane_redial_parked", "1 while the re-dial rule has parked the lane (3 re-dials in 5 minutes without cure; re-armed after 10 minutes)", |_, l| (l.parked_until.load(Relaxed) > mono_ns()) as u8 as f64),
         ("udp2nlane_lane_cap_kbit", "UDP lane send-rate cap (lane cap rule), kbit/s", |_, l| l.cap_kbit.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_loss_percent", "the loss share the cap's growth test reads (< 0.5 % to grow): the last judgement over 1 MB sent, however old", |_, l| l.cap_loss_milli.load(Relaxed) as f64 / 1000.0),
         ("udp2nlane_lane_cap_growth_limited", "1 if the lane counted as limited for cap growth in its last window (its own signal: 80 % of its cap used, frames queued, or the bucket binding)", |_, l| l.cap_grow_lim.load(Relaxed) as u8 as f64),

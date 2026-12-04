@@ -9,6 +9,24 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.1-monoclock (2026-12-05, prerelease)
+0.1.1-clockcut with a monotonic lane clock; no wire change.
+- **The lane clock no longer follows the wall clock.**
+  - **What:** every time the tool measures locally runs on a monotonic clock (CLOCK_MONOTONIC on a fixed base) instead of
+    the wall clock. That covers datagram send times, RTT samples and ack delays, the no-ack and silence death rules, probe
+    timers, the pacer, CoDel at the intake, the re-dial rule, the transport fallback, the lane-state counters, and the session and
+    device-socket expiry. The fixed base keeps every "never / long ago" rule right on a host that booted seconds ago, and needs
+    no real-time clock. Only the server's 10 s handshake cookie slot and the peers-file check still read wall time.
+  - **Why:** a wall-clock step (NTP, or a router's first time sync after boot) moved every stored time stamp against the
+    clock. An hour forward declared a lane dead by the no-ack rule and gave hour-long RTT samples; a step back made intervals
+    negative.
+  - Hardening: the reorder task's rate-window timer can no longer spin if it ever fires before the window has closed.
+- **Checks:** fmt, clippy, unit tests (one new: the wall clock set an hour ahead and an hour back while a datagram waits for its
+  ack changes neither the RTT sample nor the death judgement through the real ack path, and the same sequence stamped with wall
+  time fails), the loopback integration test on all four transports. Not run through the full gates, which come with 0.1.2.
+- **Compatibility:** no wire change (no time crosses the wire; the ack delay is sent as a difference); interoperates with every
+  0.1.1 prerelease, 0.1.0 and 0.0.60.
+
 ## 0.1.1-clockcut (2026-12-05, prerelease)
 0.1.1-clockfix with fewer clock reads; the same rules, timeouts, rates and pacing; no wire change.
 - **Fewer clock reads per datagram, and far fewer when idle.**
