@@ -19,6 +19,8 @@ Start with the client's stats line (`-stats 10s`) or the metrics endpoint, and `
 | High CPU on a router | `top`, `cpu_gate.sh` in netns | use UDP lanes, 2 lanes, `-threads 1`, keep GRO/GSO on |
 | `oversize` counter grows | WireGuard MTU | a datagram larger than the lane can carry; set the WireGuard MTU to 1380 |
 | `udp_out_drop` grows | the local WireGuard | the forward target does not keep up or is not listening |
+| `UdpRcvbufErrors` in `nstat`, or a `d` count on the tool's socket in `ss -ulmpn`, with the tool's counters clean | `sysctl net.core.rmem_max net.core.wmem_max`, and `rb` in `ss -ulmpn` | the kernel capped `-udpbuf` (stock Ubuntu: about 416 KB instead of 4 MiB); set both to 16777216 in `/etc/sysctl.d/` and restart the tool |
+| One stream from a LAN host through the tunnel is far below the tunnel host's own result, with retransmits, while the tool's counters are clean | `ip route get <far tunnel address>` on the LAN host | the LAN host sends to its default gateway, which hairpins the traffic back to the tunnel host on the same LAN and drops under load; route the tunnel subnet to the tunnel host directly (a static route, or DHCP option 121) |
 
 When reporting a problem, include both command lines (keys removed), `udp2nlane --version`, `uname -r` and the stats lines or
 `/metrics` output around the event.

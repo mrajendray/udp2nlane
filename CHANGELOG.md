@@ -1,6 +1,6 @@
 # Changelog
 
-One line of versions, `0.0.N`, each tagged `v0.0.N`. New behaviour arrives behind a flag and becomes a default only with the
+Versions `0.0.N` up to 0.0.60, then `0.1.0`; each tagged `vX.Y.Z`. New behaviour arrives behind a flag and becomes a default only with the
 measurement that justifies it. Results below come from the version commits and the development notes in `.agent/`;
 "netns" means the network-namespace suites in `tests/netns/`, "real link" a WireGuard + iperf3 run over an actual internet
 path (a ~520 Mbit fibre line with a lossy uplink, idle RTT about 20 ms, unless stated). Where a version says both ends must
@@ -9,17 +9,31 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
-## Toward 0.1 (unreleased)
-Nothing in this section is released. It collects what separates 0.0.59 from a 0.1.0 tag; the plan and the release-notes draft
-are in `.agent/release/v0.1-draft.md`.
-- **Done:** defaults frozen against the three production recipes (home: 4 UDP lanes with automatic transport; router: 2 UDP
-  lanes, `-hedge 0`; fibre line with a UDP police: TCP lanes with `-rate-total`), unused flags and the experimental rate law
-  removed, lane GSO on, the tail repair on (0.0.58), the re-dial wait and floor on and the intake split (0.0.59), formatted and
-  clippy-clean, handbook and how-tos checked against the code, command-line hygiene (help, strict values, one boolean parser, a warning for `-cc`; landed on main after 0.0.59, see the next entry).
-- **Gates on the merged build a8e93cb (jobs 252-262, `.agent/measurements/`):** guard 388 Mbit T3, up-then-down 388 Mbit T3, faults 18 of 18, the stall rounds pass; cross traffic and wander fail their bars as the 0.0.59 tag build did (known limits, `docs/handbook/limits.md`).
-- **Open before the tag:** the peak trio on the spurious tail-repair fix the owner put first (merged to main with the wire version: probe on evidence, 1024-packet ack window; the off-peak rounds and stall rounds passed, jobs 252 and 256, `.agent/release/spurious-fix.md`), the router round on the final build
-  (with the fix; the reorder-adapt read on the 5G line was round 236 on 0.0.59, `.agent/measurements/router.md` section 24), the owner's word.
-- **Open after 0.1:** the goodput under wandering delay (the held-cut state) and the two states under cross traffic (a cap that
+## 0.1.0 (2026-12-04)
+The first release meant to be used. The code is 0.0.60's: wire version 1, so 0.1.0 and 0.0.60 work together. Only the version
+and the documents changed (`git diff v0.0.60 v0.1.0 -- src` shows one added unit test).
+- **Defaults** frozen against the production recipes (home: 4 UDP lanes with automatic transport; router: 2 UDP lanes,
+  `-hedge 0`; fibre line with a UDP police: TCP lanes with `-rate-total`), unused flags and the experimental rate law removed,
+  lane GSO on, the tail repair on (0.0.58) with the spurious-repair fix (0.0.60), the re-dial wait and floor on and the intake
+  split (0.0.59), command-line hygiene, handbook and how-tos checked against the code.
+- **Lab gates** (the same source, build a8e93cb, which differs from 0.0.60 only in its version; jobs 252-262,
+  `.agent/measurements/`): guard 388 Mbit T3 (p50 31.8, p95 39.5 ms), up-then-down 388 Mbit T3 (p50 31.5, p95 39.6), faults
+  18 of 18 on UDP and TCP lanes, stall rounds PASS (job 256: 5 stall seconds in 36 runs, gate 11 or fewer). Cross traffic and
+  wander fail their bars as on 0.0.59 (known limits).
+- **Router round on this code** (lab job 269, two-core 5G router, 8 streams down): 238 / 231 Mbit against plain 335-358 at a
+  p50 65-78 ms above plain, below the latency bar's T3 floor; with a fixed server rate `-rate-total 220` (job 242) p50 +5.8 ms.
+  Shipped as a known exception on the maintainer's decision, with the rate cap as the router recipe.
+- **Production (informational, not a gate):** a home fibre site to the data-centre relay on TCP lanes carried one cubic stream
+  at 354 Mbit with a loaded ping p50 of 19.6 ms against an idle 19.8 ms (2026-11-17). The same site, since on 4 UDP lanes, ran
+  15.5 days without a wire mismatch; two of its four lanes re-connected 75-109 times a day against 7-9 for the others, without
+  the weak-lane re-dial rule (8 re-dials in total), cause not yet known. A 300/300 fibre site at 56 ms on 3 UDP lanes
+  carried 200 Mbit over a 300 s download against 306 for plain TCP (4 streams), with one lane starved by the cap trap in 24 %
+  of the seconds; TCP lanes there gave 264 Mbit at a loaded p50 34 ms above the idle tunnel ping. Two setup lessons went into the docs: `net.core.rmem_max` clamps `-udpbuf`, and a LAN gateway that
+  hairpins the tunnel's traffic drops it under load (route the tunnel subnet to the tunnel host directly).
+- **New known limits** (`docs/handbook/limits.md`): the router latency on this code, the UDP lane cap trap, the silent
+  `-udpbuf` clamp.
+- **Versions from here:** a minor version (0.2.0) marks a wire-format change, a patch version (0.1.1) does not.
+- **Open after 0.1:** the UDP lane cap trap and the router delay excess (the delay cut, the growth clamp and the level-up to the session mean, `.agent/release/standing-queue-cap-delay-cut.md`), a read-back and warning for a clamped `-udpbuf`, cap observability counters, the goodput under wandering delay (the held-cut state) and the two states under cross traffic (a cap that
   follows the line), needless re-dials (judge the lane by the direction that carries the data), `-lane-reorder-adapt` (its real
   test is the 5G router), the in-kernel data path for small routers, the bimodal single flow at 130 Mbit, a UDP-police
   detector, FEC behind a flag, per-listener `-behind-proxy`, a once-printed warning when the bad-tag count rises steadily on a lane (a peer on another version), and a wrapping compare for the lane's largest acknowledged packet number (acks are ignored after the counter wraps at 2^32 datagrams, about 5.5 days at 9 thousand per second, until the dead-lane rule re-dials).

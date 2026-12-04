@@ -11,7 +11,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-intake-delay MS` | 2 for TCP and WebSocket lanes, 5 when UDP lanes are used (since 0.0.59) | CoDel target: the latency budget, a policy choice. Real-line read of TCP lanes at 2 ms against 5 ms: p50 2.7 ms lower, goodput 0.7 % lower; UDP lanes show more stall seconds at 2 ms, so they keep 5 |
 | `-queue-ms MS` | 25 | per-lane queue as time at the lane's delivery rate |
 | `-queue FRAMES` | 256 | ceiling of a lane's queue in frames; `-queue-ms` sets the length below it |
-| `-udpbuf BYTES` | 4 MiB (1 MiB with `-intake-delay 0`) | kernel UDP buffer of the local socket towards WireGuard; with the intake delay on, the larger default keeps the kernel buffer from holding a standing queue; an explicit value wins |
+| `-udpbuf BYTES` | 4 MiB (1 MiB with `-intake-delay 0`) | kernel UDP buffer of the local socket towards WireGuard; with the intake delay on, the larger default keeps the kernel buffer from holding a standing queue; an explicit value wins. The kernel caps it at `net.core.rmem_max` / `wmem_max` without a warning (stock Ubuntu: about 416 KB); raise both to at least 8 MiB, see [limits](limits.md) |
 | `-lowat-ms MS` | 4 | `TCP_NOTSENT_LOWAT` as time at the lane rate (4..256 KB) |
 | `-rtt-auto` | 1 | reorder wait clamp(8 x RTT, 500 ms, 1 s); CoDel interval max(100 ms, 5 x RTT) |
 | `-wait MS` | 500 | reorder wait without `-rtt-auto` |

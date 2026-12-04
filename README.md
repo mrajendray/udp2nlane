@@ -89,8 +89,10 @@ A few words used in the docs:
 ## Where it comes from
 
 udp2nlane was built for one home fibre line with a lossy uplink and for a small router on mobile data. Every change was
-measured in a lab and on real lines. It is at version 0.0.59 after many small steps: experimental, both ends must run the same
-version, and not yet proven in long production use. The whole story is in the [CHANGELOG](CHANGELOG.md) and
+measured in a lab and on real lines. Version 0.1.0 is the first release meant to be used: the defaults are the tested recipe,
+the numbers in the CHANGELOG come from one build run through the same lab gates, and the open points are listed in
+[docs/handbook/limits.md](docs/handbook/limits.md). Both ends must speak the same wire version (0.1.0 and 0.0.60 do); it has
+not yet had long production use. The whole story is in the [CHANGELOG](CHANGELOG.md) and
 [docs/why.md](docs/why.md).
 
 ## Docs
