@@ -338,7 +338,11 @@ datagram keeps the run at 8 or fewer.
   time, before the pacer, so they read as before.
 - The age limit (half the reorder wait) is applied at judgement time too. A frame that ages in the pacer is still sent.
 
-**Switch.** `U2N_CAPX` bit 131072 restores the unpaced writer, with batches of 32.
+**Switch.** `-lane-pace 0|1`, default 0 (unpaced, batches of 32), since 0.1.1-paceoff and 0.1.2; it replaced `U2N_CAPX` bit 131072.
+Why off by default: on a real path the paced writer gained nothing, and a Pi 4 sender was CPU-bound in its single worker. The loopback
+bench (`bench_cpu`, one worker) put the paced writer at +23 % (100 Mbit), +90 % (200) and +50-70 % (400) CPU per MB over the
+unpaced one. The cost is the worker's sleep and wake-up per run (about 8 us), not the timer syscalls: a periodic timer and fewer
+locks (branch `cpu-micro`) saved nothing measurable.
 
 **Metrics:**
 - `udp2nlane_lane_udp_pace_waits_total`;

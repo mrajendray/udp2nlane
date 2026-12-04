@@ -1416,8 +1416,8 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
     let (mut pps_t0, mut pps_n, mut lane_pps) = (Instant::now(), 0u64, 0u64);
     let mut done: Vec<Vec<u8>> = Vec::with_capacity(16);
     let mut dgs: Vec<Ent> = Vec::with_capacity(BATCH);
-    // writer pacing: lab bit 131072 of U2N_CAPX restores the unpaced writer (trains of up to 32) for the A/B
-    let pace_on = crate::capx() & 131072 == 0;
+    // writer pacing: opt-in with -lane-pace 1 (off by default: on a real path it gained nothing, and it costs sender CPU)
+    let pace_on = s.cfg.lane_pace;
     let pace_n = pace_n();
     let timer = if pace_on { HrTimer::new() } else { None };
     let mut pace = Pace::default();
@@ -2653,7 +2653,7 @@ mod tests {
     }
 
     /// a lane writer on loopback with a 64-frame backlog; the sink is a blocking socket on its own thread, with the kernel's receive timestamps
-    async fn writer_runs(cap_on: bool) -> (Vec<usize>, Duration, u32) {
+    async fn writer_runs(cap_on: bool, lane_pace: bool) -> (Vec<usize>, Duration, u32) {
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         crate::setsockopt_int(sink.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1);
@@ -2671,8 +2671,9 @@ mod tests {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         sock.connect(sink_addr).await.unwrap();
         let sock = Arc::new(sock);
+        let pace = if lane_pace { "1" } else { "0" };
         let s = Session::new(
-            &parse(&["-lane-cap".to_string(), "0".to_string()]),
+            &parse(&["-lane-cap", "0", "-lane-pace", pace].map(String::from)),
             1,
             sock.clone(),
             true,
@@ -2699,7 +2700,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_writer_sends_a_backlog_as_spaced_runs_of_8_or_fewer() {
         // paced: 64 datagrams leave as runs of at most 8 with gaps (about 0.68 ms each at 1.25 x 100 Mbit), not as trains of 32
-        let (runs, span, gauge) = writer_runs(true).await;
+        let (runs, span, gauge) = writer_runs(true, true).await;
         eprintln!("paced: runs {runs:?}, span {span:?}, gauge {gauge}");
         assert!(runs.iter().all(|&n| n <= 8), "runs of 8 or fewer: {runs:?}");
         assert!(runs.len() >= 8, "at least 8 runs with gaps: {runs:?}");
@@ -2709,9 +2710,17 @@ mod tests {
         );
         assert!(gauge <= 8, "the run gauge: {gauge}");
         // the same backlog without the cap rule (no rate to pace at): trains of 32, as before pacing
-        let (runs, _, gauge) = writer_runs(false).await;
+        let (runs, _, gauge) = writer_runs(false, true).await;
         eprintln!("unpaced: runs {runs:?}, gauge {gauge}");
         assert!(runs.iter().any(|&n| n > 8), "unpaced trains: {runs:?}");
+        assert_eq!(gauge, 32);
+        // the default, -lane-pace 0, with the cap rule on: trains of 32 too, and the pacer never waits
+        let (runs, _, gauge) = writer_runs(true, false).await;
+        eprintln!("default: runs {runs:?}, gauge {gauge}");
+        assert!(
+            runs.iter().any(|&n| n > 8),
+            "the default writer is unpaced: {runs:?}"
+        );
         assert_eq!(gauge, 32);
     }
 

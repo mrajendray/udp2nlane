@@ -9,6 +9,20 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.1-paceoff (2026-12-04, prerelease)
+0.1.1-burstfix with the writer pacing off by default; no wire change.
+- **Writer pacing is opt-in: `-lane-pace 0|1`, default 0.**
+  - **What:** the UDP lane writer is again the 0.1.1-3fix one by default: trains of up to 32 datagrams. `-lane-pace 1` turns
+    on the burstfix pacer (runs of at most 8 spaced at 1.25 x the lane cap). The flag replaces the lab switch `U2N_CAPX` bit
+    131072. The pacing metrics stay; they read 0 while the pacer is off.
+  - **Why:** on a real path pacing gained nothing, and it costs sender CPU: a Pi 4 sender ran its single worker at a full core.
+    In a loopback bench with one worker the paced writer used 23-90 % more CPU per MB than the unpaced one.
+- **Checks:** unit tests, incl. one that the default writer sends trains of 32 with the cap rule on and `-lane-pace 1` spaced
+  runs of 8 or fewer. A loopback CPU bench (one worker) of the same writer code on 0.1.2-dev: the default writer costs what the
+  unpaced writer did, within 4 %, at 100, 200 and 400 Mbit. Not run through the full gates, which come with 0.1.2.
+- **Compatibility:** no wire change; 0.1.1-paceoff, 0.1.1-burstfix, 0.1.1-3fix, 0.1.1-weightfix, 0.1.1, 0.1.0 and 0.0.60
+  interoperate.
+
 ## 0.1.1-burstfix (2026-12-04, prerelease)
 0.1.1-3fix plus pacing of the UDP lanes; no wire change.
 - **Writer pacing for UDP lanes.**

@@ -377,6 +377,7 @@ struct Cfg {
     lane_slid_repair: bool, // -lane-slid-repair 0|1 (default 1; attribution switch of the spurious-fix work): 0 frees a datagram that slid out of the ack window unjudged instead of judging it lost (the pre-0.0.58 behaviour)
     lane_probe_run: usize, // -lane-probe-run N (default 512): the most stored datagrams a probe judges lost together; the first probe of a silence judges its two oldest, the run only after one more evidence interval without an advancing ack (2 = the probe before the tail repair)
     lane_tail_repair: bool, // -lane-tail-repair 0|1 (default 1 since 0.0.58, 0 switches it off): a probe timeout judges every stored datagram older than srtt x 9/8 + 5 ms lost together (at most 512), and a datagram that slid out of the 256-bit ack window unjudged is judged lost and repaired instead of freed
+    lane_pace: bool, // -lane-pace 0|1 (default 0): UDP lane writers send runs of at most U2N_PACE (8) datagrams spaced at 1.25 x the lane cap, instead of trains of up to 32 (.agent/release/udp-pacing.md)
     lane_gso: bool, // -lane-gso 0|1 (default 1 since 0.0.57; falls back by itself when the kernel refuses): UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message
     listen_udp: String, // -listen-udp ADDR (server): UDP lanes (no repair yet; .agent/kb/UDPLANE.md step 2)
     connect_udp: String, // -connect-udp HOST:PORT (client): every lane is a UDP lane
@@ -461,6 +462,7 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("probe-s", "N", "test knob: seconds to the first probe of a better transport after a fallback"),
     ("behind-proxy", "0|1", "the lane socket ends at a reverse proxy: path-steering options and rules are off"),
     ("lane-gso", "0|1", "UDP lanes send runs of equal-size datagrams as one UDP_SEGMENT message"),
+    ("lane-pace", "0|1", "UDP lanes under the lane cap send spaced runs of 8 datagrams instead of trains of 32 (costs sender CPU)"),
     ("lane-tail-repair", "0|1", "UDP lane repair of a burst that ends the traffic"),
     ("lane-slid-repair", "0|1", "attribution switch: judge a datagram that slid out of the ack window lost (0 frees it unjudged)"),
     ("lane-probe-run", "N", "the most stored datagrams a probe judges lost together once the silence has lasted one more evidence interval (2 = the pre-tail-repair probe)"),
@@ -553,6 +555,7 @@ fn default_of(c: &Cfg, name: &str) -> String {
         "probe-s" => c.probe_s.to_string(),
         "behind-proxy" => b(c.behind_proxy),
         "lane-gso" => b(c.lane_gso),
+        "lane-pace" => b(c.lane_pace),
         "lane-tail-repair" => b(c.lane_tail_repair),
         "lane-slid-repair" => b(c.lane_slid_repair),
         "lane-probe-run" => c.lane_probe_run.to_string(),
@@ -702,6 +705,7 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
         lane_slid_repair: true,
         lane_probe_run: 512,
         lane_gso: true,
+        lane_pace: false,
         listen_udp: String::new(),
         connect_udp: String::new(),
         listen_wss: String::new(),
@@ -785,6 +789,7 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
             "probe-s" => c.probe_s = num::<u64>(&k, &v)?.max(1),
             "behind-proxy" => c.behind_proxy = flag_bool(&k, &v)?,
             "lane-gso" => c.lane_gso = flag_bool(&k, &v)?,
+            "lane-pace" => c.lane_pace = flag_bool(&k, &v)?,
             "lane-tail-repair" => c.lane_tail_repair = flag_bool(&k, &v)?,
             "lane-slid-repair" => c.lane_slid_repair = flag_bool(&k, &v)?,
             "lane-probe-run" => {
@@ -6218,6 +6223,8 @@ mod tests {
         }
         let c = |a: &[&str]| try_parse(&args(a)).unwrap();
         assert!(c(&["-lane-gso", "1"]).lane_gso && !c(&["-lane-gso", "0"]).lane_gso);
+        assert!(!c(&[]).lane_pace, "pacing is off by default");
+        assert!(c(&["-lane-pace", "1"]).lane_pace && !c(&["-lane-pace", "0"]).lane_pace);
         assert!(c(&["-lane-gso", "true"]).lane_gso && !c(&["-lane-gso", "off"]).lane_gso);
         assert!(
             c(&["-udp-gso", "true"]).udp_gso

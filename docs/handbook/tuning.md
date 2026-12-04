@@ -32,6 +32,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-lane-cap`, `-cap-rule` | 1, 4 | UDP lane send-rate cap; keep it on |
 | `-lane-gather-us` | 1000 | UDP lane batching window on thin traffic; 0 = off |
 | `-lane-gro`, `-udp-gso`, `-lane-gso` | 1, 1, 1 | GRO on lane sockets, GSO towards WireGuard, GSO on lane sends |
+| `-lane-pace` | 0 | 1: UDP lanes under the lane cap send runs of at most 8 datagrams spaced at 1.25 x the cap, instead of trains of up to 32. For paths that drop bursts. It costs sender CPU (about +25-90 % per MB on loopback), which on a small router can be the limit |
 | `-transport` | (from the addresses given) | `udp`, `tcp`, `ws`, `wss` or `auto` |
 | `-probe-s` | 60 | first probe-back after a fallback |
 | `-behind-proxy` | 0 | reverse-proxy mode for ws/wss |
