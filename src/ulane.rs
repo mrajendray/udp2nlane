@@ -339,6 +339,12 @@ fn ack_gap_ns(now: i64, last_ack_ns: i64, first_out_ns: i64, eliciting_out: u32)
     (eliciting_out > 0).then(|| now - last_ack_ns.max(first_out_ns))
 }
 
+/// the no-ack death rule: ack-eliciting datagrams are outstanding and nothing was acknowledged for `DEAD_NO_ACK_NS`, counted like the ack gap from the later of the last ack
+/// and the first datagram sent after it, so a lane that was idle (fully acknowledged) for longer than that is not declared dead on its first send
+fn dead_no_ack(now: i64, last_ack_ns: i64, first_out_ns: i64, eliciting_out: u32) -> bool {
+    ack_gap_ns(now, last_ack_ns, first_out_ns, eliciting_out).is_some_and(|g| g > DEAD_NO_ACK_NS)
+}
+
 /// probe on evidence: how long after a probe the next one is due. The first wait after a probe is the evidence interval (srtt x 9/8 + 5 ms, at least 10 ms): if an ack that
 /// advanced arrives in it, the count resets and the sweep judges what is left by the packet and time thresholds; if not, the path is silent and the run is judged. Later probes back off.
 fn probe_wait(cnt: u32, srtt_ns: i64, base_ns: i64) -> i64 {
@@ -1266,9 +1272,13 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             }
         };
         let now = now_ns();
-        // death: ack-eliciting datagrams went out and nothing was acknowledged for 2 s, or nothing at all arrived for 20 s
-        if (u.eliciting_out.load(Relaxed) > 0 && now - u.last_ack_ns.load(Relaxed) > DEAD_NO_ACK_NS)
-            || now - u.last_rx_ns.load(Relaxed) > DEAD_SILENCE_NS
+        // death: ack-eliciting datagrams went out and nothing was acknowledged for 2 s since the first of them, or nothing at all arrived for 20 s
+        if dead_no_ack(
+            now,
+            u.last_ack_ns.load(Relaxed),
+            u.first_out_ns.load(Relaxed),
+            u.eliciting_out.load(Relaxed),
+        ) || now - u.last_rx_ns.load(Relaxed) > DEAD_SILENCE_NS
         {
             if let Some(f) = first {
                 let _ = l.ntx.send(f); // back into the lane queue: requeue moves it to the other lanes with the rest
@@ -2253,6 +2263,57 @@ mod tests {
         assert_eq!(ack_gap_ns(160 * ms, 100 * ms, 101 * ms, 3), Some(59 * ms));
         // an idle lane that sent its first datagram long after the last ack: counted from that datagram
         assert_eq!(ack_gap_ns(5030 * ms, 100 * ms, 5000 * ms, 1), Some(30 * ms));
+    }
+
+    #[test]
+    fn a_lane_idle_past_the_no_ack_limit_is_not_dead_on_its_first_send() {
+        let ms = 1_000_000i64;
+        // (a) idle 10 s after its last ack, one datagram sent 1 ms ago: not dead
+        assert!(!dead_no_ack(10_100 * ms, 100 * ms, 10_099 * ms, 1));
+        // (b) a datagram sent 2.1 s ago with no ack since: dead
+        assert!(dead_no_ack(12_200 * ms, 100 * ms, 10_100 * ms, 1));
+        // (b') sent right after the last ack and nothing acknowledged for 2.1 s: dead
+        assert!(dead_no_ack(2_200 * ms, 100 * ms, 100 * ms, 4));
+        // exactly at the limit: not yet
+        assert!(!dead_no_ack(2_100 * ms, 100 * ms, 100 * ms, 1));
+        // (c) nothing outstanding: never dead, however old the last ack
+        assert!(!dead_no_ack(60_000 * ms, 100 * ms, 0, 0));
+        assert!(!dead_no_ack(60_000 * ms, 100 * ms, 200 * ms, 0));
+    }
+
+    #[tokio::test]
+    async fn the_writer_keeps_a_lane_that_was_idle_past_the_no_ack_limit_when_it_sends_again() {
+        // the real send loop: a lane fully acknowledged 10 s ago sends one frame, then wakes again before any ack can return; it must stay up
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(sink.local_addr().unwrap()).await.unwrap();
+        let sock = Arc::new(sock);
+        let s = Session::new(&parse(&[]), 1, sock.clone(), true);
+        let l = s.lanes[0].clone();
+        let u = Arc::new(UState::new(1));
+        let ms = 1_000_000i64;
+        u.last_ack_ns.store(now_ns() - 10_000 * ms, Relaxed);
+        let tx = Arc::new(USock { sock, peer: None });
+        let w = tokio::spawn(writer(s.clone(), l.clone(), u.clone(), tx));
+        let pause = || tokio::time::sleep(Duration::from_millis(50));
+        l.ntx.send(vec![7u8; 100]).unwrap();
+        pause().await;
+        assert_eq!(u.eliciting_out.load(Relaxed), 1, "the frame went out");
+        l.ntx.send(vec![8u8; 100]).unwrap(); // the next wake, no ack yet
+        pause().await;
+        assert!(
+            !w.is_finished(),
+            "an idle lane is not dead on its first send"
+        );
+        assert_eq!(u.eliciting_out.load(Relaxed), 2);
+        // the rule still holds: the first unacknowledged datagram 2.1 s old ends the writer
+        u.first_out_ns.store(now_ns() - 2_100 * ms, Relaxed);
+        l.ntx.send(vec![9u8; 100]).unwrap();
+        pause().await;
+        assert!(
+            w.is_finished(),
+            "no ack for 2.1 s after the first send: dead"
+        );
     }
 
     #[test]

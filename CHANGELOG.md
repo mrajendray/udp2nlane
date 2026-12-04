@@ -1,6 +1,6 @@
 # Changelog
 
-Versions `0.0.N` up to 0.0.60, then `0.1.0`; each tagged `vX.Y.Z`. New behaviour arrives behind a flag and becomes a default only with the
+Versions `0.0.N` up to 0.0.60, then `0.1.N`; each tagged `vX.Y.Z`. New behaviour arrives behind a flag and becomes a default only with the
 measurement that justifies it. Results below come from the version commits and the development notes in `.agent/`;
 "netns" means the network-namespace suites in `tests/netns/`, "real link" a WireGuard + iperf3 run over an actual internet
 path (a ~520 Mbit fibre line with a lossy uplink, idle RTT about 20 ms, unless stated). Where a version says both ends must
@@ -8,6 +8,19 @@ match, the wire format changed.
 
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
+
+## 0.1.1 (2026-12-04)
+One bug fix in the UDP lanes; no wire change.
+- **What:** a UDP lane that had been idle (everything acknowledged) for more than 2 s was declared dead on its first send. The
+  no-ack death rule counted from the last ack that arrived, so the keepalive or the first new frame after the pause made the
+  lane look 2 s overdue on the send loop's next wake, before its ack could return.
+- **Effect seen** (a live link at light load, 2026-12-04): lanes re-dialled about every 15 s on quiet lanes (9 reconnects in
+  125 s, each in the second an idle lane sent one datagram; two lanes lived a median of 15 s), frames handed over to other
+  lanes late, and session-wide fallbacks to TCP (all 10 followed two lane deaths within seconds).
+- **The fix:** the rule counts from the later of the last ack and the first datagram sent after it, as the ack-gap histogram
+  already did; a lane is dead when ack-eliciting datagrams are outstanding and none was acknowledged for 2 s since the first
+  of them. The 20 s silence rule is unchanged. Unit tests for the rule and a test through the real send loop (it fails on 0.1.0).
+- **Compatibility:** no wire change; 0.1.1, 0.1.0 and 0.0.60 interoperate.
 
 ## 0.1.0 (2026-12-04)
 The first release meant to be used. The code is 0.0.60's: wire version 1, so 0.1.0 and 0.0.60 work together. Only the version
