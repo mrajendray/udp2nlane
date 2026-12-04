@@ -1351,8 +1351,8 @@ impl HrTimer {
                 tv_nsec: 0,
             },
             it_value: libc::timespec {
-                tv_sec: (ns / 1_000_000_000) as libc::time_t,
-                tv_nsec: (ns % 1_000_000_000) as libc::c_long,
+                tv_sec: (ns / 1_000_000_000) as _, // time_t: 32 or 64 bits by libc and target
+                tv_nsec: (ns % 1_000_000_000) as _,
             },
         };
         // re-arming resets the expiry count, so a timer left armed by a cancelled sleep cannot end this one early
