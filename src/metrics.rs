@@ -269,6 +269,29 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         &bounds,
         |s| s.iq_hist.iter().map(|h| h.load(Relaxed)).collect(),
     );
+    // socket buffers as the kernel granted them (fact gauge): the local UDP socket per session, and the client UDP lanes' own sockets
+    o.head(
+        "udp2nlane_socket_rcvbuf_bytes",
+        "gauge",
+        "SO_RCVBUF as the kernel reports it (double the effective size on Linux; capped at 2 x net.core.rmem_max)",
+    );
+    for (lb, s) in ss {
+        let _ = writeln!(
+            o.s,
+            "udp2nlane_socket_rcvbuf_bytes{{{lb},socket=\"local\"}} {}",
+            s.rcvbuf_local.load(Relaxed)
+        );
+        for ln in &s.lanes {
+            let v = ln.rcvbuf.load(Relaxed);
+            if v > 0 {
+                let _ = writeln!(
+                    o.s,
+                    "udp2nlane_socket_rcvbuf_bytes{{{lb},socket=\"lane\",lane=\"{}\"}} {v}",
+                    ln.idx
+                );
+            }
+        }
+    }
     // per lane
     for (name, help, f) in [
         ("udp2nlane_lane_up", "1 if the lane is connected", (|_: &Session, l: &Lane| l.alive.load(Relaxed) as u8 as f64) as fn(&Session, &Lane) -> f64),

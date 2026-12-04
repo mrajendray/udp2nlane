@@ -31,6 +31,7 @@ scrape_configs:
 | `udp2nlane_lane_cap_loss_percent{lane}` | below 0.5 | the loss share the cap's growth test reads (the cap grows only below 0.5 %). It is judged once per 1 MB sent, so on a lane carrying little it can be many seconds old |
 | `udp2nlane_lane_cap_growth_limited{lane}` | 1 on a busy lane | 1 if the lane counted as limited for cap growth in its last window (its own signal: 80 % of its cap used, frames queued, or the bucket binding); a lane at 0 does not grow |
 | `udp2nlane_lane_cap_restores_total` | rare | effect checks that gave the pre-cut caps back because a delay cut did not lower the delay (the queue was not ours) |
+| `udp2nlane_socket_rcvbuf_bytes{socket="local"}`, `{socket="lane",lane}` | 2 x what was asked | the receive buffer the kernel granted (Linux reports double the effective size), for the local UDP socket and each client UDP lane's own socket. Below 2 x the request (`-udpbuf`, 4 MiB for a lane socket) means `net.core.rmem_max` capped it; the process also prints one warning at start (see `docs/handbook/limits.md`) |
 | `udp2nlane_lane_transport{lane,transport,proxied}` | | the current tier of each lane |
 | `udp2nlane_relay_*`, `udp2nlane_site_info` | | relay mode: routes, channels, connected sites |
 

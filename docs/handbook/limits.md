@@ -52,11 +52,12 @@ Known limits at 0.1.0. "Open" means there is no fix yet.
   on the same line reached 217 Mbit on one stream and hit the floor for only 2 s, so the trigger is likely the two-core router's
   receive path. TCP lanes avoid the trap (264 Mbit on that line) but cost the router CPU and latency (loaded p50 +34 ms over the
   idle tunnel ping). Open, after 0.1, together with the delay cut.
-- **`-udpbuf` is clamped by the kernel without a warning.** The socket buffer the tool asks for (4 MiB) is capped at
+- **`-udpbuf` is clamped by the kernel.** The socket buffer the tool asks for (4 MiB) is capped at
   `net.core.rmem_max` / `net.core.wmem_max`; on a stock Ubuntu host (212992) the socket gets about 416 KB and drops datagrams
   under load (`UdpRcvbufErrors`, the `d` field of `ss -ulm`). Raise both, for example
-  `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` (persist in `/etc/sysctl.d/`). Open: read the buffer back
-  and warn.
+  `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` (persist in `/etc/sysctl.d/`). Since 0.1.2 the tool reads
+  the buffer back and prints one warning at start (`warning: -udpbuf asked N bytes, the kernel granted M ...`, M as the kernel
+  reports it, double the effective size), and the gauge `udp2nlane_socket_rcvbuf_bytes` shows the grant.
 - **Not yet in long production use.**
 
 ## The latency bar

@@ -1149,6 +1149,7 @@ struct Lane {
     cap_thr_us: AtomicU64,
     cap_bw_kbit: AtomicU64,    // cap rule 4 signals, for metrics and the trace
     cap_loss_milli: AtomicU64, // the loss share (% x 1000) the cap's growth test reads: the last 1 MB judgement, however old (metrics only)
+    rcvbuf: AtomicU64, // SO_RCVBUF of the lane's own UDP socket as the kernel reports it (client UDP lanes; 0 = none; metrics only)
     cap_grow_lim: AtomicBool, // the lane counted as limited (its own signal, the growth gate) in its last window (metrics only)
     cap_w: AtomicUsize,       // pick() weight x256 from the caps (0 = rule off, neutral)
     cap_allow: AtomicU64,     // bytes the lane may take per 10 ms tick (0 = no cap)
@@ -1232,6 +1233,7 @@ impl Lane {
             cap_bw_kbit: AtomicU64::new(0),
             cap_loss_milli: AtomicU64::new(0),
             cap_grow_lim: AtomicBool::new(false),
+            rcvbuf: AtomicU64::new(0),
             cap_w: AtomicUsize::new(0),
             cap_allow: AtomicU64::new(0),
             cap_base: AtomicU64::new(0),
@@ -1475,6 +1477,7 @@ struct Session {
     gso_off: AtomicBool, // -udp-gso: set when the kernel refused a GSO send (the plain sendmmsg path takes over)
     max_rtt_us: AtomicU64, // largest live lane RTT (-rtt-auto)
     ub_cur: AtomicUsize, // kernel UDP buffer applied by -udpbuf-ms
+    rcvbuf_local: AtomicU64, // SO_RCVBUF of the local UDP socket as the kernel reports it (double the effective size; metrics only)
     fast_tx: AtomicU64,
     fast_rx: AtomicU64,
     rtx: mpsc::Sender<Msg>, // lane readers -> the reorder task (it owns the reorder buffer: no lock)
@@ -1496,6 +1499,7 @@ impl Drop for Session {
 impl Session {
     fn new(cfg: &Cfg, n: usize, udp: Arc<UdpSocket>, connected: bool) -> Arc<Session> {
         LIVE_SESSIONS.fetch_add(1, Relaxed);
+        let rcvbuf0 = rcvbuf_of(udp.as_raw_fd());
         let fpool: FramePool = Arc::new(Mutex::new(Vec::new()));
         let room = Arc::new(Notify::new());
         let (rtx, rrx) = mpsc::channel::<Msg>(8192);
@@ -1588,6 +1592,7 @@ impl Session {
             gso_off: AtomicBool::new(false),
             max_rtt_us: AtomicU64::new(0),
             ub_cur: AtomicUsize::new(0),
+            rcvbuf_local: AtomicU64::new(rcvbuf0),
             fast_tx: AtomicU64::new(0),
             fast_rx: AtomicU64::new(0),
             rtx,
@@ -2970,7 +2975,8 @@ impl Session {
                         .clamp(64 << 10, 16 << 20);
                     let cur = self.ub_cur.load(Relaxed);
                     if cur == 0 || (want as f64 - cur as f64).abs() > 0.25 * cur as f64 {
-                        set_udp_bufs(&self.udp, want);
+                        let got = set_udp_bufs(&self.udp, want);
+                        self.rcvbuf_local.store(got, Relaxed);
                         self.ub_cur.store(want, Relaxed);
                     }
                 }
@@ -4905,7 +4911,7 @@ async fn run_client(cfgs: Vec<Cfg>) {
 
 async fn run_client_session(cfg: Cfg) {
     let udp = UdpSocket::bind(&cfg.listen).await.expect("listen");
-    set_udp_bufs(&udp, cfg.udpbuf);
+    set_udp_bufs_checked(&udp, cfg.udpbuf, "-udpbuf");
     let udp = Arc::new(udp);
     let mut sid = [0u8; 8];
     getrandom::getrandom(&mut sid).unwrap();
@@ -5069,10 +5075,69 @@ async fn run_client_session(cfg: Cfg) {
     }
 }
 
-fn set_udp_bufs(u: &UdpSocket, n: usize) {
+/// set SO_RCVBUF and SO_SNDBUF to `n` and read SO_RCVBUF back: the kernel's reported value (Linux reports double the effective size and caps the
+/// request at net.core.rmem_max), 0 if it cannot be read
+fn set_udp_bufs(u: &UdpSocket, n: usize) -> u64 {
     let fd = u.as_raw_fd();
     setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, n as i32);
     setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, n as i32);
+    rcvbuf_of(fd)
+}
+
+/// SO_RCVBUF as the kernel reports it (double the effective size on Linux), 0 if it cannot be read
+fn rcvbuf_of(fd: i32) -> u64 {
+    let mut v: i32 = 0;
+    let mut len = 4u32;
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &mut v as *mut i32 as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if r != 0 {
+        0
+    } else {
+        v.max(0) as u64
+    }
+}
+
+static UDPBUF_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// the warning for a socket buffer the kernel granted short of the request: Linux reports double the effective size, so a full grant reads 2 x asked;
+/// None when the grant is full, or nothing was asked, or the value could not be read (0). `what` names the request ("-udpbuf", "the UDP lane socket").
+fn udpbuf_warning(
+    what: &str,
+    asked: usize,
+    reported: u64,
+    rmem_max: Option<u64>,
+) -> Option<String> {
+    if asked == 0 || reported == 0 || reported >= 2 * asked as u64 {
+        return None;
+    }
+    let max = rmem_max.map_or("unknown".to_string(), |m| m.to_string());
+    Some(format!(
+        "warning: {what} asked {asked} bytes, the kernel granted {reported} (net.core.rmem_max = {max}): raise net.core.rmem_max and net.core.wmem_max, see docs/handbook/limits.md"
+    ))
+}
+
+/// set the buffers as asked by -udpbuf (or a lane socket's request), and print the warning once per process if the kernel granted less
+fn set_udp_bufs_checked(u: &UdpSocket, n: usize, what: &str) -> u64 {
+    let got = set_udp_bufs(u, n);
+    if let Some(w) = udpbuf_warning(what, n, got, read_rmem_max()) {
+        if !UDPBUF_WARNED.swap(true, Relaxed) {
+            eprintln!("{w}");
+        }
+    }
+    got
+}
+
+fn read_rmem_max() -> Option<u64> {
+    std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
 }
 
 // ------------------------------------------------------------------ server
@@ -5287,7 +5352,7 @@ async fn run_server(cfg: Cfg) {
     }; // test hook: UDP lanes also on the -listen address
     if !listen_udp.is_empty() {
         let us = UdpSocket::bind(&listen_udp).await.expect("listen-udp");
-        set_udp_bufs(&us, cfg.udpbuf.max(8 << 20));
+        set_udp_bufs_checked(&us, cfg.udpbuf.max(8 << 20), "the UDP lane socket");
         tokio::spawn(ulane::serve(
             Arc::new(us),
             cfg.clone(),
@@ -5551,7 +5616,7 @@ async fn auth_session(
                 if udp.connect(fwd).await.is_err() {
                     return None;
                 }
-                set_udp_bufs(&udp, cfg.udpbuf);
+                set_udp_bufs_checked(&udp, cfg.udpbuf, "-udpbuf");
                 // relay mode: the site's own bucket and CoDel target
                 let mut cfg_s = cfg.clone();
                 if let Some(site) = table.sites.get(&key_id) {
@@ -5921,6 +5986,43 @@ async fn real_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_socket_buffer_grant_gives_one_clear_warning() {
+        // the kamod case: 4 MiB asked, rmem_max 212992, the kernel reports 2 x 212992
+        let w = udpbuf_warning("-udpbuf", 4 << 20, 425_984, Some(212_992)).expect("short grant");
+        assert_eq!(
+            w,
+            "warning: -udpbuf asked 4194304 bytes, the kernel granted 425984 (net.core.rmem_max = 212992): raise net.core.rmem_max and net.core.wmem_max, see docs/handbook/limits.md"
+        );
+        // a full grant reads 2 x asked (Linux doubles it): no warning; nor when nothing was asked or the value could not be read
+        assert_eq!(
+            udpbuf_warning("-udpbuf", 4 << 20, 8 << 20, Some(16 << 20)),
+            None
+        );
+        assert_eq!(udpbuf_warning("-udpbuf", 0, 4608, Some(212_992)), None);
+        assert_eq!(udpbuf_warning("-udpbuf", 4 << 20, 0, None), None);
+        // one byte short of the full grant warns; rmem_max unreadable says so
+        assert!(udpbuf_warning("the UDP lane socket", 1000, 1999, None)
+            .unwrap()
+            .contains("(net.core.rmem_max = unknown)"));
+    }
+
+    #[tokio::test]
+    async fn set_udp_bufs_reads_the_grant_back() {
+        let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 64 KiB fits under any stock rmem_max: the kernel reports double
+        assert_eq!(set_udp_bufs(&u, 64 << 10), 2 * (64 << 10));
+        // 1 GiB is capped at rmem_max (unless the host allows it): the read-back shows the cap and the warning condition holds
+        let max = read_rmem_max().unwrap_or(0);
+        if max > 0 && max < 1 << 30 {
+            let got = set_udp_bufs(&u, 1 << 30);
+            assert_eq!(got, 2 * max);
+            assert!(udpbuf_warning("-udpbuf", 1 << 30, got, Some(max)).is_some());
+        }
+        let got = set_udp_bufs(&u, 64 << 10);
+        assert_eq!(rcvbuf_of(u.as_raw_fd()), got);
+    }
 
     #[test]
     fn a_udp_lane_under_the_cap_gets_no_weight_penalty() {

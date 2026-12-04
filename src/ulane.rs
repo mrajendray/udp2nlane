@@ -1718,7 +1718,10 @@ pub async fn client_lane_once(
     .await?;
     sock.connect(addr).await?;
     let lport = sock.local_addr().map(|a| a.port() as u64).unwrap_or(0);
-    set_udp_bufs(&sock, cfg.udpbuf.max(4 << 20));
+    l.rcvbuf.store(
+        set_udp_bufs_checked(&sock, cfg.udpbuf.max(4 << 20), "the UDP lane socket"),
+        Relaxed,
+    );
     let mut buf = vec![0u8; 2048];
     // HELLO -> CHAL (retransmitted every second, 5 tries)
     let hello = hello_msg();
