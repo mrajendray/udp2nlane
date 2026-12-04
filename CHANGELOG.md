@@ -9,6 +9,27 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.1-clockcut (2026-12-05, prerelease)
+0.1.1-clockfix with fewer clock reads; the same rules, timeouts, rates and pacing; no wire change.
+- **Fewer clock reads per datagram, and far fewer when idle.**
+  - **What:** the reorder task's 2 ms tick runs only while a frame is held or a lane-end window is open. Idle, it waits for a
+    frame, a lane end (now signalled, so the window starts when the lane ends instead of at the next tick) or the close of the
+    1 s rate window. The datagrams of one receive batch and of one dispatcher wake share one clock reading, made stale by
+    anything that waited (and in the dispatcher every 16 datagrams): the intake stamp, the CoDel sojourn, the token bucket, the
+    lane's receive time, ack and RTT stamps, and the reorder hold times. The UDP lane writer reads the clock 2-3 times per batch
+    instead of about 10 (once more per frame its gather wait brings).
+  - **Why:** where the vDSO is missing, every clock read is a system call (0.1.1-clockfix). Where it works, the reads cost
+    little, but the idle tick still woke every session 500 times a second.
+  - **Effect** (loopback, UDP lanes, 4 lanes, 1200-byte datagrams, `clock_gettime` counted per process with an LD_PRELOAD
+    counter): idle, about 5,550 reads per second per side before and about 1,240 after (the rest is the lane cap loop and the
+    TCP_INFO poll). Per datagram at 10 kpps: client 14.5 -> 12.6, server 5.5 -> 3.5; at about 38 kpps: client 11.7 -> 8.2,
+    server 6.9 -> 5.1. Most of what remains is the async runtime's own reads per wake.
+  - **Small differences:** a time stamp can be early by the microseconds it takes to handle the rest of a batch; after an
+    idle spell the 1 s reorder rate window starts at the first frame (it only sizes the reorder buffer, which only grows).
+- **Checks:** fmt, clippy, unit tests (one new: the token bucket at an earlier reading refills nothing and keeps its clock), the
+  loopback integration test on all four transports. Not run through the full gates, which come with 0.1.2.
+- **Compatibility:** no wire change; interoperates with every 0.1.1 prerelease, 0.1.0 and 0.0.60.
+
 ## 0.1.1-clockfix (2026-12-05, prerelease)
 0.1.1-paceoff plus a glibc build for aarch64 hosts; no code change, no wire change.
 - **New release asset `udp2nlane-aarch64-gnu`** (aarch64-unknown-linux-gnu, dynamically linked against glibc 2.34 or newer).

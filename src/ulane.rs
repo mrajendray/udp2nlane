@@ -1222,7 +1222,7 @@ fn header(buf: &mut Vec<u8>, token: u64, pn: u32, flags: u8) {
 }
 
 /// a received data datagram: the ack block, then the frames. false = the session is gone
-pub async fn on_data(s: &Session, l: &Lane, u: &UState, d: &[u8]) -> bool {
+pub async fn on_data(s: &Session, l: &Lane, u: &UState, d: &[u8], clk: &mut crate::Clk) -> bool {
     if d.len() < DHDR + TAGL {
         return true;
     }
@@ -1232,7 +1232,7 @@ pub async fn on_data(s: &Session, l: &Lane, u: &UState, d: &[u8]) -> bool {
         crate::BAD_TAG.fetch_add(1, Relaxed); // forged or damaged: dropped before anything is parsed or any liveness / ack state is touched
         return true;
     }
-    let now = now_ns();
+    let now = clk.ns(); // one read per receive batch (made stale if a hand-over to the reorder task waited)
     u.last_rx_ns.store(now, Relaxed);
     let pn = u32::from_le_bytes(d[9..13].try_into().unwrap());
     if flags & 1 != 0 {
@@ -1241,7 +1241,7 @@ pub async fn on_data(s: &Session, l: &Lane, u: &UState, d: &[u8]) -> bool {
     let off = hl + TAGL;
     u.dg_rx.fetch_add(1, Relaxed);
     u.rx_note(pn, off < d.len() || flags & 2 != 0, now);
-    if off < d.len() && consume_frames(s, l, d, off, d.len()).await.is_none() {
+    if off < d.len() && consume_frames(s, l, d, off, d.len(), clk).await.is_none() {
         return false;
     }
     true
@@ -1585,15 +1585,15 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 }
             }
         }
-        let now = now_ns(); // after the pacer: the run's stamps and its ack delay start here
-                            // up to BATCH datagrams (with pacing: a run of at most N) from what is queued now (no waiting for more): each = header, (an ack in the first one), frames until the next does not fit
+        // after the pacer: the run's stamps and its ack delay start here (no pacer: nothing waited since `now` was read)
+        let now = if rate > 0.0 { now_ns() } else { now };
+        // up to BATCH datagrams (with pacing: a run of at most N) from what is queued now (no waiting for more): each = header, (an ack in the first one), frames until the next does not fit
         big.clear();
         sizes.clear();
         done.clear();
         dgs.clear();
         let mut ack_pending = u.ack_state(now).1; // taken only when it fits next to a frame (the 40-byte block does not fit next to a full-size WireGuard frame)
         let lim = pace_run_limit(pace_n, rate > 0.0, ack_pending, jumped);
-        let t_batch = Instant::now();
         if !gmax.is_zero() {
             // adaptive: aim at about 7 datagrams per batch; at a high rate the wait vanishes (7 / 150 kpps = 47 us), at a low one the cap applies
             // off above GATHER_OFF_PPS per lane: x86 at 26 kpps per lane the gain was 3 % of tool CPU (under the 5 % bar), at the router's ~10 kpps per lane 8 %
@@ -1603,6 +1603,13 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 gmax.min(Duration::from_nanos(7_000_000_000 / lane_pps))
             };
         }
+        // the gather wait's clock: read at the batch start and again after each frame the wait brought (only while gathering)
+        let t_batch = if gather.is_zero() {
+            last_batch
+        } else {
+            Instant::now()
+        };
+        let mut t_gather = t_batch;
         let mut next = Some(first);
         while sizes.len() < lim {
             let f0 = match next.take() {
@@ -1618,8 +1625,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                         f
                     } else if !gather.is_zero()
                         && sizes.len() < 8
-                        && last_batch.elapsed() < gather * 2 + Duration::from_micros(500)
-                        && t_batch.elapsed() < gather
+                        && t_gather.saturating_duration_since(last_batch)
+                            < gather * 2 + Duration::from_micros(500)
+                        && t_gather.saturating_duration_since(t_batch) < gather
                     {
                         // traffic is flowing but thin: wait a little (at most `gather` after the first frame) so the sendmmsg carries more than one datagram
                         let dl = tokio::time::Instant::from_std(t_batch + gather);
@@ -1630,7 +1638,10 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                             _ = tokio::time::sleep_until(dl) => None,
                         };
                         match got {
-                            Some(f) => f,
+                            Some(f) => {
+                                t_gather = Instant::now();
+                                f
+                            }
                             None => break,
                         }
                     } else {
@@ -1706,11 +1717,12 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
         if sizes.is_empty() {
             continue;
         }
-        last_batch = Instant::now();
+        last_batch = Instant::now(); // one read serves the gather clock and the rate estimate
         pps_n += done_n as u64;
-        if pps_t0.elapsed() >= Duration::from_millis(100) {
-            lane_pps = pps_n * 1_000_000_000 / (pps_t0.elapsed().as_nanos() as u64).max(1);
-            pps_t0 = Instant::now();
+        let pps_e = last_batch.saturating_duration_since(pps_t0);
+        if pps_e >= Duration::from_millis(100) {
+            lane_pps = pps_n * 1_000_000_000 / (pps_e.as_nanos() as u64).max(1);
+            pps_t0 = last_batch;
             pps_n = 0;
         }
         if u.eliciting_out.fetch_add(data_dgs as u32, Relaxed) == 0 {
@@ -1786,15 +1798,18 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             }
         }
         u.dg_tx.fetch_add(sizes.len() as u64, Relaxed);
-        pace.charge(now_ns(), big.len(), rate);
+        if rate > 0.0 {
+            pace.charge(now_ns(), big.len(), rate); // (without a rate the pacer ignores the time)
+        }
+        let t_sent = Instant::now(); // one read for the run gauge and the keepalive clock
         run_max = run_max.max(sizes.len());
         u.pace_run_max.fetch_max(sizes.len() as u32, Relaxed);
-        if run_t0.elapsed() >= Duration::from_secs(1) {
+        if t_sent.saturating_duration_since(run_t0) >= Duration::from_secs(1) {
             u.pace_run_max.store(run_max as u32, Relaxed);
             run_max = 0;
-            run_t0 = Instant::now();
+            run_t0 = t_sent;
         }
-        last_tx = Instant::now();
+        last_tx = t_sent;
         l.qlen.fetch_sub(count, Relaxed);
         l.tx_pk.fetch_add(count as u64, Relaxed);
         l.wr.fetch_add(1, Relaxed);
@@ -1817,13 +1832,14 @@ async fn client_reader(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, sock: Arc<
     loop {
         match read_batch(&sock, &mut rb).await {
             Ok(n) => {
+                let mut clk = crate::Clk::default();
                 for i in 0..n {
                     for d in rb.segs(i) {
                         if d.is_empty() {
                             continue;
                         }
                         if d[0] == T_DATA {
-                            if !on_data(&s, &l, &u, d).await {
+                            if !on_data(&s, &l, &u, d, &mut clk).await {
                                 return;
                             }
                         } else if d[0] == T_RESET
@@ -2107,12 +2123,16 @@ pub async fn serve(
             Ok(n) => n,
             Err(_) => continue,
         };
+        let mut clk = crate::Clk::default(); // one clock read for the batch's data datagrams
         for i in 0..cnt {
             let Some(from) = rb.addr(i) else { continue }; // step 2: IPv4 lanes only
             for buf in rb.segs(i) {
                 let n = buf.len();
                 if n == 0 {
                     continue;
+                }
+                if buf[0] != T_DATA {
+                    clk.stale(); // the control datagrams may wait (sends, accepts): the next data datagram reads the clock again
                 }
                 match buf[0] {
                     T_DATA if n >= DHDR => {
@@ -2127,7 +2147,8 @@ pub async fn serve(
                                 .map(|ul| (token, ul));
                         }
                         if let Some((_, ul)) = &cache {
-                            if ul.peer == from && !on_data(&ul.s, &ul.l, &ul.u, buf).await {
+                            if ul.peer == from && !on_data(&ul.s, &ul.l, &ul.u, buf, &mut clk).await
+                            {
                                 continue;
                             }
                         } else {
@@ -2145,6 +2166,7 @@ pub async fn serve(
                                 r[0] = T_RESET;
                                 r[1..].copy_from_slice(&token.to_le_bytes());
                                 let _ = sock.send_to(&r, from).await;
+                                clk.stale();
                             }
                         }
                     }

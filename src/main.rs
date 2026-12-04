@@ -1431,6 +1431,7 @@ struct Session {
     late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
     skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
     lane_end_n: AtomicU64, // lanes that ended (bumped in requeue when -lane-redial-wait is on): the reorder task extends the wait once per change
+    lane_end_wake: Notify, // wakes the reorder task when a lane ended while it has no tick running (nothing held)
     skip_sent: AtomicU64,  // sequence numbers announced to the peer
     retx_meta: Mutex<HashMap<u32, (i64, u8)>>, // UDP lane repair: session seq -> (first send time ns, attempts) of frames that were retransmitted
     room: Arc<Notify>,
@@ -1536,6 +1537,7 @@ impl Session {
             ],
             skip_applied: AtomicU64::new(0),
             lane_end_n: AtomicU64::new(0),
+            lane_end_wake: Notify::new(),
             skip_sent: AtomicU64::new(0),
             retx_meta: Mutex::new(HashMap::new()),
             room: room.clone(),
@@ -2681,12 +2683,17 @@ impl Session {
 
     /// reader side of the intake: fast-path datagrams go straight out; the rest wait in the queue (never blocks the reader)
     async fn intake(&self, p: &[u8], chan: u8) {
+        self.intake_clk(p, chan, &mut Clk::default()).await
+    }
+
+    /// `intake` for a receive batch: the datagrams of one batch share one clock read (`clk`, made stale by any wait)
+    async fn intake_clk(&self, p: &[u8], chan: u8, clk: &mut Clk) {
         self.wg_in.fetch_add(1, Relaxed);
         if self.cfg.intake.is_zero()
             || p.len() > MAX_DATAGRAM
             || (self.cfg.fast > 0 && p.len() <= self.cfg.fast)
         {
-            self.send_wait(p, chan).await;
+            self.send_wait_clk(p, chan, clk).await;
             return;
         }
         let cap = (16usize << 20).min(if self.rated() {
@@ -2702,7 +2709,7 @@ impl Session {
         v.extend_from_slice(p);
         let n = self.iq_bytes.fetch_add(p.len(), Relaxed) + p.len();
         self.iq_peak.fetch_max(n, Relaxed);
-        self.iq.lock().unwrap().push_back((now_ns(), v, chan));
+        self.iq.lock().unwrap().push_back((clk.ns(), v, chan));
         self.iq_wake.notify_one();
     }
 
@@ -2748,14 +2755,21 @@ impl Session {
     async fn dispatcher(self: Arc<Self>) {
         let target = self.cfg.intake.as_nanos() as i64;
         let mut cd = Codel::new(target);
+        let mut clk = Clk::default(); // read once per wake; again after a wait, and every 16 datagrams of a long run
+        let mut run = 0u32;
         loop {
             let head = self.iq.lock().unwrap().pop_front();
             let Some((arr, v, chan)) = head else {
                 self.iq_wake.notified().await;
+                clk.stale();
                 continue;
             };
             self.iq_bytes.fetch_sub(v.len(), Relaxed);
-            let now = now_ns();
+            run += 1;
+            if run.is_multiple_of(16) {
+                clk.stale();
+            }
+            let now = clk.ns().max(arr); // a reading shared by a run can predate a stamp the reader made since: never a negative sojourn
             if self.cfg.rtt_auto {
                 cd.interval = (100_000_000i64).max(5 * 1000 * self.max_rtt_us.load(Relaxed) as i64);
             }
@@ -2776,7 +2790,7 @@ impl Session {
             if cd.drop_head(now, sojourn, empty) {
                 self.iq_codel.fetch_add(1, Relaxed);
             } else {
-                self.send_wait(&v, chan).await;
+                self.send_wait_clk(&v, chan, &mut clk).await;
             }
             self.fpool.lock().unwrap().push(v);
         }
@@ -3038,6 +3052,7 @@ impl Session {
         l.alive.store(false, Relaxed); // first: nothing new is queued here from now on (run_lane sets it again for a new connection)
         if self.cfg.lane_redial_wait {
             self.lane_end_n.fetch_add(1, Relaxed);
+            self.lane_end_wake.notify_one();
         }
         let mut frames: Vec<Vec<u8>> = std::mem::take(&mut *l.pending.lock().unwrap());
         {
@@ -3168,24 +3183,31 @@ impl Session {
 
     /// like send(), but when every lane is full it WAITS for room instead of dropping: the pressure goes back into the kernel's
     /// UDP receive buffer, which is the only place packets are lost (and which is small, so the inner TCP sees it early)
+    #[cfg(test)]
     async fn send_wait(&self, p: &[u8], chan: u8) {
+        self.send_wait_clk(p, chan, &mut Clk::default()).await
+    }
+
+    /// `send_wait` with the caller's clock (`clk.stale()` after any wait here)
+    async fn send_wait_clk(&self, p: &[u8], chan: u8, clk: &mut Clk) {
         if p.len() > MAX_DATAGRAM {
             self.oversize.fetch_add(1, Relaxed);
             return;
         }
         if self.cfg.fast > 0 && p.len() <= self.cfg.fast {
             if self.rated() {
-                self.bucket_take(p.len() + HDR, true);
+                self.bucket_take_at(p.len() + HDR, true, clk.at());
             }
             self.send(p, chan);
             return;
         }
         if self.rated() {
-            let w = self.bucket_take(p.len() + HDR, false);
+            let w = self.bucket_take_at(p.len() + HDR, false, clk.at());
             if !w.is_zero() {
                 self.bucket_blocked_ns
                     .fetch_add(w.as_nanos() as u64, Relaxed);
                 sleep(w).await;
+                clk.stale();
             }
         }
         loop {
@@ -3196,6 +3218,7 @@ impl Session {
                 return;
             }
             notified.await;
+            clk.stale();
         }
     }
 
@@ -3203,10 +3226,16 @@ impl Session {
     /// now); the tokens are reserved, so several senders queue up fairly. Depth = 5 ms of the rate; waits under 1 ms are skipped
     /// (the debt is repaid by the next refill) because timers resolve at 1 ms. `exempt` (fast path) never waits but is counted.
     fn bucket_take(&self, cost: usize, exempt: bool) -> Duration {
+        self.bucket_take_at(cost, exempt, Instant::now())
+    }
+
+    /// `bucket_take` at a time the caller has read (`now` is never before the bucket's last refill: a later caller with an
+    /// earlier reading refills nothing)
+    fn bucket_take_at(&self, cost: usize, exempt: bool, now: Instant) -> Duration {
         let rate = self.rate_kbit.load(Relaxed) as f64 * 125.0; // bytes per second
         let depth = rate * 0.005;
         let mut g = self.bucket.lock().unwrap();
-        let now = Instant::now();
+        let now = now.max(g.1);
         g.0 = (g.0 + now.duration_since(g.1).as_secs_f64() * rate).min(depth);
         g.1 = now;
         g.0 -= cost as f64;
@@ -3589,44 +3618,93 @@ impl Session {
         let mut seen_ends = 0u64;
         let mut tick = tokio::time::interval(Duration::from_millis(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // the 2 ms tick runs only while a gap can expire (something is held) or a lane-end window is open; with nothing held it would
+        // only wake the task 500 times a second (each wake costs clock reads, which are system calls where the vDSO is not used).
+        // Idle, the task waits for a message, a lane end (lane_end_wake) or the close of the 1 s rate window.
+        let mut ticking = false;
+        let win = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(win);
+        let mut win_at: Option<Instant> = None; // the deadline `win` is set to
         loop {
+            let active = rb.held > 0 || rb.ext_until.is_some();
+            if active && !ticking {
+                tick.reset(); // the first tick 2 ms from now, as if the tick had been running
+            }
+            ticking = active;
+            let window_due =
+                (!active && self.cfg.hold == 0 && pk > 0).then(|| pk_t + Duration::from_secs(1));
+            if let Some(d) = window_due.filter(|_| window_due != win_at) {
+                win.as_mut().reset(tokio::time::Instant::from_std(d));
+                win_at = window_due;
+            }
             tokio::select! {
                 m = rx.recv() => {
                     let Some(m) = m else { return };
+                    let mut clk = Clk::default(); // one clock for the up to 64 messages of this wake
+                    if pk == 0 && !ticking && self.cfg.hold == 0 {
+                        pk_t = clk.at(); // the rate window starts with the first packet after an idle spell
+                    }
                     pk += 1;
-                    self.handle(&mut rb, &mut out, m);
+                    self.handle(&mut rb, &mut out, m, &mut clk);
                     for _ in 0..63 {
                         match rx.try_recv() {
-                            Ok(m2) => self.handle(&mut rb, &mut out, m2),
+                            Ok(m2) => self.handle(&mut rb, &mut out, m2, &mut clk),
                             Err(_) => break,
                         }
                     }
                     self.drain_out(&mut out, &mut rb.pool);
                 }
-                _ = tick.tick() => {
-                    if self.cfg.hold == 0 && pk_t.elapsed() >= Duration::from_secs(1) {
-                        // window = 0.5 s of packets at the measured rate (next power of two, 8192..65536); it only grows
-                        let pps = pk as f64 / pk_t.elapsed().as_secs_f64();
-                        grow_reorder(&mut rb, ((0.5 * pps) as usize).next_power_of_two().clamp(HOLD_SLOTS, 65536));
-                        pk = 0;
-                        pk_t = Instant::now();
-                    }
-                    let ends = self.lane_end_n.load(Relaxed);
-                    if ends != seen_ends {
-                        seen_ends = ends;
-                        rb.ext_until = Some(Instant::now() + Duration::from_nanos(self.wait_ns.load(Relaxed)) * 3);
-                    }
+                _ = tick.tick(), if ticking => {
+                    self.rate_window(&mut rb, &mut pk, &mut pk_t);
+                    self.lane_end_check(&mut rb, &mut seen_ends);
                     self.expire(&mut rb, &mut out);
                     self.drain_out(&mut out, &mut rb.pool);
+                }
+                _ = &mut win, if window_due.is_some() => {
+                    self.rate_window(&mut rb, &mut pk, &mut pk_t);
+                }
+                _ = self.lane_end_wake.notified(), if !ticking => {
+                    self.lane_end_check(&mut rb, &mut seen_ends);
                 }
             }
             self.held.store(rb.held, Relaxed);
         }
     }
 
+    /// the reorder window = 0.5 s of packets at the measured rate (next power of two, 8192..65536), measured over 1 s; it only grows
+    fn rate_window(&self, rb: &mut Reorder, pk: &mut u64, pk_t: &mut Instant) {
+        if self.cfg.hold != 0 {
+            return;
+        }
+        let now = Instant::now();
+        let e = now.saturating_duration_since(*pk_t);
+        if e >= Duration::from_secs(1) {
+            let pps = *pk as f64 / e.as_secs_f64();
+            grow_reorder(
+                rb,
+                ((0.5 * pps) as usize)
+                    .next_power_of_two()
+                    .clamp(HOLD_SLOTS, 65536),
+            );
+            *pk = 0;
+            *pk_t = now;
+        }
+    }
+
+    /// -lane-redial-wait: a lane ended since the last look: gaps that open within the next three waits wait twice as long
+    fn lane_end_check(&self, rb: &mut Reorder, seen_ends: &mut u64) {
+        let ends = self.lane_end_n.load(Relaxed);
+        if ends != *seen_ends {
+            *seen_ends = ends;
+            rb.ext_until =
+                Some(Instant::now() + Duration::from_nanos(self.wait_ns.load(Relaxed)) * 3);
+        }
+    }
+
     /// skip every gap whose wait has run out, in one pass (not one gap per tick)
     fn expire(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>) {
         let base = Duration::from_nanos(self.wait_ns.load(Relaxed));
+        let mut clk = Clk::default();
         loop {
             let mut wait = base;
             if let Some(u) = rb.ext_until {
@@ -3636,32 +3714,32 @@ impl Session {
                 if rb.oldest <= u {
                     wait = base * 2;
                 }
-                if Instant::now() > u + base * 2 {
+                if clk.at() > u + base * 2 {
                     rb.ext_until = None;
                 }
             }
-            if !(rb.held > 0 && rb.oldest.elapsed() > wait) {
+            if !(rb.held > 0 && clk.at().saturating_duration_since(rb.oldest) > wait) {
                 break;
             }
             let before = rb.next;
-            self.skip(rb, out);
+            self.skip(rb, out, &mut clk);
             if rb.next == before {
                 break; // no progress: nothing more to skip
             }
         }
     }
 
-    fn handle(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, m: Msg) {
+    fn handle(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, m: Msg, clk: &mut Clk) {
         match m {
-            Msg::Data(seq, p) => self.push_owned(rb, out, seq, p),
+            Msg::Data(seq, p) => self.push_owned_clk(rb, out, seq, p, clk),
             Msg::Skip(seq) => {
                 let d = seq.wrapping_sub(rb.next);
                 if d == 0 {
                     self.skipped.fetch_add(1, Relaxed);
                     self.skip_applied.fetch_add(1, Relaxed);
-                    note_skipped(rb, seq, 1);
+                    note_skipped(rb, seq, 1, clk.at());
                     rb.next = rb.next.wrapping_add(1);
-                    self.flush(rb, out);
+                    self.flush(rb, out, clk);
                 } else if d < 0x8000_0000
                     && (d as usize) < rb.slots.len()
                     && rb.slots[(seq as usize) & (rb.slots.len() - 1)].is_none()
@@ -3682,20 +3760,32 @@ impl Session {
                 rb.dead.clear();
                 rb.next = self.cfg.seq_start;
                 rb.started = false;
-                rb.oldest = Instant::now();
+                rb.oldest = clk.at();
             }
         }
     }
 
+    #[cfg(test)]
     fn push_owned(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, seq: u32, p: Vec<u8>) {
-        self.last_rx.store(now_ns(), Relaxed);
+        self.push_owned_clk(rb, out, seq, p, &mut Clk::default())
+    }
+
+    fn push_owned_clk(
+        &self,
+        rb: &mut Reorder,
+        out: &mut Vec<Vec<u8>>,
+        seq: u32,
+        p: Vec<u8>,
+        clk: &mut Clk,
+    ) {
+        self.last_rx.store(clk.ns(), Relaxed);
         rb.started = true; // a fresh session expects sequence 0; a session that resumes far ahead is resynchronised below
         loop {
             let d = seq.wrapping_sub(rb.next);
             if d == 0 {
                 self.emit(&mut rb.pool, out, p);
                 rb.next = rb.next.wrapping_add(1);
-                self.flush(rb, out);
+                self.flush(rb, out, clk);
                 return;
             } else if d >= 0x8000_0000 {
                 // arrived after its gap was skipped: still hand it over, WireGuard accepts reordering
@@ -3728,7 +3818,7 @@ impl Session {
                     return;
                 }
                 rb.held += 1;
-                rb.at[i] = Instant::now();
+                rb.at[i] = clk.at();
                 if rb.held == 1 {
                     rb.oldest = rb.at[i];
                 }
@@ -3741,7 +3831,7 @@ impl Session {
                 rb.next = seq;
             } else {
                 self.overflow_skips.fetch_add(1, Relaxed); // the 8192-slot window is full: a gap is skipped early
-                self.skip(rb, out);
+                self.skip(rb, out, clk);
             }
         }
     }
@@ -3756,8 +3846,8 @@ impl Session {
         self.hold_max_ns.fetch_max(d.as_nanos() as u64, Relaxed);
     }
 
-    fn flush(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>) {
-        let now = Instant::now();
+    fn flush(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, clk: &mut Clk) {
+        let now = clk.at();
         loop {
             let i = (rb.next as usize) & (rb.slots.len() - 1);
             match rb.slots[i].take() {
@@ -3771,7 +3861,7 @@ impl Session {
                     if !rb.dead.is_empty() && rb.dead.remove(&rb.next) {
                         self.skipped.fetch_add(1, Relaxed);
                         self.skip_applied.fetch_add(1, Relaxed);
-                        note_skipped(rb, rb.next, 1);
+                        note_skipped(rb, rb.next, 1, now);
                         rb.next = rb.next.wrapping_add(1);
                         continue;
                     }
@@ -3792,7 +3882,7 @@ impl Session {
     }
 
     /// give up waiting for the missing datagram(s) in front of the oldest held one
-    fn skip(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>) {
+    fn skip(&self, rb: &mut Reorder, out: &mut Vec<Vec<u8>>, clk: &mut Clk) {
         if rb.held == 0 {
             return;
         }
@@ -3800,12 +3890,12 @@ impl Session {
             let i = (rb.next.wrapping_add(d as u32) as usize) & (rb.slots.len() - 1);
             if rb.slots[i].is_some() {
                 self.skipped.fetch_add(d as u64, Relaxed);
-                note_skipped(rb, rb.next, d as u32);
+                note_skipped(rb, rb.next, d as u32, clk.at());
                 rb.next = rb.next.wrapping_add(d as u32);
                 break;
             }
         }
-        self.flush(rb, out);
+        self.flush(rb, out, clk);
     }
 }
 
@@ -3815,11 +3905,11 @@ fn new_reorder() -> Reorder {
 }
 
 /// remember a skipped sequence range (bounded) so a late arrival can be matched to it
-fn note_skipped(rb: &mut Reorder, start: u32, count: u32) {
+fn note_skipped(rb: &mut Reorder, start: u32, count: u32, at: Instant) {
     if rb.skipped_ranges.len() >= 1024 {
         rb.skipped_ranges.pop_front();
     }
-    rb.skipped_ranges.push_back((start, count, Instant::now()));
+    rb.skipped_ranges.push_back((start, count, at));
 }
 
 fn new_reorder_n(n: usize) -> Reorder {
@@ -4076,6 +4166,26 @@ fn now_ns() -> i64 {
         .unwrap_or(0)
 }
 
+/// the clock for a run of datagrams handled without waiting (one receive batch, one dispatcher wake): each clock is read once, on
+/// first use, instead of once per datagram. `stale()` after anything that waited, so a stamp never carries a wait.
+#[derive(Default)]
+struct Clk {
+    ns: Option<i64>,
+    at: Option<Instant>,
+}
+
+impl Clk {
+    fn ns(&mut self) -> i64 {
+        *self.ns.get_or_insert_with(now_ns)
+    }
+    fn at(&mut self) -> Instant {
+        *self.at.get_or_insert_with(Instant::now)
+    }
+    fn stale(&mut self) {
+        *self = Clk::default();
+    }
+}
+
 // ------------------------------------------------------------------ lane I/O
 /// lane reader: reads straight into one big buffer and parses the frames in place (no BufReader copy, no read_exact per header/payload).
 /// parse and deliver every complete frame in buf[start..end] (the one in-place loop shared by the stream reader and the UDP lane); returns the new start, or None if the session is gone
@@ -4085,6 +4195,7 @@ async fn consume_frames(
     buf: &[u8],
     mut start: usize,
     end: usize,
+    clk: &mut Clk,
 ) -> Option<usize> {
     loop {
         if end - start < HDR {
@@ -4103,10 +4214,13 @@ async fn consume_frames(
         if fast && chan == CHAN_SKIP {
             // control frame of the UDP lane repair: a list of sequence numbers (u32, big endian) the sender gave up on
             for c in buf[body..body + n].as_chunks::<4>().0 {
-                if s.rtx
-                    .send(Msg::Skip(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
-                    .await
-                    .is_err()
+                if rtx_send(
+                    s,
+                    Msg::Skip(u32::from_be_bytes([c[0], c[1], c[2], c[3]])),
+                    clk,
+                )
+                .await
+                .is_err()
                 {
                     return None;
                 }
@@ -4116,7 +4230,7 @@ async fn consume_frames(
         }
         if fast {
             s.fast_rx.fetch_add(1, Relaxed);
-            s.last_rx.store(now_ns(), Relaxed);
+            s.last_rx.store(clk.ns(), Relaxed);
             if chan == 0 {
                 s.deliver(&buf[body..body + n]); // no sequence number: bypasses the reorder buffer
             } else {
@@ -4134,12 +4248,25 @@ async fn consume_frames(
             p.extend_from_slice(&buf[body..body + n]);
             p.push(chan); // the channel rides along as the last byte through the reorder buffer
             start += hl + n;
-            if s.rtx.send(Msg::Data(seq, p)).await.is_err() {
+            if rtx_send(s, Msg::Data(seq, p), clk).await.is_err() {
                 return None;
             }
         }
     }
     Some(start)
+}
+
+/// hand a frame to the reorder task; a full channel waits, and then the caller's clock is stale
+async fn rtx_send(s: &Session, m: Msg, clk: &mut Clk) -> Result<(), ()> {
+    match s.rtx.try_send(m) {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        Err(mpsc::error::TrySendError::Full(m)) => {
+            let r = s.rtx.send(m).await.map_err(|_| ());
+            clk.stale();
+            r
+        }
+    }
 }
 
 async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
@@ -4149,7 +4276,7 @@ async fn reader<R: AsyncRead + Unpin>(mut r: R, s: Arc<Session>, l: Arc<Lane>) {
     let (mut start, mut end) = (0usize, 0usize);
     loop {
         // every complete frame in the buffer
-        match consume_frames(&s, &l, &buf, start, end).await {
+        match consume_frames(&s, &l, &buf, start, end, &mut Clk::default()).await {
             Some(x) => start = x,
             None => return,
         }
@@ -5059,8 +5186,9 @@ async fn run_client_session(cfg: Cfg) {
                     *p = Some(a);
                 }
             }
+            let mut clk = Clk::default();
             for i in 0..n {
-                s.intake(rb.packet(i), 0).await;
+                s.intake_clk(rb.packet(i), 0, &mut clk).await;
             }
         }
     }
@@ -5671,8 +5799,9 @@ async fn auth_session(
                     if s2.cfg.batch > 1 {
                         let mut rb = RecvBatch::new(s2.cfg.batch);
                         while let Ok(n) = read_batch(&s2.udp, &mut rb).await {
+                            let mut clk = Clk::default();
                             for i in 0..n {
-                                s2.intake(rb.packet(i), 0).await;
+                                s2.intake_clk(rb.packet(i), 0, &mut clk).await;
                             }
                         }
                     } else {
@@ -6361,15 +6490,15 @@ mod tests {
             s.push_owned(&mut rb, &mut out, seq, v); // gaps at 0, 2, 5
         }
         assert_eq!((rb.next, rb.held), (0, 4));
-        s.handle(&mut rb, &mut out, Msg::Skip(2)); // a gap ahead: remembered, nothing moves
+        s.handle(&mut rb, &mut out, Msg::Skip(2), &mut Clk::default()); // a gap ahead: remembered, nothing moves
         assert_eq!((rb.next, rb.held, rb.dead.len()), (0, 4, 1));
-        s.handle(&mut rb, &mut out, Msg::Skip(0)); // the head gap: 0 skipped, 1 delivered, 2 skipped (dead), 3 and 4 delivered, stops at 5
+        s.handle(&mut rb, &mut out, Msg::Skip(0), &mut Clk::default()); // the head gap: 0 skipped, 1 delivered, 2 skipped (dead), 3 and 4 delivered, stops at 5
         assert_eq!((rb.next, rb.held, rb.dead.len()), (5, 1, 0));
         assert_eq!(s.skipped.load(Relaxed), 2);
         assert_eq!(s.skip_applied.load(Relaxed), 2);
-        s.handle(&mut rb, &mut out, Msg::Skip(5));
+        s.handle(&mut rb, &mut out, Msg::Skip(5), &mut Clk::default());
         assert_eq!((rb.next, rb.held), (7, 0));
-        s.handle(&mut rb, &mut out, Msg::Skip(3)); // already past: ignored
+        s.handle(&mut rb, &mut out, Msg::Skip(3), &mut Clk::default()); // already past: ignored
         assert_eq!(s.skipped.load(Relaxed), 3);
         s.drain_out(&mut out, &mut rb.pool);
         let mut buf = [0u8; 64];
@@ -6434,6 +6563,33 @@ mod tests {
         assert_eq!(s.lanes[0].qlen.load(Relaxed), 0);
         s.send_wait(&vec![0u8; MAX_DATAGRAM], 0).await;
         assert_eq!(s.lanes[0].qlen.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn the_bucket_at_an_earlier_reading_refills_nothing_and_keeps_its_clock() {
+        // a batch shares one clock reading: a datagram taken at a reading older than the bucket's last refill must not move the clock back
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.connect("127.0.0.1:9").await.unwrap();
+        let mut c = cfg();
+        c.rate = 8; // 1,000,000 bytes per second, depth 5,000 bytes
+        let s = Session::new(&c, 1, Arc::new(tx), true);
+        let t1 = s.bucket.lock().unwrap().1 + Duration::from_millis(50); // full again
+        assert!(s.bucket_take_at(4000, false, t1).is_zero());
+        let before = *s.bucket.lock().unwrap();
+        let w = s.bucket_take_at(4000, false, t1 - Duration::from_millis(3));
+        assert_eq!(
+            w.as_micros(),
+            3000,
+            "1,000 - 4,000 = -3,000 bytes: 3 ms at the rate, nothing refilled"
+        );
+        let after = *s.bucket.lock().unwrap();
+        assert_eq!(after.1, before.1, "the clock stays at the later reading");
+        assert!(
+            (after.0 - (before.0 - 4000.0)).abs() < 1e-6,
+            "no refill from an earlier reading: {} -> {}",
+            before.0,
+            after.0
+        );
     }
 
     #[tokio::test]
