@@ -16,7 +16,7 @@ share; it is a limiter only (on a line with a loss floor it keeps cutting), so s
 ## Lane choice
 
 Each frame goes to the live lane with the lowest score = queued frames + `-lane-weight` x (the lane's retransmitted share over
-3 s relative to the median, capped at 20). Resting, dead and parked lanes are skipped. Since 0.1.2 a UDP lane gets no such
+3 s relative to the median, capped at 20). Resting, dead and parked lanes are skipped. Since 0.1.1-weightfix a UDP lane gets no such
 penalty while the lane cap is on (every live lane UDP): the cap already reacts to that lane's loss and delay, and the penalty on top
 kept such a lane starved for up to 18 s after a burst of retransmits (lab job 276). TCP and WebSocket lanes keep it.
 

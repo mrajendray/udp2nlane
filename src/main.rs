@@ -1272,7 +1272,7 @@ fn capx() -> u32 {
         .unwrap_or(464)
 }
 
-/// -lane-weight, 0.1.2: a UDP lane gets no penalty while the session's lane cap is on (every live lane UDP, the cap rule running). The cap already reacts to
+/// -lane-weight, 0.1.1-weightfix: a UDP lane gets no penalty while the session's lane cap is on (every live lane UDP, the cap rule running). The cap already reacts to
 /// that lane's loss and delay and the repair resends its loss; the penalty on top starved such lanes for up to 18 s after a retransmit burst (lab job 276:
 /// starved lane-seconds 35-59 % with it, 0-0.3 % without, ping p95 185-194 against 120-155 ms). TCP and WebSocket lanes, and UDP lanes in a session without
 /// the cap (mixed transports, -lane-cap 0), keep the rule. `keep_udp` is lab bit 32768 (the 0.1.1 behaviour).
@@ -1642,7 +1642,7 @@ impl Session {
     /// -lane-weight: once per second, each lane's retransmitted share over the last 3 s against the median of the others;
     /// a lane that is worse than its peers gets a penalty (in queued frames) in pick(), so traffic leaves it before a re-dial fires
     ///
-    /// 0.1.2: a UDP lane is exempt while the session's lane cap is on (see `weight_exempt`); lab bit 32768 of U2N_CAPX keeps the rule for them.
+    /// 0.1.1-weightfix: a UDP lane is exempt while the session's lane cap is on (see `weight_exempt`); lab bit 32768 of U2N_CAPX keeps the rule for them.
     async fn weight_loop(self: Arc<Self>) {
         let n = self.lanes.len();
         let mut hist: Vec<VecDeque<(u64, u64)>> = vec![VecDeque::new(); n];
