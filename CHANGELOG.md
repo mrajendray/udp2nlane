@@ -9,6 +9,23 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.2-rc (2026-12-05, release candidate, not released)
+0.1.1 plus the 0.1.1 prereleases (weightfix, 3fix, burstfix, paceoff, clockfix, clockcut, monoclock), described one by one
+below. No wire change. Not in it: the lane cap ceiling without `-rate-total` (3fix's third fix) and the cap trap change; both
+stay in the backlog. The release gates run on the owner's word.
+- **Scheduler:** UDP lanes under the lane cap are exempt from the `-lane-weight` penalty (0.1.1-weightfix).
+- **UDP lanes:** packet numbers are ordered as serial numbers across the u32 wrap (0.1.1-3fix); writer pacing
+  (`-lane-pace 1`, runs of at most 8 at 1.25 x the lane cap) is available and off by default (0.1.1-burstfix, 0.1.1-paceoff).
+- **Sockets:** `-udpbuf` is read back, with one warning when the kernel granted less, and the gauge
+  `udp2nlane_socket_rcvbuf_bytes` (0.1.1-3fix).
+- **Clock:** fewer clock reads per datagram and about a quarter of the idle wakeups (0.1.1-clockcut); the lane clock is
+  monotonic, so a wall-clock step no longer moves RTT samples or death timers (0.1.1-monoclock).
+- **Builds:** a third release binary, `udp2nlane-aarch64-gnu`, for aarch64 hosts with glibc, where the static musl build reads
+  the clock by syscall (0.1.1-clockfix).
+- **Checks so far:** fmt, clippy (x86_64 and aarch64-musl), 66 unit tests, the loopback integration test on all four
+  transports. The full lab gates are pending.
+- **Compatibility:** no wire change; interoperates with every 0.1.1 prerelease, 0.1.1, 0.1.0 and 0.0.60.
+
 ## 0.1.1-monoclock (2026-12-05, prerelease)
 0.1.1-clockcut with a monotonic lane clock; no wire change.
 - **The lane clock no longer follows the wall clock.**
