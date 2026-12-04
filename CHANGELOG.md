@@ -9,6 +9,19 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.1-clockfix (2026-12-05, prerelease)
+0.1.1-paceoff plus a glibc build for aarch64 hosts; no code change, no wire change.
+- **New release asset `udp2nlane-aarch64-gnu`** (aarch64-unknown-linux-gnu, dynamically linked against glibc 2.34 or newer).
+  - **What:** a third binary next to `udp2nlane-x86_64` and the static musl `udp2nlane-aarch64`. Use it on aarch64 hosts with
+    glibc (Raspberry Pi OS, Ubuntu); routers keep the static musl build. See [router build](docs/howto/router-build.md).
+  - **Why:** on a Raspberry Pi 4 under Ubuntu (kernel 7.0.0-1024-raspi) the musl build made about 48,600 `clock_gettime`
+    system calls per second during a 143 Mbit upload (92 % of its system calls, about 6,000 per second idle), and the kernel
+    entry and exit cost much there (software PAN). That kernel's vDSO has only a GNU hash table; musl's vDSO lookup needs
+    DT_HASH and falls back to the syscall, glibc reads either. The OpenWrt 6.12 router vDSO has both, so musl gets the vDSO there.
+- **Checks:** fmt, clippy, unit tests; the gnu binary's `file` and the glibc symbol versions it needs (highest GLIBC_2.34).
+  Not run through the full gates, which come with 0.1.2.
+- **Compatibility:** no wire change; interoperates with every 0.1.1 prerelease, 0.1.0 and 0.0.60.
+
 ## 0.1.1-paceoff (2026-12-04, prerelease)
 0.1.1-burstfix with the writer pacing off by default; no wire change.
 - **Writer pacing is opt-in: `-lane-pace 0|1`, default 0.**

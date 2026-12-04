@@ -16,6 +16,25 @@ file target/aarch64-unknown-linux-musl/release/udp2nlane   # statically linked
 
 Copy it to the router (`scp`, then `chmod +x`) and check `udp2nlane --version` there; the version must match the server's.
 
+## aarch64 hosts with glibc (Raspberry Pi OS, Ubuntu): use the -gnu build
+
+On a Raspberry Pi 4 under Ubuntu (kernel 7.0.0-1024-raspi) the musl build made every clock read a system call (about 48,600 per
+second during a 143 Mbit upload, 92 % of its system calls; about 6,000 per second idle). That kernel's vDSO carries only a
+GNU hash table, and musl's vDSO lookup needs the older DT_HASH table, so musl falls back to the syscall; glibc reads either. On
+such hosts use the release asset `udp2nlane-aarch64-gnu` (dynamically linked against glibc, needs glibc 2.34 or newer), or
+build it:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+To check a host: `readelf -d` on its vDSO (`[vdso]` in `/proc/self/maps`) shows `HASH` or only `GNU_HASH`. OpenWrt 6.12 on the
+MT7981B has both, so the static musl build gets the vDSO there and stays the router build.
+
 ## Settings for a router
 
 ```sh

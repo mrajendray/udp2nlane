@@ -54,6 +54,8 @@ Where each number comes from: [docs/why.md](docs/why.md).
 ```sh
 # 1. build it (Linux, Rust) and put it on the PATH, on both machines
 cargo build --release && sudo install -m 755 target/release/udp2nlane /usr/local/bin/
+#    (or take a release asset: udp2nlane-x86_64; udp2nlane-aarch64, static musl, for routers; udp2nlane-aarch64-gnu for
+#    aarch64 hosts with glibc such as Raspberry Pi OS or Ubuntu, where the musl build reads the clock by syscall)
 #    make a key pair on each side; pubkey prints the public half that the other side needs
 udp2nlane genkey > server.key ; udp2nlane pubkey < server.key     # (client.key on the client)
 

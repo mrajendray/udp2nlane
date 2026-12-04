@@ -68,3 +68,28 @@ jobs:
         with:
           name: udp2nlane-aarch64-linux-musl
           path: target/aarch64-unknown-linux-musl/release/udp2nlane
+
+  cross-aarch64-gnu:
+    name: aarch64 glibc build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu
+      - run: file target/aarch64-unknown-linux-gnu/release/udp2nlane
+      - run: aarch64-linux-gnu-objdump -T target/aarch64-unknown-linux-gnu/release/udp2nlane | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: udp2nlane-aarch64-linux-gnu
+          path: target/aarch64-unknown-linux-gnu/release/udp2nlane
