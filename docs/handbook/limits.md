@@ -1,6 +1,6 @@
 # Limits
 
-Known limits at 0.1.0. "Open" means there is no fix yet.
+Known limits at 0.1.0, updated for 0.1.1-3fix. "Open" means there is no fix yet. Items fixed since 0.1.0 are listed at the end.
 
 - **No flow fairness.** The traffic is encrypted, so the tool cannot tell flows apart. Shape inside WireGuard (CAKE or fq_codel
   on the WireGuard interface) if you need fairness.
@@ -52,13 +52,18 @@ Known limits at 0.1.0. "Open" means there is no fix yet.
   on the same line reached 217 Mbit on one stream and hit the floor for only 2 s, so the trigger is likely the two-core router's
   receive path. TCP lanes avoid the trap (264 Mbit on that line) but cost the router CPU and latency (loaded p50 +34 ms over the
   idle tunnel ping). Open, after 0.1, together with the delay cut.
-- **`-udpbuf` is clamped by the kernel.** The socket buffer the tool asks for (4 MiB) is capped at
-  `net.core.rmem_max` / `net.core.wmem_max`; on a stock Ubuntu host (212992) the socket gets about 416 KB and drops datagrams
-  under load (`UdpRcvbufErrors`, the `d` field of `ss -ulm`). Raise both, for example
-  `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` (persist in `/etc/sysctl.d/`). Since 0.1.2 the tool reads
-  the buffer back and prints one warning at start (`warning: -udpbuf asked N bytes, the kernel granted M ...`, M as the kernel
-  reports it, double the effective size), and the gauge `udp2nlane_socket_rcvbuf_bytes` shows the grant.
 - **Not yet in long production use.**
+
+Fixed since 0.1.0:
+- **`-udpbuf` clamped by the kernel without a warning (fixed in 0.1.1-3fix: now a warning).** The socket buffer the tool asks for
+  (4 MiB) is capped at `net.core.rmem_max` / `net.core.wmem_max`; on a stock Ubuntu host (212992) the socket gets about 416 KB
+  and drops datagrams under load (`UdpRcvbufErrors`, the `d` field of `ss -ulm`). Since 0.1.1-3fix the tool reads the buffer back
+  and prints one warning at start (`warning: -udpbuf asked N bytes, the kernel granted M ...`, M as the kernel reports it,
+  double the effective size), and the gauge `udp2nlane_socket_rcvbuf_bytes` shows the grant. The clamp itself is the host's:
+  raise both, for example `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` (persist in `/etc/sysctl.d/`).
+- **Packet-number wrap on a UDP lane (fixed in 0.1.1-3fix).** After 2^32 datagrams on one lane connection (about 5.5 days at 9
+  thousand a second) every ack was ignored and the lane re-dialled by the no-ack rule, a hiccup of about 2 s.
+- **Idle UDP lane declared dead on its first send (fixed in 0.1.1).**
 
 ## The latency bar
 

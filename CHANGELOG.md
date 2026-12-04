@@ -9,6 +9,28 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.1-3fix (2026-12-04, prerelease)
+0.1.1-weightfix plus two small fixes; no wire change.
+- **Packet-number wrap on UDP lanes.**
+  - **What:** packet numbers are ordered as serial numbers (RFC 1982) where the receiver records them and where the sender
+    reads an ack, and the range of the acked/lost counters is a wrapping distance. Unchanged away from the wrap.
+  - **Why:** after 2^32 datagrams on one lane connection (about 5.5 days at 9 thousand a second) every ack read as older than
+    the last one and was ignored, so the lane died by the 2 s no-ack rule and re-dialled.
+  - **Test:** the order and the counter range across the wrap, the receiver across the wrap, and an ack through the real path
+    across the wrap (it fails on 0.1.1).
+- **`-udpbuf` read-back and warning.**
+  - **What:** after setting a UDP socket's buffers the tool reads SO_RCVBUF back and, if the kernel granted less than asked,
+    prints one warning per process (`warning: -udpbuf asked N bytes, the kernel granted M (net.core.rmem_max = X): raise
+    net.core.rmem_max and net.core.wmem_max, see docs/handbook/limits.md`). New gauge `udp2nlane_socket_rcvbuf_bytes`
+    (`socket="local"` per session, `socket="lane"` per client UDP lane): the grant as the kernel reports it.
+  - **Why:** the kernel caps the buffers at `net.core.rmem_max` / `wmem_max` without a word; on a live site `-udpbuf` asked
+    4 MiB, got 416 KB, and 9,418 datagrams were dropped before anyone noticed.
+  - **Test:** the warning condition and text as a pure function (that case, a full grant, nothing asked, unreadable), and the
+    read-back on a local socket.
+- **Checks:** unit tests; the faults gate passed on 1874eb4, which contains both fixes; not run through the full gates, which
+  come with 0.1.2.
+- **Compatibility:** no wire change; 0.1.1-3fix, 0.1.1-weightfix, 0.1.1, 0.1.0 and 0.0.60 interoperate.
+
 ## 0.1.1-weightfix (2026-12-04, prerelease)
 One scheduler change for the UDP lanes; no wire change.
 - **What:** UDP lanes under the lane cap are exempt from the `-lane-weight` penalty. TCP and WebSocket lanes, and UDP lanes in
@@ -66,10 +88,10 @@ and the documents changed (`git diff v0.0.60 v0.1.0 -- src` shows one added unit
 - **New known limits** (`docs/handbook/limits.md`): the router latency on this code, the UDP lane cap trap, the silent
   `-udpbuf` clamp.
 - **Versions from here:** a minor version (0.2.0) marks a wire-format change, a patch version (0.1.1) does not.
-- **Open after 0.1:** the UDP lane cap trap and the router delay excess (the delay cut, the growth clamp and the level-up to the session mean, `.agent/release/standing-queue-cap-delay-cut.md`), a read-back and warning for a clamped `-udpbuf`, cap observability counters, the goodput under wandering delay (the held-cut state) and the two states under cross traffic (a cap that
+- **Open after 0.1:** the UDP lane cap trap and the router delay excess (the delay cut, the growth clamp and the level-up to the session mean, `.agent/release/standing-queue-cap-delay-cut.md`), cap observability counters, the goodput under wandering delay (the held-cut state) and the two states under cross traffic (a cap that
   follows the line), needless re-dials (judge the lane by the direction that carries the data), `-lane-reorder-adapt` (its real
   test is the 5G router), the in-kernel data path for small routers, the bimodal single flow at 130 Mbit, a UDP-police
-  detector, FEC behind a flag, per-listener `-behind-proxy`, a once-printed warning when the bad-tag count rises steadily on a lane (a peer on another version), and a wrapping compare for the lane's largest acknowledged packet number (acks are ignored after the counter wraps at 2^32 datagrams, about 5.5 days at 9 thousand per second, until the dead-lane rule re-dials).
+  detector, FEC behind a flag, per-listener `-behind-proxy`, and a once-printed warning when the bad-tag count rises steadily on a lane (a peer on another version).
 
 ## 0.0.60 (2026-11-11)
 Both ends must be this build: the UDP lane's wire format changed (ack block 136 bytes, wire version 1).
