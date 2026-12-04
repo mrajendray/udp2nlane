@@ -20,6 +20,7 @@ It is not a user setting and is not in the handbook. The default when the variab
 | 4096 | no loss-only | disables the loss-only mode of bit 128 (keeps the restore) | no | the guard bisect of 0.0.56 |
 | 8192 | no restore | disables the restore of bit 128 (keeps the loss-only mode) | no | the guard bisect of 0.0.56 (UDPLANE 23a) |
 | 32768 | weight on UDP lanes | the 0.1.1 rule: the `-lane-weight` penalty applies to UDP lanes under the lane cap too (0.1.1-weightfix exempts them) | no | for the A/B of the 0.1.2 gate (lab jobs 276, 278, 279); delete after that gate |
+| 131072 | unpaced writer | the 0.1.1 UDP lane writer: batches of up to 32 datagrams back to back (one GSO skb at line rate), no pacer; the paced writer sends runs of at most `U2N_PACE` (8) at 1.25 x the lane cap (`.agent/release/udp-pacing.md`) | no | for the A/B of the pacing change; delete after its gate |
 
 Removed: bit 32 (pure proportional split of the cut over the lanes) is gone in 0.0.57. It starved the lane that was cut first,
 whose delivered rate shrinks with its cap, so it never recovered (lanes at 10-20 Mbit against 200-400 Mbit in a 180 s run).

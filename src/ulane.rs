@@ -282,7 +282,11 @@ pub struct UState {
     tx_dir: u8, // 0 = client -> server, 1 = server -> client: the direction is part of every tag (no reflection)
     pub inflight_n: AtomicU32, // datagrams in the store (gauge)
     pub inflight_evicted: AtomicU64, // datagrams pushed out of a full store (never judged)
-    pub retx_frames: AtomicU64, // frames retransmitted after a loss judgement
+    pub pace_waits: AtomicU64, // writer pacing: runs that waited for the pacer
+    pub pace_wait_ns: AtomicU64, // writer pacing: time spent waiting (ns)
+    pub pace_coarse: AtomicU64, // writer pacing: waits taken on tokio's 1 ms timer because no timerfd could be made
+    pub pace_run_max: AtomicU32, // the longest run (datagrams in one send) in the last second (gauge)
+    pub retx_frames: AtomicU64,  // frames retransmitted after a loss judgement
     pub retx_bytes: AtomicU64,
     pub retx_aged: AtomicU64, // lost frames not retransmitted: older than wait_ns / 2
     pub retx_giveup: AtomicU64, // lost frames not retransmitted: two attempts used
@@ -425,6 +429,9 @@ impl UState {
             (&self.acked, &p.acked),
             (&self.lost, &p.lost),
             (&self.inflight_evicted, &p.inflight_evicted),
+            (&self.pace_waits, &p.pace_waits),
+            (&self.pace_wait_ns, &p.pace_wait_ns),
+            (&self.pace_coarse, &p.pace_coarse),
             (&self.retx_frames, &p.retx_frames),
             (&self.retx_bytes, &p.retx_bytes),
             (&self.retx_aged, &p.retx_aged),
@@ -554,6 +561,10 @@ impl UState {
             tx_dir: 0,
             inflight_n: AtomicU32::new(0),
             inflight_evicted: AtomicU64::new(0),
+            pace_waits: AtomicU64::new(0),
+            pace_wait_ns: AtomicU64::new(0),
+            pace_coarse: AtomicU64::new(0),
+            pace_run_max: AtomicU32::new(0),
         }
     }
 
@@ -1237,6 +1248,158 @@ pub async fn on_data(s: &Session, l: &Lane, u: &UState, d: &[u8]) -> bool {
 }
 
 /// frames of the lane queues into datagrams (and acks, keepalives); returns when the lane is dead
+/// writer pacing (0.1.2 dev, `.agent/release/udp-pacing.md`): the lane writer sends runs of at most N datagrams (U2N_PACE, default 8) spaced at
+/// PACE_GAIN x the lane cap, instead of draining its queue in back-to-back trains of 32 (one GSO skb at line rate). Waits below PACE_SLACK_NS are not
+/// taken (the debt carries to the next run).
+const PACE_GAIN: f64 = 1.25;
+const PACE_SLACK_NS: i64 = 50_000;
+
+/// a debt-form token bucket: `next_ns` is when the next run may start. An idle pacer does not save up, so at most one run leaves at once.
+#[derive(Default, Clone, Copy)]
+struct Pace {
+    next_ns: i64,
+}
+
+impl Pace {
+    /// ns a run must wait at `now` (0 = go). Urgent runs (a fast-path frame, an ack, a keepalive) never wait; they are charged all the same.
+    fn wait_ns(&self, now: i64, urgent: bool) -> i64 {
+        let w = self.next_ns - now;
+        if urgent || w <= PACE_SLACK_NS {
+            0
+        } else {
+            w
+        }
+    }
+
+    /// a run of `bytes` left at `now`: the next may start bytes / rate after this one's start (rate in bytes per second; 0 = no pacing)
+    fn charge(&mut self, now: i64, bytes: usize, rate: f64) {
+        if rate <= 0.0 {
+            return;
+        }
+        let start = self.next_ns.max(now);
+        self.next_ns = start + (bytes as f64 * 1e9 / rate) as i64;
+    }
+}
+
+/// the pacing rate (bytes per second) of a lane: PACE_GAIN x its cap while the cap rule runs, else 0 (no pacing: no rate to pace at). The cap can sit
+/// above the lane's real share (at the ceiling); that is accepted: what the pacer must do is cut the trains into spaced runs. The session bucket
+/// (-rate-total) still bounds the aggregate, and the cap's allowance still bounds what the lane takes.
+fn pace_rate(cap_kbit: u64, cap_on: bool) -> f64 {
+    if !cap_on || cap_kbit == 0 {
+        0.0
+    } else {
+        cap_kbit as f64 * 125.0 * PACE_GAIN
+    }
+}
+
+/// datagrams one send may carry: BATCH without pacing; with it N, one fewer when an ack may need a datagram of its own at the end, and one for an
+/// urgent run that jumps the pacer (a fast-path frame)
+fn pace_run_limit(n: usize, pacing: bool, ack_pending: bool, urgent_jump: bool) -> usize {
+    if !pacing {
+        BATCH
+    } else if urgent_jump {
+        1
+    } else {
+        n.saturating_sub(ack_pending as usize).clamp(1, BATCH)
+    }
+}
+
+/// U2N_PACE (lab only): the run length N, 1-32, default 8
+fn pace_n() -> usize {
+    std::env::var("U2N_PACE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, BATCH)
+}
+
+/// a frame of the fast path (small datagrams: pings, TCP acks inside the tunnel)
+fn is_fast(f: &[u8]) -> bool {
+    f.len() >= 2 && u16::from_be_bytes([f[0], f[1]]) & FLAG_FAST != 0
+}
+
+/// a sub-millisecond sleep: a timerfd (hrtimer, CLOCK_MONOTONIC) woken through tokio's reactor; tokio's own timer rounds up to 1 ms
+struct HrTimer {
+    fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+}
+
+impl HrTimer {
+    fn new() -> Option<HrTimer> {
+        use std::os::fd::FromRawFd;
+        let fd = unsafe {
+            libc::timerfd_create(
+                libc::CLOCK_MONOTONIC,
+                libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        // SAFETY: the timerfd is owned by this AsyncFd alone and lives as long as it (OwnedFd closes it on drop, after the deregistration)
+        unsafe { tokio::io::unix::AsyncFd::register_with_interest(owned, Interest::READABLE) }
+            .ok()
+            .map(|fd| HrTimer { fd })
+    }
+
+    async fn sleep_ns(&self, ns: i64) {
+        let raw = self.fd.as_raw_fd();
+        let ns = ns.max(1);
+        let spec = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: (ns / 1_000_000_000) as libc::time_t,
+                tv_nsec: (ns % 1_000_000_000) as libc::c_long,
+            },
+        };
+        // re-arming resets the expiry count, so a timer left armed by a cancelled sleep cannot end this one early
+        if unsafe { libc::timerfd_settime(raw, 0, &spec, std::ptr::null_mut()) } != 0 {
+            sleep(Duration::from_nanos(ns as u64)).await;
+            return;
+        }
+        loop {
+            let Ok(mut g) = self.fd.readable().await else {
+                return;
+            };
+            let mut b = [0u8; 8];
+            if unsafe { libc::read(raw, b.as_mut_ptr() as *mut libc::c_void, 8) } == 8 {
+                return;
+            }
+            g.clear_ready();
+        }
+    }
+}
+
+/// wait `ns` for the pacer: on the timerfd, or on tokio's timer (counted as coarse) when there is none
+async fn pace_sleep(t: &Option<HrTimer>, ns: i64, u: &UState) {
+    match t {
+        Some(t) => t.sleep_ns(ns).await,
+        None => {
+            u.pace_coarse.fetch_add(1, Relaxed);
+            sleep(Duration::from_nanos(ns.max(1) as u64)).await
+        }
+    }
+}
+
+/// a standalone ack datagram, if one is pending; returns its size (0 = none)
+async fn send_ack_alone(u: &UState, tx: &USock, buf: &mut Vec<u8>, now: i64) -> usize {
+    let Some(a) = u.take_ack(now) else {
+        return 0;
+    };
+    let pn = u.pn_tx.fetch_add(1, Relaxed);
+    u.sent_ns[pn as usize % RING].store(now, Relaxed);
+    header(buf, u.token, pn, 1);
+    buf.extend_from_slice(&a);
+    u.seal(buf, 0);
+    let _ = tx.send(buf).await;
+    u.dg_tx.fetch_add(1, Relaxed);
+    u.acks_tx.fetch_add(1, Relaxed);
+    buf.len()
+}
+
 async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
     let mut g = l.rxs.lock().await; // one writer per lane at a time
     let (nrx, frx) = &mut *g;
@@ -1253,10 +1416,19 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
     let (mut pps_t0, mut pps_n, mut lane_pps) = (Instant::now(), 0u64, 0u64);
     let mut done: Vec<Vec<u8>> = Vec::with_capacity(16);
     let mut dgs: Vec<Ent> = Vec::with_capacity(BATCH);
+    // writer pacing: lab bit 131072 of U2N_CAPX restores the unpaced writer (trains of up to 32) for the A/B
+    let pace_on = crate::capx() & 131072 == 0;
+    let pace_n = pace_n();
+    let timer = if pace_on { HrTimer::new() } else { None };
+    let mut pace = Pace::default();
+    let mut stash: VecDeque<Vec<u8>> = VecDeque::new(); // front-queue frames (repairs) taken while the pacer waited
+    let (mut run_max, mut run_t0) = (0usize, Instant::now());
     loop {
         // the first frame (the one that did not fit last time, or the next queued), or a timer
         let first: Option<Vec<u8>> = if let Some(c) = carry.take() {
             Some(c)
+        } else if let Some(f) = stash.pop_front() {
+            Some(f)
         } else if let Ok(f) = frx.try_recv() {
             Some(f)
         } else if let Ok(f) = nrx.try_recv() {
@@ -1303,16 +1475,15 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             if u.pto_due(now).is_some_and(|d| d <= 0) {
                 u.pto_fire(&s, &l, now);
             }
+            let rate = if pace_on {
+                pace_rate(l.cap_kbit.load(Relaxed), s.cap_on.load(Relaxed))
+            } else {
+                0.0
+            };
             if u.ack_state(now).0 {
-                if let Some(a) = u.take_ack(now) {
-                    let pn = u.pn_tx.fetch_add(1, Relaxed);
-                    u.sent_ns[pn as usize % RING].store(now, Relaxed);
-                    header(&mut buf, u.token, pn, 1);
-                    buf.extend_from_slice(&a);
-                    u.seal(&mut buf, 0);
-                    let _ = tx.send(&buf).await;
-                    u.dg_tx.fetch_add(1, Relaxed);
-                    u.acks_tx.fetch_add(1, Relaxed);
+                let b = send_ack_alone(&u, &tx, &mut buf, now).await;
+                if b > 0 {
+                    pace.charge(now, b, rate); // charged, never waits
                     last_tx = Instant::now();
                 }
             } else if last_tx.elapsed() >= KEEPALIVE {
@@ -1329,6 +1500,7 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
                 }
                 let _ = tx.send(&buf).await;
                 u.dg_tx.fetch_add(1, Relaxed);
+                pace.charge(now, buf.len(), rate);
                 last_tx = Instant::now();
             }
             continue;
@@ -1343,18 +1515,84 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             while nrx.try_recv().is_ok() {
                 n += 1;
             }
+            n += stash.len();
+            stash.clear();
             let _ = l
                 .qlen
                 .try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
             l.room.notify_waiters();
             continue;
         }
-        // up to BATCH datagrams from what is queued now (no waiting for more): each = header, (an ack in the first one), frames until the next does not fit
+        // writer pacing: wait until the pacer lets the next run go. Nothing of the run is built or stamped yet, so the RTT samples, the loss
+        // judgement and the probe timer never count time spent here. While waiting: an ack that falls due goes out alone (charged), a probe that
+        // falls due fires, a fast-path frame ends the wait (it goes alone, charged), and other front-queue frames (repairs) are kept for the run.
+        let mut first = first;
+        let rate = if pace_on {
+            pace_rate(l.cap_kbit.load(Relaxed), s.cap_on.load(Relaxed))
+        } else {
+            0.0
+        };
+        let mut urgent = is_fast(&first);
+        let mut jumped = false;
+        if rate > 0.0 {
+            jumped = urgent && pace.wait_ns(now_ns(), false) > 0;
+            loop {
+                let t = now_ns();
+                let w = pace.wait_ns(t, urgent);
+                if w == 0 {
+                    break;
+                }
+                let (_, pending, left) = u.ack_state(t);
+                let mut w2 = w;
+                if pending {
+                    w2 = w2.min(left.max(PACE_SLACK_NS));
+                }
+                if let Some(d) = u.pto_due(t) {
+                    w2 = w2.min(d.max(PACE_SLACK_NS));
+                }
+                u.pace_waits.fetch_add(1, Relaxed);
+                let got = tokio::select! {
+                    biased;
+                    f = frx.recv() => Some(f),
+                    _ = u.ack_now.notified() => None,
+                    _ = pace_sleep(&timer, w2, &u) => None,
+                };
+                let t2 = now_ns();
+                u.pace_wait_ns.fetch_add((t2 - t).max(0) as u64, Relaxed);
+                match got {
+                    Some(None) => return,
+                    Some(Some(f)) => {
+                        if is_fast(&f) {
+                            stash.push_front(std::mem::replace(&mut first, f));
+                            urgent = true;
+                            jumped = true;
+                        } else {
+                            stash.push_back(f);
+                        }
+                    }
+                    None => {
+                        if u.pto_due(t2).is_some_and(|d| d <= 0) {
+                            u.pto_fire(&s, &l, t2);
+                        }
+                        if u.ack_state(t2).0 {
+                            let b = send_ack_alone(&u, &tx, &mut buf, t2).await;
+                            if b > 0 {
+                                pace.charge(t2, b, rate);
+                                last_tx = Instant::now();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let now = now_ns(); // after the pacer: the run's stamps and its ack delay start here
+                            // up to BATCH datagrams (with pacing: a run of at most N) from what is queued now (no waiting for more): each = header, (an ack in the first one), frames until the next does not fit
         big.clear();
         sizes.clear();
         done.clear();
         dgs.clear();
         let mut ack_pending = u.ack_state(now).1; // taken only when it fits next to a frame (the 40-byte block does not fit next to a full-size WireGuard frame)
+        let lim = pace_run_limit(pace_n, rate > 0.0, ack_pending, jumped);
         let t_batch = Instant::now();
         if !gmax.is_zero() {
             // adaptive: aim at about 7 datagrams per batch; at a high rate the wait vanishes (7 / 150 kpps = 47 us), at a low one the cap applies
@@ -1366,12 +1604,14 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             };
         }
         let mut next = Some(first);
-        while sizes.len() < BATCH {
+        while sizes.len() < lim {
             let f0 = match next.take() {
                 Some(f) => f,
                 None => {
                     if let Some(c) = carry.take() {
                         c
+                    } else if let Some(f) = stash.pop_front() {
+                        f
                     } else if let Ok(f) = frx.try_recv() {
                         f
                     } else if let Ok(f) = nrx.try_recv() {
@@ -1424,7 +1664,9 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             big.extend_from_slice(&f0);
             done.push(f0);
             loop {
-                let f = if let Ok(f) = frx.try_recv() {
+                let f = if let Some(f) = stash.pop_front() {
+                    f
+                } else if let Ok(f) = frx.try_recv() {
                     f
                 } else if let Ok(f) = nrx.try_recv() {
                     f
@@ -1544,6 +1786,14 @@ async fn writer(s: Arc<Session>, l: Arc<Lane>, u: Arc<UState>, tx: Arc<USock>) {
             }
         }
         u.dg_tx.fetch_add(sizes.len() as u64, Relaxed);
+        pace.charge(now_ns(), big.len(), rate);
+        run_max = run_max.max(sizes.len());
+        u.pace_run_max.fetch_max(sizes.len() as u32, Relaxed);
+        if run_t0.elapsed() >= Duration::from_secs(1) {
+            u.pace_run_max.store(run_max as u32, Relaxed);
+            run_max = 0;
+            run_t0 = Instant::now();
+        }
         last_tx = Instant::now();
         l.qlen.fetch_sub(count, Relaxed);
         l.tx_pk.fetch_add(count as u64, Relaxed);
@@ -2302,6 +2552,142 @@ mod tests {
         // (c) nothing outstanding: never dead, however old the last ack
         assert!(!dead_no_ack(60_000 * ms, 100 * ms, 0, 0));
         assert!(!dead_no_ack(60_000 * ms, 100 * ms, 200 * ms, 0));
+    }
+
+    #[test]
+    fn the_pacer_spaces_runs_at_its_rate_and_never_holds_urgent_runs() {
+        let ms = 1_000_000i64;
+        // 100 Mbit cap: 1.25 x 12.5 MB/s; off without the cap rule or without a cap
+        assert_eq!(pace_rate(100_000, true), 15_625_000.0);
+        assert_eq!(pace_rate(100_000, false), 0.0);
+        assert_eq!(pace_rate(0, true), 0.0);
+        let rate = pace_rate(100_000, true);
+        let run = 8 * 1450; // 11600 B: 742.4 us at 15.625 MB/s
+        let mut p = Pace::default();
+        let t0 = 1_000 * ms;
+        // an idle pacer lets the first run go at once, and does not save up: the next waits one run's time
+        assert_eq!(p.wait_ns(t0, false), 0);
+        p.charge(t0, run, rate);
+        assert_eq!(p.wait_ns(t0, false), 742_400);
+        assert_eq!(
+            p.wait_ns(t0 + 700_000, false),
+            0,
+            "under the 50 us slack: go, the debt carries"
+        );
+        p.charge(t0 + 700_000, run, rate);
+        assert_eq!(
+            p.next_ns,
+            t0 + 2 * 742_400,
+            "spaced from the previous run's slot, not from now"
+        );
+        // long idle: no credit; one run, then the spacing again
+        let t1 = t0 + 1_000 * ms;
+        assert_eq!(p.wait_ns(t1, false), 0);
+        p.charge(t1, run, rate);
+        assert_eq!(p.wait_ns(t1, false), 742_400);
+        // urgent runs (a fast-path frame, an ack, a keepalive) never wait, and are charged
+        assert_eq!(p.wait_ns(t1, true), 0);
+        p.charge(t1, 120, rate);
+        assert_eq!(p.wait_ns(t1, false), 742_400 + 7_680);
+        // no rate: charging changes nothing
+        let mut q = Pace::default();
+        q.charge(t0, run, 0.0);
+        assert_eq!(q.wait_ns(t0, false), 0);
+        // run lengths: at most N; one fewer when an ack may need its own datagram; one for a fast frame that jumps the pacer; 32 unpaced
+        assert_eq!(pace_run_limit(8, true, false, false), 8);
+        assert_eq!(pace_run_limit(8, true, true, false), 7);
+        assert_eq!(pace_run_limit(8, true, false, true), 1);
+        assert_eq!(pace_run_limit(1, true, true, false), 1);
+        assert_eq!(pace_run_limit(8, false, true, false), BATCH);
+        // the fast-path flag of a frame
+        let mut f = vec![0u8; 20];
+        assert!(!is_fast(&f));
+        f[0] = 0x80;
+        assert!(is_fast(&f));
+    }
+
+    /// datagrams the sink received, as runs: a gap longer than `gap` starts a new run
+    fn runs_of(ts: &[Instant], gap: Duration) -> Vec<usize> {
+        let mut runs = vec![];
+        let mut n = 0;
+        for (i, t) in ts.iter().enumerate() {
+            if i > 0 && t.duration_since(ts[i - 1]) > gap {
+                runs.push(n);
+                n = 0;
+            }
+            n += 1;
+        }
+        if n > 0 {
+            runs.push(n);
+        }
+        runs
+    }
+
+    /// a lane writer on loopback with a 64-frame backlog; the sink is a blocking socket on its own thread (timestamps at receipt)
+    async fn writer_runs(cap_on: bool) -> (Vec<usize>, Duration, u32) {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let rx = std::thread::spawn(move || {
+            let mut ts = Vec::new();
+            let mut b = [0u8; 2048];
+            while ts.len() < 64 {
+                if sink.recv(&mut b).is_err() {
+                    break;
+                }
+                ts.push(Instant::now());
+            }
+            ts
+        });
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(sink_addr).await.unwrap();
+        let sock = Arc::new(sock);
+        let s = Session::new(
+            &parse(&["-lane-cap".to_string(), "0".to_string()]),
+            1,
+            sock.clone(),
+            true,
+        ); // no cap loop: the test sets the cap
+        s.cap_on.store(cap_on, Relaxed);
+        let l = s.lanes[0].clone();
+        l.cap_kbit.store(100_000, Relaxed); // 100 Mbit: runs of 8 x 1322 B at 15.6 MB/s, 0.68 ms apart
+        let u = Arc::new(UState::new(1));
+        l.qlen.store(64, Relaxed);
+        for _ in 0..64 {
+            l.ntx.send(vec![0u8; 1300]).unwrap();
+        }
+        let tx = Arc::new(USock { sock, peer: None });
+        let w = tokio::spawn(writer(s.clone(), l.clone(), u.clone(), tx));
+        let ts = tokio::task::spawn_blocking(move || rx.join().unwrap())
+            .await
+            .unwrap();
+        w.abort();
+        assert_eq!(ts.len(), 64, "every datagram arrived");
+        let span = ts[63].duration_since(ts[0]);
+        (
+            runs_of(&ts, Duration::from_micros(200)),
+            span,
+            u.pace_run_max.load(Relaxed),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_writer_sends_a_backlog_as_spaced_runs_of_8_or_fewer() {
+        // paced: 64 datagrams leave as runs of at most 8 with gaps (about 0.68 ms each at 1.25 x 100 Mbit), not as trains of 32
+        let (runs, span, gauge) = writer_runs(true).await;
+        eprintln!("paced: runs {runs:?}, span {span:?}, gauge {gauge}");
+        assert!(runs.iter().all(|&n| n <= 8), "runs of 8 or fewer: {runs:?}");
+        assert!(runs.len() >= 8, "at least 8 runs with gaps: {runs:?}");
+        assert!(
+            span >= Duration::from_millis(4),
+            "7 gaps of about 0.68 ms: {span:?}"
+        );
+        assert!(gauge <= 8, "the run gauge: {gauge}");
+        // the same backlog without the cap rule (no rate to pace at): trains of 32, as before pacing
+        let (runs, _, gauge) = writer_runs(false).await;
+        eprintln!("unpaced: runs {runs:?}, gauge {gauge}");
+        assert!(runs.iter().any(|&n| n > 8), "unpaced trains: {runs:?}");
+        assert_eq!(gauge, 32);
     }
 
     #[tokio::test]
