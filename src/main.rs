@@ -6157,7 +6157,7 @@ mod tests {
 
     #[test]
     fn a_short_socket_buffer_grant_gives_one_clear_warning() {
-        // the kamod case: 4 MiB asked, rmem_max 212992, the kernel reports 2 x 212992
+        // a host where 4 MiB was asked with rmem_max 212992: the kernel reports 2 x 212992
         let w = udpbuf_warning("-udpbuf", 4 << 20, 425_984, Some(212_992)).expect("short grant");
         assert_eq!(
             w,
