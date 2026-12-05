@@ -9,7 +9,7 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
-## 0.1.2 (2026-12-05)
+## 0.1.2 (2026-12-06)
 0.1.1 plus the 0.1.1 prereleases (weightfix, 3fix, burstfix, paceoff, clockfix, clockcut, monoclock), described one by one
 below. No wire change. Not in it: the lane cap ceiling without `-rate-total` (3fix's third fix) and the cap trap change; both
 stay in the backlog.
@@ -25,7 +25,16 @@ stay in the backlog.
 - **Docs:** Pi-class aarch64 hosts need `-threads 2` above about 150 Mbit (a Pi 4: 146 Mbit with one worker, 195 with two;
   three gave no more and cost about 10 % more CPU per MB); the client and server how-tos say which binary to take.
 - **Checks:** fmt, clippy (x86_64 and aarch64-musl), 66 unit tests, the loopback integration test on all four transports.
-  Lab gates pending.
+- **Lab gates** on 702b37ff (the code of this release apart from one comment line; only docs changed after it):
+  - Guard: 386 Mbit, T3 (p50 33.5 ms, p95 43.5 ms, +13.4 ms to raw).
+  - Upload then download: 384 Mbit, T3 (+12.9 ms).
+  - Faults: 18 of 18.
+  - Cross traffic: a carried limit, not worse than 0.1.0 (paired +34.8 +- 46 Mbit against the 0.0.59 build); p50 over plain
+    WireGuard, as in every build.
+  - Wander: a carried limit. Three interleaved pairs against the 0.0.59 build:
+    - goodput 64 / 69 Mbit against 83 / 86 (W15 / W40);
+    - p50 42 / 69 ms against 81 / 188;
+    - p95 257 / 223 ms against 199 / 322.
 - **Compatibility:** no wire change; interoperates with every 0.1.1 prerelease, 0.1.1, 0.1.0 and 0.0.60.
 
 ## 0.1.1-monoclock (2026-12-05, prerelease)
