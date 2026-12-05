@@ -6003,7 +6003,8 @@ fn main() {
     // the lane clock's origin: process start
     let _ = mono_ns();
     // worker threads: -threads N, else TOKIO_WORKER_THREADS, else 1: on the link one worker cost 15-17 us per received packet against 20-33 with two and 25-45 with one per core (S17), and it does not fight WireGuard
-    // for the cores of a small router; use 2 above about 500 Mbit or on a relay that serves several sites at once
+    // for the cores of a small router; use 2 above about 500 Mbit on x86, above about 150 Mbit on a Pi-class aarch64 host (Pi 4: 146 -> 195 Mbit
+    // with 2, 3 gave no more and cost about 10 % more CPU per MB), or on a relay that serves several sites at once
     let args: Vec<String> = std::env::args().collect();
     let from_flag = thread_arg(&args);
     let from_env = std::env::var("TOKIO_WORKER_THREADS")

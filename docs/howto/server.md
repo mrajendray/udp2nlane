@@ -18,7 +18,12 @@ udp2nlane server -listen 0.0.0.0:8300 -forward 127.0.0.1:51820 \
 | `-peers FILE` | allowed clients and, in relay mode, routes ([relay](relay.md)) |
 | `-rate-total MBIT` | the bucket toward the clients; a `rate` on a peers line overrides it for that site |
 | `-metrics ADDR` | Prometheus endpoint, keep it on loopback |
-| `-threads N` | worker threads (default 1; use 2 above about 500 Mbit or for a relay serving several sites) |
+| `-threads N` | worker threads (default 1; use 2 above about 500 Mbit on x86, above about 150 Mbit on a Pi-class aarch64 host, or for a relay serving several sites) |
+
+## Which binary
+
+`udp2nlane-x86_64` on an x86 server. On an aarch64 server with glibc (Ubuntu, Debian, Raspberry Pi OS) take
+`udp2nlane-aarch64-gnu`; the static musl `udp2nlane-aarch64` is for routers ([router build](router-build.md)).
 
 ## The peers file
 

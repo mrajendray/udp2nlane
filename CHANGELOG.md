@@ -22,6 +22,8 @@ stay in the backlog. The release gates run on the owner's word.
   monotonic, so a wall-clock step no longer moves RTT samples or death timers (0.1.1-monoclock).
 - **Builds:** a third release binary, `udp2nlane-aarch64-gnu`, for aarch64 hosts with glibc, where the static musl build reads
   the clock by syscall (0.1.1-clockfix).
+- **Docs:** Pi-class aarch64 hosts need `-threads 2` above about 150 Mbit (a Pi 4: 146 Mbit with one worker, 195 with two;
+  three gave no more and cost about 10 % more CPU per MB); the client and server how-tos say which binary to take.
 - **Checks so far:** fmt, clippy (x86_64 and aarch64-musl), 66 unit tests, the loopback integration test on all four
   transports. The full lab gates are pending.
 - **Compatibility:** no wire change; interoperates with every 0.1.1 prerelease, 0.1.1, 0.1.0 and 0.0.60.

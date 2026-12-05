@@ -49,7 +49,9 @@ session starts clean (old frames are never replayed into it).
 ## Threads
 
 tokio runtime with `-threads` workers (default 1). One worker was the cheapest per packet on the real link and carried 470+
-Mbit with headroom; use 2 above about 500 Mbit or on a relay serving several sites.
+Mbit with headroom on x86; use 2 above about 500 Mbit there, or on a relay serving several sites. A Pi-class aarch64 host
+(Raspberry Pi 4) runs out of one core sooner: one worker carried about 146 Mbit of upload, two about 195 Mbit, and three no
+more at about 10 % more CPU per MB, so use `-threads 2` there above about 150 Mbit.
 
 ## Counters
 

@@ -23,7 +23,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-fast BYTES` | 150 | fast-path threshold |
 | `-hedge` | 1 | send fast-path datagrams on two lanes |
 | `-batch N` | 32 | recvmmsg/sendmmsg batch |
-| `-threads N` | 1 | worker threads; 2 above about 500 Mbit or for a busy relay |
+| `-threads N` | 1 | worker threads; 2 above about 500 Mbit on x86, above about 150 Mbit on a Pi-class aarch64 host (Pi 4: 146 -> 195 Mbit; 3 gave no more), or for a busy relay |
 | `-lane-tail-repair` | 1 (since 0.0.58) | UDP lane repair of a burst that ends the traffic: a probe timeout judges every stored datagram older than the time threshold lost together, and a frame that slid out of the ack window is repaired instead of freed; 0 switches it off |
 | `-lane-slid-repair`, `-lane-probe-run` | 1, 512 | attribution switches for the duplicate-retransmit work, not tuning knobs: `-lane-slid-repair 0` frees a datagram that slid out of the ack window instead of judging it lost; `-lane-probe-run N` is the most stored datagrams a probe judges lost together, once a silence has lasted one more evidence interval (2 = the probe before the tail repair) |
 | `-lane-redial-wait` | 1 (since 0.0.59) | when a lane ends (a re-dial, a reset), the reorder wait for every gap that opens within three waits of it is doubled once, so frames handed over to the other lanes that arrive late are delivered instead of skipped |
@@ -65,3 +65,5 @@ intake target (policy).
   and 8 streams, loaded full-size p50 23-27 ms (off-peak).
 - **A path with a UDP upload police:** TCP lanes; UDP lanes were held to the police rate (about 58 Mbit) there.
 - **aarch64 router, mobile line:** 2 UDP lanes, `-threads 1 -hedge 0`, cap on.
+- **Raspberry Pi 4 (Ubuntu) as the client:** the `udp2nlane-aarch64-gnu` binary, `-threads 2` above about 150 Mbit (146 Mbit
+  with one worker, 195 with two; a third added CPU, not speed).

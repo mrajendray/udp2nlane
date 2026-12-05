@@ -20,6 +20,13 @@ udp2nlane client -listen 127.0.0.1:3400 -connect SERVER:8300 -lanes 4 \
 | `-key-file FILE`, `-server-key PUBLIC` | this end's private key; the server's public key (a server that cannot prove it holds that key is refused) |
 | `-rate-total MBIT` | one token bucket for the whole session, the line's usable rate |
 | `-metrics ADDR` | Prometheus endpoint |
+| `-threads N` | worker threads (default 1; use 2 above about 500 Mbit on x86, above about 150 Mbit on a Pi-class aarch64 host) |
+
+## Which binary
+
+Release assets: `udp2nlane-x86_64`; `udp2nlane-aarch64`, a static musl build for routers (OpenWrt); `udp2nlane-aarch64-gnu`
+for aarch64 hosts with glibc (Raspberry Pi OS, Ubuntu). On such a host take the `-gnu` one: the musl build reads the clock by
+system call there ([router build](router-build.md)).
 
 ## Choosing `-rate-total`
 
