@@ -2,6 +2,9 @@
 
 **Make one WireGuard tunnel use your whole line, keep going when the line drops packets, and need no open port at home.**
 
+**Status:** 0.1.2, in daily use on four sites: a home server, a datacenter host, a two-core router and a Raspberry Pi.
+What changed is in the [CHANGELOG](CHANGELOG.md); the known limits are in [docs/handbook/limits.md](docs/handbook/limits.md).
+
 ## The problem
 
 Your line is fast in a speed test, but the VPN tunnel gets only part of it. A few lost packets and everything inside the
@@ -93,8 +96,8 @@ A few words used in the docs:
 udp2nlane was built for one home fibre line with a lossy uplink and for a small router on mobile data. Every change was
 measured in a lab and on real lines. Version 0.1.0 is the first release meant to be used: the defaults are the tested recipe,
 the numbers in the CHANGELOG come from one build run through the same lab gates, and the open points are listed in
-[docs/handbook/limits.md](docs/handbook/limits.md). Both ends must speak the same wire version (0.1.2, every 0.1.1 prerelease, 0.1.1, 0.1.0 and 0.0.60 do); it has
-not yet had long production use. The whole story is in the [CHANGELOG](CHANGELOG.md) and
+[docs/handbook/limits.md](docs/handbook/limits.md). Both ends must speak the same wire version (0.1.2, every 0.1.1 prerelease, 0.1.1, 0.1.0 and 0.0.60 do).
+The whole story is in the [CHANGELOG](CHANGELOG.md) and
 [docs/why.md](docs/why.md).
 
 ## Docs
@@ -104,6 +107,7 @@ not yet had long production use. The whole story is in the [CHANGELOG](CHANGELOG
   [transports](docs/howto/transports.md), [router build](docs/howto/router-build.md), [metrics](docs/howto/metrics.md)
 - [Handbook](docs/handbook/README.md) and [troubleshooting](docs/troubleshooting.md)
 - [Why, and when not](docs/why.md) and the [measurements](.agent/measurements/README.md)
+- [Roadmap](docs/roadmap.md): open ideas, no dates
 - [Changelog](CHANGELOG.md), [contributing](CONTRIBUTING.md), [security](SECURITY.md), [licence](LICENSE) (MIT)
 
 ## Acknowledgements

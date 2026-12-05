@@ -10,6 +10,7 @@ developer picking up the work: decisions, rejected ideas, measurements with thei
 | Directory | Contents |
 |---|---|
 | [kb/](kb/) | design and knowledge base: `UDP2NLANE.md` (the reference page of the tool), `UDPLANE.md` (the UDP lane: design, router gates, repair, cap, every measurement), `REPAIR.md`, `STEP4.md`, `HOTPATH.md`, `FEC.md`, `TRANSPORTS.md`, `RELAY.md` |
+| [release/](release/) | design notes of shipped changes that the CHANGELOG, the limits and the code cite (`spurious-plan.md`, `spurious-fix.md`, `standing-queue-cap-delay-cut.md`, `udp-pacing.md`); open ideas are in [docs/roadmap.md](../docs/roadmap.md) |
 | [research/](research/) | sync-up notes of the first days (`syncup-udp2ntcp.md`) and rejected experiments kept as source (`experiments/`) |
 | [measurements/](measurements/) | the measured tables, extracted from kb/ by topic (real link, router, netns) |
 | [history/](history/) | the development story (`story.md`), the per-version notes (`versions.md`: detailed for 0.0.1-0.0.52; later versions are in `CHANGELOG.md` and `kb/UDPLANE.md`), the first design note (`UDP2NTCP.md`) and the Go prototype (`prototype-go/`) |

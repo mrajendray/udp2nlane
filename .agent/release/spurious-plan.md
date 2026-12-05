@@ -31,7 +31,7 @@ The cause was left open when stripe-by-run was refuted (the loss judgement runs 
 **What was not recorded:** the server's `pto_total`, `slid_total`, `aged`, `giveup` and `judged_lost_total` per cell (the 202 and 224 round scripts printed lost, spurious, retx; job 236's SRVD line prints the rest).
 
 ## 3. The cost of the share today
-- **Bytes:** retransmitted frames per datagram received are 2.3 % (G), 0.9 % and 0.4 % (L1, L2, one stream) and 11.8 % with the cap off. At about 1,400 bytes per frame that is the same share of extra downlink bytes: a few percent of a cell's volume on the owner's 5G data, 11.8 % with the cap off.
+- **Bytes:** retransmitted frames per datagram received are 2.3 % (G), 0.9 % and 0.4 % (L1, L2, one stream) and 11.8 % with the cap off. At about 1,400 bytes per frame that is the same share of extra downlink bytes: a few percent of a cell's volume on a metered 5G line, 11.8 % with the cap off.
 - **CPU:** each duplicate is received, parsed and dropped on a router that is CPU-bound at 84-91 % busy; at 2.3 % of the datagrams the cost is of the order of 2 % of the lane's receive work (an estimate from the 0.44 %/Mbit figure), about 4 Mbit of 194.
 - **Bucket:** retransmitted frames are charged to the session bucket and take lane capacity; at 2.3 % that is the same order.
 - **Goodput and latency: not shown to cost anything.** G delivered 194 Mbit and T (no tail repair, 220 retransmits) 177 Mbit in the same round (the line's own swing is larger than the difference); p50 58.2 ms (G) against 52.2 ms (T) with p95 96.9 against 127.4: no consistent latency effect. The cost is bytes, a little CPU and bucket, not a measured loss of goodput or latency.

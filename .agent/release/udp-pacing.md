@@ -1,12 +1,12 @@
 # Pacing the UDP lanes (design note, branch `0.1.2-dev`, no code)
 
-Status: NOTE for the thinker's review. No code before that review; the 0.1.2 hold stands. The code read is of `src/ulane.rs`
+Status: design note, written before the code and reviewed; the as-built section is at the end. The code read is of `src/ulane.rs`
 (`writer`, `send_batch`, `repair`, `pto_fire`) and `src/main.rs` (`lane_cap_loop`, `Session::pick`, `bucket_take`, `set_pacing`)
 at 1874eb4.
 
 ## The finding this answers
 
-On the real path (the 5G router <- the relay, plain iperf3 UDP, `-l 1300`, 20 s per cell; the thinker's runs):
+On the real path (the 5G router <- the relay, plain iperf3 UDP, `-l 1300`, 20 s per cell):
 
 | Rate | Smooth | Bursts of 32 | Bursts of 128 |
 |---|---|---|---|
@@ -288,8 +288,8 @@ several % loss where a paced UDP stream at the same rate loses well under 1 %, i
 - p95 not worse;
 - the sender's tool CPU up by less than 5 % of one core per lane on x86.
 
-The router CPU cell (the router uploading on two lanes) is the deciding read for N. It is production data, so informational under
-the owner's rule, and it runs only on the owner's word.
+The router CPU cell (the router uploading on two lanes) is the deciding read for N. It is production data, so informational only (lab
+data gates a release), and it runs only on a maintainer decision.
 
 **Risks:**
 - Router CPU at N = 8, both wake-ups and GSO amortisation.
@@ -297,7 +297,7 @@ the owner's rule, and it runs only on the owner's word.
 - g too low turns pacing into a second rate limit below the cap. g = 1.25 is chosen to stay above the allowance's average
   rate; the lab should confirm lanes still reach their caps.
 
-## As built (after the thinker's review)
+## As built (after review)
 
 Code: `src/ulane.rs` (`Pace`, `pace_rate`, `pace_run_limit`, `HrTimer`, the pacing wait in `writer`) and `src/metrics.rs`.
 Where it differs from the plan above or adds to it:

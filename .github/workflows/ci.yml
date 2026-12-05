@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:        # run by hand on any branch from the Actions tab
 
 env:
   CARGO_TERM_COLOR: always
