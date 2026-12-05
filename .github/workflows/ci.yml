@@ -24,6 +24,8 @@ jobs:
       - run: cargo test --release --locked
       - name: loopback integration test
         run: tests/integration/loopback.sh target/release/udp2nlane
+      - name: scrub scan self-test
+        run: tests/integration/scrub_scan_test.sh
       - name: test scripts parse
         run: |
           for f in tests/netns/*.sh tests/realworld/*.sh tests/integration/*.sh tests/*.sh; do bash -n "$f"; done

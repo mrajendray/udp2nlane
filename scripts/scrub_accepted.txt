@@ -1,0 +1,12 @@
+# Hits the maintainer has accepted: objects of the kept history (maintainer decision 2026-12-06: no history rewrite).
+# One per line: CHECK NAME | OBJECT TYPE | FULL OBJECT HASH, then a comment with the reason. A listed hit prints as ACCEPTED
+# and does not fail the scan. An entry names one object only, so the same check on any other object still fails.
+listed word | blob | 1e1320361f31c40bcf870339700ba345f737f8f9   # history kept by maintainer decision 2026-12-06
+listed word | blob | 4d19627c91b5584e80ef520dc9672427cc181f70   # history kept by maintainer decision 2026-12-06
+listed word | blob | 7becaf7fff1e6212432df14d4a8fc11fa3acaf2b   # history kept by maintainer decision 2026-12-06
+listed word | blob | a121a57ef4bfd79f52c386076a5afef428a0d47c   # history kept by maintainer decision 2026-12-06
+listed word | blob | a514079a455272914bf8adb3957230b337eedd1a   # history kept by maintainer decision 2026-12-06
+listed word | blob | e1aee3aac000c3d5abf837ad5baed901236cf7f4   # history kept by maintainer decision 2026-12-06
+listed word | blob | f5316892bd79a122e86bb2927775c0932d96d954   # history kept by maintainer decision 2026-12-06
+listed word | commit | 90b6ff602bc0504f7f0bf6ca74a3c4cbde38dc92   # history kept by maintainer decision 2026-12-06
+listed word | commit | aed7d2f3b97c6fc671249d198171d7953e17e08e   # accepted earlier; history kept by maintainer decision 2026-12-06
