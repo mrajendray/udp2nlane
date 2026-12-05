@@ -7,7 +7,7 @@ Extracted from the design notes; each block names its source. Numbers are as rec
 <!-- source: .agent/kb/UDPLANE.md -->
 ## 18. Router CPU gate, 0.0.38 on site-b (2026-11-07 22:38 and 22:56): FAIL at 2.4x
 
-Setup: site-b (MT7981B 2x A53, OpenWrt, kernel 6.12.112, aarch64 musl static build of 0.0.38), server on vps-a, WireGuard wgx1 through the lane or direct; `lab/router/router_gate.sh` / `router_gate_m.sh` (fixedrate.sh: iperf3 TCP CUBIC at 200 Mbit down and 30 Mbit up, 15 s, router busy from /proc/stat over both cores, 4 UDP lanes, `-threads 1`). Arms alternated A B C A B C A: A = plain WireGuard (control), B = UDP lane, C = UDP lane + `-lane-gso 1`. The 5G line moved between 57 and 200 Mbit from one minute to the next, so goodput is not comparable between arms; busy % per delivered Mbit is.
+Setup: site-b (MT7981B 2x A53, OpenWrt, kernel 6.12.112, aarch64 musl static build of 0.0.38), server on vps-a, WireGuard (one interface) through the lane or direct; `lab/router/router_gate.sh` / `router_gate_m.sh` (fixedrate.sh: iperf3 TCP CUBIC at 200 Mbit down and 30 Mbit up, 15 s, router busy from /proc/stat over both cores, 4 UDP lanes, `-threads 1`). Arms alternated A B C A B C A: A = plain WireGuard (control), B = UDP lane, C = UDP lane + `-lane-gso 1`. The 5G line moved between 57 and 200 Mbit from one minute to the next, so goodput is not comparable between arms; busy % per delivered Mbit is.
 
 | arm | down Mbit | router busy % | busy %/Mbit | tool share of one core | usr / sys / sirq % |
 |---|---|---|---|---|---|
