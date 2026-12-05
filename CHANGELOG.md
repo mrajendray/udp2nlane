@@ -9,10 +9,10 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
-## 0.1.2-rc (2026-12-05, release candidate, not released)
+## 0.1.2 (2026-12-05)
 0.1.1 plus the 0.1.1 prereleases (weightfix, 3fix, burstfix, paceoff, clockfix, clockcut, monoclock), described one by one
 below. No wire change. Not in it: the lane cap ceiling without `-rate-total` (3fix's third fix) and the cap trap change; both
-stay in the backlog. The release gates run on the owner's word.
+stay in the backlog.
 - **Scheduler:** UDP lanes under the lane cap are exempt from the `-lane-weight` penalty (0.1.1-weightfix).
 - **UDP lanes:** packet numbers are ordered as serial numbers across the u32 wrap (0.1.1-3fix); writer pacing
   (`-lane-pace 1`, runs of at most 8 at 1.25 x the lane cap) is available and off by default (0.1.1-burstfix, 0.1.1-paceoff).
@@ -24,8 +24,8 @@ stay in the backlog. The release gates run on the owner's word.
   the clock by syscall (0.1.1-clockfix).
 - **Docs:** Pi-class aarch64 hosts need `-threads 2` above about 150 Mbit (a Pi 4: 146 Mbit with one worker, 195 with two;
   three gave no more and cost about 10 % more CPU per MB); the client and server how-tos say which binary to take.
-- **Checks so far:** fmt, clippy (x86_64 and aarch64-musl), 66 unit tests, the loopback integration test on all four
-  transports. The full lab gates are pending.
+- **Checks:** fmt, clippy (x86_64 and aarch64-musl), 66 unit tests, the loopback integration test on all four transports.
+  Lab gates pending.
 - **Compatibility:** no wire change; interoperates with every 0.1.1 prerelease, 0.1.1, 0.1.0 and 0.0.60.
 
 ## 0.1.1-monoclock (2026-12-05, prerelease)

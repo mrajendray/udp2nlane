@@ -1,6 +1,6 @@
 # Limits
 
-Known limits at 0.1.0, updated for 0.1.2-rc. "Open" means there is no fix yet. Items fixed since 0.1.0 are listed at the end.
+Known limits at 0.1.0, updated for 0.1.2. "Open" means there is no fix yet. Items fixed since 0.1.0 are listed at the end.
 
 - **No flow fairness.** The traffic is encrypted, so the tool cannot tell flows apart. Shape inside WireGuard (CAKE or fq_codel
   on the WireGuard interface) if you need fairness.
