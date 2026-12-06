@@ -9,6 +9,16 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.2-capfix2 (lab build, 2026-12-06)
+0.1.2-capfix plus two lab bits and an observation metric for the c3 cross-traffic fault (0.1.3-rc failed the cross gate: under a shared
+buffer the drain-probe candidates carry the cross flows' queue, so c3' kept the probe rate at one per 2 s and each drain halved our rate
+for 2 x queue + 2 x srtt). Off by default; no wire change.
+- 2097152 (drain budget): all drain probes together at most 5 % of the last 30 s (1.5 s of planned drain time). A due probe waits,
+  checking every 0.5 s. Counted in `udp2nlane_lane_cap_drains_budget_skipped_total`; drain time in `udp2nlane_lane_cap_drain_seconds_total`.
+- 4194304 (drain length): drain for 2 x min(queue, max(largest lane threshold, 10 ms)) + 2 x srtt instead of 2 x queue + 2 x srtt.
+- Observation, always on: per lane, `udp2nlane_lane_cap_drain_spread_seconds` (max - min raw rtt in the last drain's measuring window)
+  and `udp2nlane_lane_cap_drains_settled_total` (spread within 2 x jitter + 1 ms).
+
 ## 0.1.2-capfix (lab build, 2026-12-06)
 0.1.2-qtarget2 plus four cap lab bits for the wander faults (consult design "capfault"). All are off by default and added to `U2N_CAPX`
 (default 464). Behaviour without them is unchanged. No wire change.

@@ -1154,6 +1154,9 @@ struct Lane {
     rtt_min_slot: AtomicU32, // minimum raw ack rtt (us) in the current 5 s slot (the cap rule's floor)
     cap_kbit: AtomicU64,     // UDP lane send-rate cap (kbit/s), moved by lane_cap_loop
     probe_min: AtomicU32, // min raw ack rtt (us) since the last reset by the drain probe (cap rule 4 floor)
+    probe_max: AtomicU32, // capfix2: max raw ack rtt (us) since the same reset (the drain's measuring window)
+    cap_drain_spread_us: AtomicU64, // capfix2: max - min raw rtt in the last drain's measuring window
+    cap_drains_settled: AtomicU64, // capfix2: drains whose spread stayed within 2 x jitter + 1 ms (the path held still)
     cap_floor_us: AtomicU64,
     cap_cand_us: AtomicU64, // cap rule 4: the floor in use and the last drain-probe candidate
     cap_slot_us: [AtomicU64; 12], // cap rule 4: the minimum raw ack rtt of each of the twelve 5 s slots, in us (0 = no sample yet); exported to read the floor's inputs
@@ -1248,6 +1251,9 @@ impl Lane {
             cap_kbit: AtomicU64::new(0),
             rtt_raw: AtomicU32::new(0),
             probe_min: AtomicU32::new(u32::MAX),
+            probe_max: AtomicU32::new(0),
+            cap_drain_spread_us: AtomicU64::new(0),
+            cap_drains_settled: AtomicU64::new(0),
             cap_floor_us: AtomicU64::new(0),
             cap_cand_us: AtomicU64::new(0),
             cap_slot_us: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -1482,6 +1488,8 @@ struct Session {
     cap_shared: AtomicU64, // cap rule 4: session cuts because every lane showed the same queue (a shared bottleneck)
     cap_restores: AtomicU64, // cap rule 4 (bit 128): effect checks that gave the pre-cut caps back (the cut did not lower the delay)
     cap_drains: AtomicU64, // cap rule 4: drain probes run (bucket at half the delivered rate for 2 x queue + 2 x srtt)
+    cap_drain_us: AtomicU64, // capfix2: total planned drain-probe time (us)
+    cap_drains_budget_skip: AtomicU64, // capfix2 (bit 2097152): drains held back by the 5 % time budget
     cap_lossonly: AtomicBool, // 0.1.2-obs A1: the cap is in loss-only mode (delay cuts and floor probes off), copied from the cap loop
     fb: std::sync::OnceLock<Arc<Fb>>, // A2: a client session's transport fallback state (none on a server)
     late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
@@ -1584,6 +1592,8 @@ impl Session {
             cap_cuts: AtomicU64::new(0),
             cap_grows: AtomicU64::new(0),
             cap_drains: AtomicU64::new(0),
+            cap_drain_us: AtomicU64::new(0),
+            cap_drains_budget_skip: AtomicU64::new(0),
             cap_lossonly: AtomicBool::new(false),
             fb: std::sync::OnceLock::new(),
             cap_shared: AtomicU64::new(0),
@@ -1901,6 +1911,7 @@ impl Session {
         let mut last_inef_t = Instant::now() - Duration::from_secs(60);
         let mut inef_times: std::collections::VecDeque<Instant> = std::collections::VecDeque::new(); // c3: ineffective cuts of the last 30 s
         let mut moved_until = Instant::now() - Duration::from_secs(60); // c3' (lab bit 1048576): until then the probe may run every 2 s (a candidate moved > 3 ms)
+        let mut drain_log: VecDeque<(Instant, Duration)> = VecDeque::new(); // capfix2: (start, planned length) of the drains of the last 30 s
         let mut probe_quiet_until = Instant::now() - Duration::from_secs(60); // c3': no cut-effect judging during a drain probe and one srtt after its end
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
         let mut lossonly_until = Instant::now() - Duration::from_secs(1); // 0.0.56: until then delay cuts and floor probes are off (the queue is the line's, not ours)
@@ -2571,13 +2582,39 @@ impl Session {
                                     }
                                 }
                             }
-                            let d_drain = Duration::from_micros(
-                                (2.0 * qmax.max(if by_q { 0.0 } else { 200.0 }) * 1000.0) as u64,
-                            ); // by age the queue is unknown: drain for 400 ms at half rate (a queue of up to 200 ms)
+                            let mut qd = qmax.max(if by_q { 0.0 } else { 200.0 }); // by age the queue is unknown: drain for 400 ms at half rate (a queue of up to 200 ms)
+                            if xmask & 4194304 != 0 {
+                                // capfix2 length: drain only what can be ours: the cap holds our queue near the threshold, so a queue far above it
+                                // (a shared buffer's cross queue, or path wander) is not removed by draining longer
+                                let tmax = (0..n)
+                                    .filter(|&j| self.lanes[j].alive.load(Relaxed))
+                                    .map(|j| self.lanes[j].cap_thr_us.load(Relaxed) as f64 / 1000.0)
+                                    .fold(0.0, f64::max);
+                                qd = qd.min(tmax.max(10.0));
+                            }
+                            let d_drain = Duration::from_micros((2.0 * qd * 1000.0) as u64);
                             let sm = Duration::from_micros((smax.max(20.0) * 1000.0) as u64);
-                            probe = Some((now, now + d_drain + sm, now + d_drain + sm + sm, false));
-                            last_probe = now;
-                            self.cap_drains.fetch_add(1, Relaxed);
+                            let plan = d_drain + sm + sm;
+                            while drain_log
+                                .front()
+                                .is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(30))
+                            {
+                                drain_log.pop_front();
+                            }
+                            let spent: Duration = drain_log.iter().map(|(_, d)| *d).sum();
+                            // capfix2 budget: all drains together at most 5 % of the last 30 s (1.5 s), whatever c3' asks
+                            if xmask & 2097152 != 0 && spent + plan > Duration::from_millis(1500) {
+                                self.cap_drains_budget_skip.fetch_add(1, Relaxed); // one per check (every 0.5 s while held back)
+                                if let Some(t) = now.checked_sub(probe_gap) {
+                                    last_probe = t + Duration::from_millis(500); // look again in 0.5 s
+                                }
+                            } else {
+                                drain_log.push_back((now, plan));
+                                self.cap_drain_us.fetch_add(plan.as_micros() as u64, Relaxed);
+                                probe = Some((now, now + d_drain + sm, now + plan, false));
+                                last_probe = now;
+                                self.cap_drains.fetch_add(1, Relaxed);
+                            }
                         }
                     }
                     Some((st, from, end, reset)) => {
@@ -2585,6 +2622,7 @@ impl Session {
                         if now >= from && !reset {
                             for l in &self.lanes {
                                 l.probe_min.store(u32::MAX, Relaxed);
+                                l.probe_max.store(0, Relaxed);
                             }
                             probe = Some((st, from, end, true));
                         }
@@ -2594,6 +2632,13 @@ impl Session {
                                 if self.lanes[i].alive.load(Relaxed) && pm != u32::MAX {
                                     let cand = pm as f64 / 1000.0;
                                     self.lanes[i].cap_cand_us.store(pm as u64, Relaxed);
+                                    // capfix2 observation: did the RTT hold still in the measuring window (a path that settled) or keep moving (a shared queue)?
+                                    let px = self.lanes[i].probe_max.load(Relaxed);
+                                    let spread = px.saturating_sub(pm) as u64;
+                                    self.lanes[i].cap_drain_spread_us.store(spread, Relaxed);
+                                    if spread <= 2 * self.lanes[i].cap_jit_us.load(Relaxed) + 1000 {
+                                        self.lanes[i].cap_drains_settled.fetch_add(1, Relaxed);
+                                    }
                                     if xmask & 1048576 != 0 {
                                         // c3': the path moved if this candidate differs by > 3 ms from the previous one (or, for the first, from the floor)
                                         let refv = w[i].cring.back().cloned().unwrap_or(w[i].fkeep);

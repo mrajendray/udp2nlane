@@ -695,6 +695,7 @@ impl UState {
             l.rtt_min_slot.fetch_min(rtt, Relaxed);
             l.rtt_raw.store(rtt, Relaxed);
             l.probe_min.fetch_min(rtt, Relaxed);
+            l.probe_max.fetch_max(rtt, Relaxed);
             let old = self.srtt_us.load(Relaxed);
             let srtt = if old == 0 {
                 rtt
