@@ -2595,10 +2595,9 @@ impl Session {
                             let d_drain = Duration::from_micros((2.0 * qd * 1000.0) as u64);
                             let sm = Duration::from_micros((smax.max(20.0) * 1000.0) as u64);
                             let plan = d_drain + sm + sm;
-                            while drain_log
-                                .front()
-                                .is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(30))
-                            {
+                            while drain_log.front().is_some_and(|(t, _)| {
+                                now.duration_since(*t) > Duration::from_secs(30)
+                            }) {
                                 drain_log.pop_front();
                             }
                             let spent: Duration = drain_log.iter().map(|(_, d)| *d).sum();
@@ -2606,11 +2605,13 @@ impl Session {
                             if xmask & 2097152 != 0 && spent + plan > Duration::from_millis(1500) {
                                 self.cap_drains_budget_skip.fetch_add(1, Relaxed); // one per check (every 0.5 s while held back)
                                 if let Some(t) = now.checked_sub(probe_gap) {
-                                    last_probe = t + Duration::from_millis(500); // look again in 0.5 s
+                                    last_probe = t + Duration::from_millis(500);
+                                    // look again in 0.5 s
                                 }
                             } else {
                                 drain_log.push_back((now, plan));
-                                self.cap_drain_us.fetch_add(plan.as_micros() as u64, Relaxed);
+                                self.cap_drain_us
+                                    .fetch_add(plan.as_micros() as u64, Relaxed);
                                 probe = Some((now, now + d_drain + sm, now + plan, false));
                                 last_probe = now;
                                 self.cap_drains.fetch_add(1, Relaxed);
