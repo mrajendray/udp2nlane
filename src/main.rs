@@ -6173,15 +6173,38 @@ fn vdso_check() {
     if base == 0 {
         return;
     }
-    // the vDSO is the kernel's own ELF image mapped into this process: read it in place
-    let rd = |off: usize, len: usize| -> Option<&'static [u8]> {
-        (off < 1 << 20 && len < 1 << 20)
-            .then(|| unsafe { std::slice::from_raw_parts((base + off) as *const u8, len) })
+    // the vDSO is the kernel's own ELF image mapped into this process: read it in place, but only inside its mapping as
+    // /proc/self/maps gives it (about 2 pages); an offset of an unusual layout outside it is refused (None: no warning), never read
+    let Some(len) = std::fs::read_to_string("/proc/self/maps")
+        .ok()
+        .and_then(|m| vdso_len(&m, base))
+    else {
+        return;
+    };
+    let rd = |off: usize, n: usize| -> Option<&'static [u8]> {
+        in_image(len, off, n)
+            .then(|| unsafe { std::slice::from_raw_parts((base + off) as *const u8, n) })
     };
     if elf_dyn_has_hash(rd) == Some(false) {
         metrics::VDSO_CLOCK_FAST.store(false, Relaxed);
         eprintln!("[start] warning: this kernel's vDSO has no DT_HASH (GNU_HASH only), so this static musl build reads the clock by system call (more CPU under load); use the glibc build (udp2nlane-aarch64-gnu) on this host");
     }
+}
+
+/// the length of the [vdso] mapping that starts at `base`, from /proc/self/maps text (None: not found, or it does not start at `base`)
+fn vdso_len(maps: &str, base: usize) -> Option<usize> {
+    let line = maps.lines().find(|l| l.trim_end().ends_with("[vdso]"))?;
+    let (a, b) = line.split_whitespace().next()?.split_once('-')?;
+    let (a, b) = (
+        usize::from_str_radix(a, 16).ok()?,
+        usize::from_str_radix(b, 16).ok()?,
+    );
+    (a == base && b > a).then_some(b - a)
+}
+
+/// bytes off..off+n lie inside an image of `len` bytes (no overflow)
+fn in_image(len: usize, off: usize, n: usize) -> bool {
+    off.checked_add(n).is_some_and(|e| e <= len)
 }
 
 /// does an ELF64 little-endian image have DT_HASH in its dynamic section? `rd(offset, len)` returns those bytes of the image (None = out of range).
@@ -6202,6 +6225,8 @@ fn elf_dyn_has_hash<'a>(rd: impl Fn(usize, usize) -> Option<&'a [u8]>) -> Option
         if u32::from_le_bytes(ph[..4].try_into().unwrap()) != 2 {
             continue; // not PT_DYNAMIC
         }
+        // the dynamic section is found by p_offset: in the kernel's vDSO (one image mapped from its start) p_offset equals
+        // p_vaddr minus the first PT_LOAD's p_vaddr, so the offset from the mapping's base is the right address
         let (off, size) = (u64at(ph, 8) as usize, u64at(ph, 0x20) as usize);
         let d = rd(off, size.min(16 * 256))?;
         for e in d.as_chunks::<16>().0 {
@@ -7461,13 +7486,51 @@ mod tests {
     }
 
     #[test]
+    fn vdso_reads_stay_inside_the_mapping() {
+        let maps = "7ffd1000-7ffd3000 r--p 00000000 00:00 0                          [vvar]\n\
+7ffd3000-7ffd5000 r-xp 00000000 00:00 0                          [vdso]\n";
+        assert_eq!(vdso_len(maps, 0x7ffd3000), Some(0x2000));
+        assert_eq!(
+            vdso_len(maps, 0x7ffd1000),
+            None,
+            "base is not the vdso start"
+        );
+        assert_eq!(
+            vdso_len("00400000-00401000 r-xp 0 0:0 0 /bin/x\n", 0x400000),
+            None
+        );
+        assert!(in_image(0x2000, 0x1ff0, 16));
+        assert!(!in_image(0x2000, 0x1ff1, 16));
+        assert!(!in_image(0x2000, usize::MAX, 2), "no overflow");
+        // a crafted image whose PT_DYNAMIC points past the bound: refused (None), never read
+        let mut img = elf_with_dyn(&[0x6ffffef5, 5]);
+        img[64 + 8..64 + 16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        let len = img.len();
+        assert_eq!(
+            elf_dyn_has_hash(|o, n| in_image(len, o, n).then(|| &img[o..o + n])),
+            None
+        );
+        // a phdr table past the bound: refused too
+        let mut img = elf_with_dyn(&[4]);
+        img[0x20..0x28].copy_from_slice(&0x8000u64.to_le_bytes());
+        let len = img.len();
+        assert_eq!(
+            elf_dyn_has_hash(|o, n| in_image(len, o, n).then(|| &img[o..o + n])),
+            None
+        );
+    }
+
+    #[test]
     fn vdso_of_this_host_parses() {
         let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) } as usize;
         if base == 0 {
             return;
         }
-        let r = elf_dyn_has_hash(|o, l| {
-            Some(unsafe { std::slice::from_raw_parts((base + o) as *const u8, l) })
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let len = vdso_len(&maps, base).expect("[vdso] in /proc/self/maps at AT_SYSINFO_EHDR");
+        let r = elf_dyn_has_hash(|o, n| {
+            in_image(len, o, n)
+                .then(|| unsafe { std::slice::from_raw_parts((base + o) as *const u8, n) })
         });
         assert!(
             r.is_some(),
