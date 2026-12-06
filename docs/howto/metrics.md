@@ -36,7 +36,7 @@ scrape_configs:
 | `udp2nlane_lane_transport{lane,transport,proxied}` | | the current tier of each lane |
 | `udp2nlane_relay_*`, `udp2nlane_site_info` | | relay mode: routes, channels, connected sites |
 
-### Health facts (0.1.2-obs)
+### Health facts (0.1.3)
 
 New families are labelled by the session labels plus `lane` (no `port`, so a re-dial creates no new series).
 
@@ -46,6 +46,7 @@ New families are labelled by the session labels plus `lane` (no `port`, so a re-
 | `udp2nlane_lane_cap_lane_cuts_total{lane,kind}` | a few per minute under load | this lane's cap cuts, `kind` = `delay`, `loss` or `shared` (a session-wide cut). More than 1/s for 30 s = the cap is flapping |
 | `udp2nlane_lane_cap_lane_restores_total{lane}` | rare | cuts given back because they did not lower the delay |
 | `udp2nlane_lane_cap_delay_muted{lane}`, `udp2nlane_cap_loss_only` | 0 most of the time | delay cuts are off for the lane / the session (the queue is judged the line's) |
+| `udp2nlane_lane_cap_wander_seconds{lane}` | 0 on a steady line; about the path's delay swing on a drifting one | since 0.1.3: the spread of the lane's last drain-probe RTTs, a floor on the delay-cut threshold so path drift is not cut as our queue |
 | `udp2nlane_lane_cap_floor_hits_total{lane}`, `udp2nlane_lane_cap_at_floor{lane}` | flat / 0 | cuts the floor clamped; the cap sits at its floor. Rising for long = the cap is stuck low |
 | `udp2nlane_lane_remote_info{lane,remote_ip}`, `udp2nlane_lane_remote_port{lane}` | | the far end of each lane (the port is the value) |
 | `udp2nlane_transport_level`, `_best_level` | equal | transport rank (0 udp, 1 tcp, 2 ws, 3 wss) now and the best configured; level above best = fallen back (client) |

@@ -9,60 +9,45 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
-## 0.1.2-capfix (lab build, 2026-12-06)
-0.1.2-qtarget2 plus four cap lab bits for the wander faults (consult design "capfault"). All are off by default and added to `U2N_CAPX`
-(default 464). Behaviour without them is unchanged. No wire change.
-- 16384 (a1): loss arms loss-only mode only when judged after the lane's cap has opened: limited for 8 windows in a row while its
-  8-window best rate grew less than 10 %. A start-up overshoot no longer trips it.
-- 32768 (b1): loss-only exits when the shared queue rises above 2 x max(lowest queue since entry, 5 ms) for 3 checks in a row. Before,
-  it was judged against the queue at entry, which may be the start-up overshoot.
-- 65536 (c1): after an ineffective delay cut, each lane's p90 - p10 queue spread over the last 3 s becomes a floor on the rule 4
-  threshold, decaying with a 10 s half-life. Path wander stops reading as our queue.
-- 131072 (c2, comparison only): each further ineffective cut within 30 s doubles the delay-cut mute, at most 60 s.
-- 262144 (c1', replaces c1 if it wins): the same threshold floor, but A is the p90 - p10 spread over 10 s of PATH samples: each
-  window's minimum raw RTT, taken only when the lane used < 70 % of its best rate or in the window right after an ineffective
-  cut. Five samples at least, otherwise A decays with a 10 s half-life. c1 (65536) measured the spread of srtt - floor, which includes
-  our own queue's sawtooth: on wander its threshold rose to 44-62 ms (job 334). New metrics: `udp2nlane_lane_cap_wander_seconds`
-  and `udp2nlane_lane_cap_wander_samples_total`.
-- 524288 (c3): the threshold floor A is the p90 - p10 spread of the lane's last 3-8 drain-probe candidates (the min raw RTT at
-  the end of a drain, our queue removed); fewer than 3 = 0. While the cap shows ineffective cuts (2 in 30 s) the drain probe may
-  run every 2 s instead of every 10 s. A shows in `udp2nlane_lane_cap_wander_seconds`, the probes in
-  `udp2nlane_lane_cap_drains_total`, the candidates in `udp2nlane_lane_cap_floor_candidate_seconds`.
-- 1048576 (c3', with c3): the probe rate rises (one per 2 s, for 30 s) only on the probe's own evidence: a candidate that
-  differs by more than 3 ms from the lane's previous one (the first one: from the floor). Guard candidates never move, so
-  guard keeps one probe per 10 s. Cut effects are not judged during a drain probe or for one srtt after it, since the refill
-  made cuts look ineffective (job 337: guard restores 0.5 -> 1.0 per 5 s, line queue 4.4 -> 10.4 ms).
-- Lab result so far: c1 and c1' raised the guard threshold (they learn our own queue); c2 failed guard (its mute let our queue grow
-  to 100-200 ms, and every cut then looked ineffective). See the consult design "capfault".
+## 0.1.3-rc (release candidate, 2026-12-06)
+Everything since 0.1.2: lower delay under load with UDP lanes (faster intake CoDel), the lane cap's three faults on drifting paths
+fixed, and the observability of 0.1.2-obs. **No wire change:** a 0.1.3 end talks to a 0.1.2 end. Lab numbers are from the netns
+guard cell (450 Mbit, 14 MB buffer, idle RTT 20 ms) and the wander cell (130 Mbit, 3 MB buffer, jitter 6, the path delay wandering
+W = 15 or 40 ms, one flow, iperf started 15 s before measuring); one run per arm, rounds interleaved with v0.1.2.
 
-## 0.1.2-qtarget2 (lab build, not released: fails the relative wander gate in its usual mode; 2026-12-06)
-0.1.2-obs plus a faster intake CoDel with UDP lanes. No wire change.
-- **`-codel-interval-auto` is now on by default.** With UDP lanes and `-rtt-auto` (default on), the intake CoDel interval is max(2 x the
-  largest lane RTT, 20 ms) instead of max(100 ms, 5 x RTT). CoDel answers the burst each cap cut pushes into the intake within about
-  one round trip instead of five. With TCP or WebSocket lanes nothing changes. `-codel-interval-auto 0` restores 0.1.2's interval.
-- `-cap-qfloor-ms MS` (default 5) stays a test knob, the floor of cap rule 4's delay threshold. It is not a recommended setting.
-- **Lab (guard cell, 450 Mbit, 3 rounds):**
-  - 8 streams: ping p50 33.2 -> 29.6 ms, p95 45.8 -> 41.0 ms, goodput equal (385 Mbit).
-  - Server intake p90: 16 -> 9 ms.
-  - 1 stream: goodput equal (395 vs 393 Mbit), p95 lower in every round.
-- **The trade, stated plainly.** On a drifting path with a single flow (lab wander cell: 130 Mbit, 3 MB buffer, jitter + wander),
-  0.1.2 and this build both land in one of two cap modes:
-  - **Loss-only with the line buffer full:** about 110 Mbit at 175-215 ms.
-  - **The cap holding the queue:** 40-58 Mbit at 40-65 ms.
-  This build lands in the second mode more often (5 of 6 arms against 2 of 6). It catches the flow's start-up burst at the intake, so the
-  cap no longer mistakes it for cross traffic. Delay is lower, and single-flow goodput on such paths is in the cap's hands until the cap
-  faults behind both modes are fixed (planned for 0.1.3).
+**Latency: faster intake CoDel with UDP lanes.**
+- With UDP lanes and `-rtt-auto` (default on), the intake CoDel interval is now max(2 x the largest lane RTT, 20 ms) instead of
+  max(100 ms, 5 x RTT). CoDel answers the burst each cap cut pushes into the intake within about one round trip instead of five.
+  `-codel-interval-auto 0` restores 0.1.2's interval. TCP and WebSocket lanes are unchanged.
+- Guard, 8 streams (3 rounds): ping p50 33.2 -> 29.6 ms, p95 45.8 -> 41.0 ms, goodput equal (385 Mbit); server intake p90 16 -> 9
+  ms. 1 stream: goodput equal, p95 lower in every round. The off-arm delay budget is in the design notes: about 6 ms intake + 5 ms
+  line queue over raw; this change takes most of the intake part.
+- `-cap-qfloor-ms MS` (default 5) is a test knob (the floor of cap rule 4's delay threshold), not a recommended setting.
 
-## 0.1.2-qtarget (lab build, 2026-12-06)
-0.1.2-obs plus two test knobs for the latency budget of 0.1.3 (both default to today's behaviour; no wire change):
-- `-codel-interval-auto 1`: with UDP lanes and `-rtt-auto` (default on), the intake CoDel interval is max(2 x the largest lane
-  RTT, 20 ms) instead of max(100 ms, 5 x RTT), so CoDel answers a burst (as each 20 % cap cut pushes into the intake) within
-  about one round trip instead of five.
-- `-cap-qfloor-ms MS` (default 5): the floor of cap rule 4's delay threshold, max(MS, 2 x jitter): the standing line queue the
-  cap tolerates before a delay cut.
+**The lane cap on drifting paths.** On a path whose delay drifts (wander cell), 0.1.2's cap landed in one of two bad modes: loss-only
+with the line buffer full (about 110 Mbit at 175-215 ms), or holding one flow at 40-58 of 130 Mbit because it cut the drift as if it
+were our queue. Three faults, three fixes:
+- **A start-up overshoot no longer trips loss-only mode.** Loss counts toward loss-only only once the lane's cap has *opened*:
+  limited for 8 windows in a row while its best rate grew less than 10 %. An idle second closes it again.
+  **Risk, watched in the gates:** a lane that is never cap-limited never opens, so it can never arm loss-only. The cross-traffic cell
+  is where that matters.
+- **Loss-only exits on our own queue growth again.** It exits when the shared queue rises above 2 x max(the lowest queue since
+  entry, 5 ms) for 3 checks in a row; it was judged against the queue at entry, which could be the start-up overshoot, so the
+  exit never fired.
+- **Path drift is no longer cut as our queue.** The delay threshold max(5 ms, 2 x jitter) gains a floor A: the p90 - p10 spread of
+  the lane's last 3-8 drain-probe candidates (the minimum RTT at the end of a drain, our queue removed); fewer than 3 = 0. While a
+  candidate moves by more than 3 ms from the previous one, the drain probe runs up to every 2 s (else every 10 s, as before); a
+  cut is not judged during a probe or one srtt after it. On a steady line the candidates agree (guard: 20.0-20.1 ms in every
+  probe), so A stays 0 and nothing changes. New gauge `udp2nlane_lane_cap_wander_seconds` (A).
+- Lab, rerun job 340 (3 rounds against v0.1.2):
+  - wander W15: 93 vs 79 Mbit, p50 43.5 vs 39-177 ms, p95 67 vs 364 ms;
+  - wander W40: 104 vs 87 Mbit, p50 93 vs 74-224 ms, p95 143 vs 382 ms (plain WireGuard: 119 Mbit at about 200 ms);
+  - guard 8 streams: p50 30.1 ms against 30.2 with the faster CoDel alone, probes 4-5 per minute in both.
+- Tried and dropped (lab jobs 334-336): a threshold from the spread of observed RTT (it learns our own queue, raising the guard
+  threshold to 11 ms), and an escalating mute after ineffective cuts (on guard it let our queue grow to 100-200 ms, after which
+  every cut looked ineffective).
 
-## 0.1.2-obs (prerelease, 2026-12-06)
-Observability for 0.1.3, plus two startup changes. No wire change: a 0.1.2-obs end talks to a 0.1.2 end.
+**Observability (from 0.1.2-obs):**
 - **Cap (A1):** per lane, `udp2nlane_lane_cap_lane_cuts_total{kind=delay|loss|shared}`, `_lane_restores_total`,
   `_floor_hits_total`, and the gauges `udp2nlane_lane_cap_delay_muted`, `udp2nlane_lane_cap_at_floor`,
   `udp2nlane_cap_loss_only`; the far end of each lane as `udp2nlane_lane_remote_info{remote_ip}` and
@@ -82,11 +67,15 @@ Observability for 0.1.3, plus two startup changes. No wire change: a 0.1.2-obs e
   `-threads` still wins, then `TOKIO_WORKER_THREADS`; **an invalid `TOKIO_WORKER_THREADS` (not a number, or 0) now falls
   to the auto rule instead of to 1**. `udp2nlane_workers_auto` is 1 when the rule chose.
 - **Startup line:** client and server print one line at start: version, commit, worker count and where it came from
-  (`[start] udp2nlane 0.1.2-obs (...) client: 2 workers (auto: aarch64, 4 cpus)`).
+  (`[start] udp2nlane 0.1.3-rc (...) client: 2 workers (auto: aarch64, 4 cpus)`).
 - **Wrong-build warning (D11):** a static musl build on a kernel whose vDSO has no DT_HASH (GNU_HASH only, e.g. Ubuntu's
   raspi kernels) prints one warning at start: clock reads are system calls there, use `udp2nlane-aarch64-gnu`. No
   behaviour change; gauge `udp2nlane_vdso_clock_fast`.
 - **Comment:** the cap-rule field's comment said the default was 2; it is 4.
+
+
+**Not in this release:** the rate follower (`-rate-follow`, branch `follow`) is parked: as tested it added a second limiter and
+raised delay (guard p50 +5.7 ms).
 
 ## 0.1.2 (2026-12-06)
 0.1.1 plus the 0.1.1 prereleases (weightfix, 3fix, burstfix, paceoff, clockfix, clockcut, monoclock), described one by one

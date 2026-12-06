@@ -1168,8 +1168,7 @@ struct Lane {
     cap_grow_lim: AtomicBool, // the lane counted as limited (its own signal, the growth gate) in its last window (metrics only)
     cap_lane_cuts: [AtomicU64; 3], // 0.1.2-obs A1: this lane's cap cuts by kind (0 delay, 1 loss, 2 shared), metrics only
     cap_lane_restores: AtomicU64,  // A1: effect checks that gave this lane its pre-cut cap back
-    cap_wander_us: AtomicU64, // 0.1.3 lab bit 262144 (c1'): the path's slow RTT swing A in use (after decay)
-    cap_wander_n: AtomicU64, // c1': path samples taken (windows not queue-limited by us, or right after an ineffective cut)
+    cap_wander_us: AtomicU64, // 0.1.3: the path's RTT swing A (p90 - p10 of the last 3-8 drain-probe candidates) that floors the rule 4 threshold
     cap_muted: AtomicBool, // A1: delay cuts are muted for this lane (copied from the cap loop each tick)
     cap_floor_hits: AtomicU64, // A1: cuts that the floor clamped
     cap_at_floor: AtomicBool, // A1: the cap is within 1 % of its floor
@@ -1261,7 +1260,6 @@ impl Lane {
             cap_lane_cuts: Default::default(),
             cap_lane_restores: AtomicU64::new(0),
             cap_wander_us: AtomicU64::new(0),
-            cap_wander_n: AtomicU64::new(0),
             cap_muted: AtomicBool::new(false),
             cap_floor_hits: AtomicU64::new(0),
             cap_at_floor: AtomicBool::new(false),
@@ -1323,7 +1321,7 @@ fn weight_penalty(share: Option<f64>, retxb: u64, others: &[f64], k: usize) -> u
     match share {
         Some(sh) if sh > 0.3 && retxb >= MIN_RETX_BYTES => {
             let mut o = others.to_vec();
-            o.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            o.sort_by(|a, b| a.total_cmp(b));
             let med = if o.is_empty() { 0.0 } else { o[o.len() / 2] };
             (((sh - med).max(0.0) / med.max(0.1)).min(20.0) * k as f64) as usize
         }
@@ -1821,21 +1819,16 @@ impl Session {
             slots: [f64; 12],
             slot_t0: Instant,
             slot_i: usize,
-            // 0.1.3 lab bit 16384 (a1): the lane's cap has "opened" (8 limited windows with the 8-window best grown < 10 %); only then does its loss arm loss-only
+            // 0.1.3 (a1): the lane's cap has "opened": limited for 8 windows in a row while its 8-window best rate grew < 10 %. Only loss judged
+            // while opened can arm loss-only mode, so a flow's start-up overshoot never does
             open_run: u32,
             open_ref: f64,
             opened: bool,
             last_deliv: Instant,
-            loss_open: f64, // last_loss as judged while the lane was opened (a start-up overshoot never counts)
-            // 0.1.3 lab bit 65536 (c1): the queue estimate of the last 3 s, and the path's own swing seen when a cut proved ineffective
-            qring: std::collections::VecDeque<(Instant, f64)>,
-            wander: f64,
-            wander_t: Instant,
-            // c1' (lab bit 262144): the window's minimum raw RTT, path samples of the last 10 s, and the "window right after an ineffective cut" flag
-            wmin: f64,
-            pring: std::collections::VecDeque<(Instant, f64)>,
-            after_inef: bool,
-            cring: std::collections::VecDeque<f64>, // c3 (lab bit 524288): the last 8 drain-probe candidates (min raw RTT after our queue was drained), ms
+            loss_open: f64,
+            // 0.1.3 (c3): the last 8 drain-probe candidates (min raw RTT with our queue drained), ms: their p90 - p10 spread is the path's
+            // own swing A, which floors the rule 4 threshold
+            cring: std::collections::VecDeque<f64>,
         }
         let now0 = Instant::now();
         let mut w: Vec<Win> = (0..n)
@@ -1879,12 +1872,6 @@ impl Session {
                 opened: false,
                 last_deliv: now0,
                 loss_open: 0.0,
-                qring: std::collections::VecDeque::new(),
-                wander: 0.0,
-                wander_t: now0,
-                wmin: f64::INFINITY,
-                pring: std::collections::VecDeque::new(),
-                after_inef: false,
                 cring: std::collections::VecDeque::new(),
             })
             .collect();
@@ -1894,14 +1881,10 @@ impl Session {
         let mut last_trace = Instant::now();
         let xmask: u32 = capx();
         let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
-        let mut lossonly_q0: f64 = 0.0; // shared queue (ms) when loss-only mode was entered
-        let mut lossonly_qmin: f64 = f64::INFINITY; // 0.1.3 lab bit 32768 (b1): the lowest shared queue since loss-only was entered
+        let mut lossonly_qmin: f64 = f64::INFINITY; // 0.1.3 (b1): the lowest shared queue since loss-only mode was entered
         let mut lossonly_grow: u32 = 0; // b1: consecutive checks with the shared queue above 2 x max(qmin, 5 ms)
-        let mut mute_lvl: u32 = 0; // 0.1.3 lab bit 131072 (c2): the mute x 2^lvl (at most 60 s) for further ineffective cuts within 30 s
-        let mut last_inef_t = Instant::now() - Duration::from_secs(60);
-        let mut inef_times: std::collections::VecDeque<Instant> = std::collections::VecDeque::new(); // c3: ineffective cuts of the last 30 s
-        let mut moved_until = Instant::now() - Duration::from_secs(60); // c3' (lab bit 1048576): until then the probe may run every 2 s (a candidate moved > 3 ms)
-        let mut probe_quiet_until = Instant::now() - Duration::from_secs(60); // c3': no cut-effect judging during a drain probe and one srtt after its end
+        let mut moved_until = Instant::now() - Duration::from_secs(60); // 0.1.3 (c3): until then the drain probe may run every 2 s (a candidate moved > 3 ms)
+        let mut probe_quiet_until = Instant::now() - Duration::from_secs(60); // c3: no cut-effect judging during a drain probe and one srtt after it
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
         let mut lossonly_until = Instant::now() - Duration::from_secs(1); // 0.0.56: until then delay cuts and floor probes are off (the queue is the line's, not ours)
         let mut last_probe = Instant::now() - Duration::from_secs(60);
@@ -1937,12 +1920,8 @@ impl Session {
                     w[i].opened = false;
                     w[i].open_run = 0;
                     w[i].loss_open = 0.0;
-                    w[i].qring.clear();
-                    w[i].pring.clear();
-                    w[i].wmin = f64::INFINITY;
-                    w[i].after_inef = false;
-                    w[i].wander = 0.0;
                     w[i].cring.clear();
+                    l.cap_wander_us.store(0, Relaxed);
                     w[i].t0 = now;
                     w[i].sent0 = l.d_bsent.load(Relaxed);
                     w[i].lost0 = l.d_bretx.load(Relaxed);
@@ -2004,12 +1983,6 @@ impl Session {
                     l.rtt_min_slot.store(u32::MAX, Relaxed);
                 }
                 l.cap_muted.store(now < w[i].mute, Relaxed); // A1 (metrics only)
-                if xmask & 262144 != 0 {
-                    let r = l.rtt_raw.load(Relaxed) as f64 / 1000.0;
-                    if r > 0.0 {
-                        w[i].wmin = w[i].wmin.min(r); // c1': the window's minimum raw RTT, sampled every tick
-                    }
-                }
                 let el = now.duration_since(w[i].t0);
                 if el < win {
                     continue;
@@ -2111,41 +2084,6 @@ impl Session {
                 } else {
                     w[i].open_run = 0;
                 }
-                if xmask & 262144 != 0 {
-                    // c1': a window's minimum raw RTT is the PATH's when we did not queue it: the lane used < 70 % of its best rate, or it is the
-                    // window right after an ineffective cut (the cut did not move the delay). A = p90 - p10 of those samples over 10 s (>= 5 of them),
-                    // else the last A decays with a 10 s half-life. The threshold becomes max(qfloor, 2 x jitter, A).
-                    if w[i].wmin.is_finite() && (bw_now < 0.7 * bwmax || w[i].after_inef) {
-                        let s = w[i].wmin;
-                        w[i].pring.push_back((now, s));
-                        l.cap_wander_n.fetch_add(1, Relaxed);
-                    }
-                    w[i].after_inef = false;
-                    w[i].wmin = f64::INFINITY;
-                    while w[i]
-                        .pring
-                        .front()
-                        .is_some_and(|x| now.duration_since(x.0) > Duration::from_secs(10))
-                    {
-                        w[i].pring.pop_front();
-                    }
-                    if w[i].pring.len() >= 5 {
-                        let mut v: Vec<f64> = w[i].pring.iter().map(|e| e.1).collect();
-                        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                        let k = v.len() - 1;
-                        w[i].wander = v[k * 9 / 10] - v[k / 10];
-                        w[i].wander_t = now;
-                    }
-                }
-                // c1: keep the queue estimate of the last 3 s
-                w[i].qring.push_back((now, delay));
-                while w[i]
-                    .qring
-                    .front()
-                    .is_some_and(|x| now.duration_since(x.0) > Duration::from_secs(3))
-                {
-                    w[i].qring.pop_front();
-                }
                 l.cap_loss_milli
                     .store((w[i].last_loss * 1000.0) as u64, Relaxed);
                 let prev_cap = cap[i];
@@ -2172,30 +2110,21 @@ impl Session {
                     }
                     w[i].prev_raw = raw;
                     let mut js: Vec<f64> = w[i].jit.to_vec();
-                    js.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    js.sort_by(|a, b| a.total_cmp(b));
                     jitter4 = js[10];
                     thr4 = self.cfg.cap_qfloor_ms.max(2.0 * jitter4);
-                    if xmask & (65536 | 262144) != 0 {
-                        // c1 / c1': the path's own slow swing, decaying with a 10 s half-life
-                        let age = now.duration_since(w[i].wander_t).as_secs_f64();
-                        let a = w[i].wander * 0.5f64.powf(age / 10.0);
-                        l.cap_wander_us.store((a * 1000.0) as u64, Relaxed);
-                        thr4 = thr4.max(a);
-                    }
-                    if xmask & 524288 != 0 {
-                        // c3: the path's swing from drain-probe candidates only (each one taken with our queue drained): p90 - p10 of the last
-                        // 3-8 candidates; fewer than 3 = 0 (today's threshold)
-                        let a = if w[i].cring.len() >= 3 {
-                            let mut v: Vec<f64> = w[i].cring.iter().cloned().collect();
-                            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                            let k = v.len() - 1;
-                            v[k * 9 / 10] - v[k / 10]
-                        } else {
-                            0.0
-                        };
-                        l.cap_wander_us.store((a * 1000.0) as u64, Relaxed);
-                        thr4 = thr4.max(a);
-                    }
+                    // c3: the path's own swing A from drain-probe candidates only (each taken with our queue drained): p90 - p10 of the last 3-8;
+                    // fewer than 3 = 0. On a steady line the candidates agree (A ~ 0); on a drifting path A tracks the drift, so the drift is not cut as our queue
+                    let a = if w[i].cring.len() >= 3 {
+                        let mut v: Vec<f64> = w[i].cring.iter().cloned().collect();
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        let k = v.len() - 1;
+                        v[k * 9 / 10] - v[k / 10]
+                    } else {
+                        0.0
+                    };
+                    l.cap_wander_us.store((a * 1000.0) as u64, Relaxed);
+                    thr4 = thr4.max(a);
                     let qi = w[i].qi;
                     let q3_ago = w[i].qh[(qi + 1) % 4]; // oldest of the 4 stored (3 windows before the one being added)
                     w[i].qh[qi] = delay;
@@ -2216,20 +2145,16 @@ impl Session {
                     .map(|l| l.cap_q_us.load(Relaxed) as f64 / 1000.0)
                     .sum();
                 if xmask & 128 != 0 && now < lossonly_until {
-                    if xmask & 32768 != 0 {
-                        // b1: growth is judged against the lowest shared queue since entry (the queue at entry may be a start-up overshoot), 3 checks in a row
-                        lossonly_qmin = lossonly_qmin.min(qsum_ms);
-                        lossonly_grow = if qsum_ms > 2.0 * lossonly_qmin.max(5.0) {
-                            lossonly_grow + 1
-                        } else {
-                            0
-                        };
-                        if lossonly_grow >= 3 {
-                            lossonly_until = now;
-                            lossonly_grow = 0;
-                        }
-                    } else if qsum_ms > 2.0 * lossonly_q0.max(5.0) {
+                    // b1: growth is judged against the lowest shared queue since entry (the queue at entry may be a start-up overshoot), 3 checks in a row
+                    lossonly_qmin = lossonly_qmin.min(qsum_ms);
+                    lossonly_grow = if qsum_ms > 2.0 * lossonly_qmin.max(5.0) {
+                        lossonly_grow + 1
+                    } else {
+                        0
+                    };
+                    if lossonly_grow >= 3 {
                         lossonly_until = now;
+                        lossonly_grow = 0;
                     }
                 } // the queue grew while we stopped cutting: it is ours, leave loss-only mode
                 let qcur = if xmask & 2048 != 0 {
@@ -2264,12 +2189,13 @@ impl Session {
                 };
                 if self.cfg.cap_rule == 4
                     && w[i].eff_left > 0
-                    && !(xmask & 1048576 != 0 && (probe.is_some() || now < probe_quiet_until))
+                    && probe.is_none()
+                    && now >= probe_quiet_until
                 {
+                    // c3: a cut is not judged during a drain probe or one srtt after it (the refill made cuts look ineffective)
                     w[i].eff_left -= 1;
                     if w[i].eff_left == 0 && xmask & 128 != 0 && qcur <= eff_f * w[i].eff_q {
                         inef = 0;
-                        mute_lvl = 0; // c2: an effective cut resets the escalation
                     }
                     if w[i].eff_left == 0 && qcur > eff_f * w[i].eff_q {
                         if xmask & 128 != 0 {
@@ -2289,57 +2215,20 @@ impl Session {
                                 self.cap_restores.fetch_add(1, Relaxed);
                             }
                             inef += 1;
-                            if xmask & 524288 != 0 {
-                                inef_times.push_back(now); // c3: evidence that raises the probe rate
-                            }
-                            if xmask & 262144 != 0 {
-                                for x in w.iter_mut() {
-                                    x.after_inef = true; // c1': the next window of every lane samples the path
-                                }
-                            }
-                            if xmask & 65536 != 0 {
-                                // c1: the cut did not move the queue, so the swing of the last 3 s is the path's: p90 - p10 of each lane's queue estimate
-                                for x in w.iter_mut() {
-                                    if x.qring.len() >= 5 {
-                                        let mut v: Vec<f64> = x.qring.iter().map(|e| e.1).collect();
-                                        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                                        let k = v.len() - 1;
-                                        let spread = v[k * 9 / 10] - v[k / 10];
-                                        let age = now.duration_since(x.wander_t).as_secs_f64();
-                                        x.wander = (x.wander * 0.5f64.powf(age / 10.0)).max(spread);
-                                        x.wander_t = now;
-                                    }
-                                }
-                            }
-                            let lossy = if xmask & 16384 != 0 {
-                                w.iter().any(|x| x.loss_open > 0.0) // a1: only loss judged after the lane's cap opened
-                            } else {
-                                w.iter().any(|x| x.last_loss > 0.0)
-                            };
-                            if inef >= 2 && xmask & 4096 == 0 && lossy {
+                            if inef >= 2 && xmask & 4096 == 0 && w.iter().any(|x| x.loss_open > 0.0)
+                            {
+                                // a1: only loss judged after the lane's cap opened (a start-up overshoot is not a shared buffer)
                                 lossonly_until = now + Duration::from_secs(30);
-                                lossonly_q0 = qsum_ms;
                                 lossonly_qmin = qsum_ms;
                                 lossonly_grow = 0;
                                 inef = 0;
                             } // entry needs real loss (retransmits minus spurious ones) on some lane: a shared buffer under cross traffic drops, our own standing queue does not
                         }
-                        let mut mute_for = if xmask & 64 != 0 && floor.is_finite() {
+                        let mute_for = if xmask & 64 != 0 && floor.is_finite() {
                             Duration::from_millis(((20.0 * floor) as u64).max(1000))
                         } else {
                             Duration::from_secs(5)
                         };
-                        if xmask & 131072 != 0 {
-                            // c2 (comparison arm): each further ineffective cut within 30 s doubles the mute (from the default above), at most 60 s
-                            mute_lvl = if now.duration_since(last_inef_t) < Duration::from_secs(30)
-                            {
-                                (mute_lvl + 1).min(4)
-                            } else {
-                                0
-                            };
-                            last_inef_t = now;
-                            mute_for = (mute_for * (1u32 << mute_lvl)).min(Duration::from_secs(60));
-                        }
                         for j in 0..n {
                             if xmask & 1 != 0 && j != i {
                                 continue;
@@ -2538,21 +2427,9 @@ impl Session {
                                     && !w[i].slot_unlim
                                     && now.duration_since(w[i].fkeep_t) >= Duration::from_secs(10)
                             });
-                        // c3: while the cap shows ineffective cuts (2 in 30 s), probe up to every 2 s to collect path samples; otherwise every 10 s as before
-                        while inef_times
-                            .front()
-                            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(30))
-                        {
-                            inef_times.pop_front();
-                        }
-                        let probe_gap = if xmask & 1048576 != 0 {
-                            // c3': only the probe's own evidence raises the rate (guard candidates never move)
-                            if now < moved_until {
-                                Duration::from_secs(2)
-                            } else {
-                                Duration::from_secs(10)
-                            }
-                        } else if xmask & 524288 != 0 && inef_times.len() >= 2 {
+                        // c3: while the path moves (a probe candidate differed by > 3 ms from the lane's previous one), probe up to every 2 s to keep A
+                        // current; otherwise every 10 s as before (steady-line candidates never move)
+                        let probe_gap = if now < moved_until {
                             Duration::from_secs(2)
                         } else {
                             Duration::from_secs(10)
@@ -2594,18 +2471,14 @@ impl Session {
                                 if self.lanes[i].alive.load(Relaxed) && pm != u32::MAX {
                                     let cand = pm as f64 / 1000.0;
                                     self.lanes[i].cap_cand_us.store(pm as u64, Relaxed);
-                                    if xmask & 1048576 != 0 {
-                                        // c3': the path moved if this candidate differs by > 3 ms from the previous one (or, for the first, from the floor)
-                                        let refv = w[i].cring.back().cloned().unwrap_or(w[i].fkeep);
-                                        if refv.is_finite() && (cand - refv).abs() > 3.0 {
-                                            moved_until = now + Duration::from_secs(30);
-                                        }
+                                    // c3: the path moved if this candidate differs by > 3 ms from the previous one (the first one: from the floor)
+                                    let refv = w[i].cring.back().cloned().unwrap_or(w[i].fkeep);
+                                    if refv.is_finite() && (cand - refv).abs() > 3.0 {
+                                        moved_until = now + Duration::from_secs(30);
                                     }
-                                    if xmask & 524288 != 0 {
-                                        w[i].cring.push_back(cand); // c3
-                                        if w[i].cring.len() > 8 {
-                                            w[i].cring.pop_front();
-                                        }
+                                    w[i].cring.push_back(cand);
+                                    if w[i].cring.len() > 8 {
+                                        w[i].cring.pop_front();
                                     }
                                     if cand > w[i].fkeep + 5.0 {
                                         w[i].fkeep = cand; // it did not come back down: the path moved, not a queue of ours
@@ -2708,7 +2581,7 @@ impl Session {
                     .filter(|&j| j != i)
                     .filter_map(|j| share[j])
                     .collect();
-                others.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                others.sort_by(|a, b| a.total_cmp(b));
                 let med = if others.is_empty() {
                     0.0
                 } else {
