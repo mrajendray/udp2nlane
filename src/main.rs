@@ -1900,6 +1900,8 @@ impl Session {
         let mut mute_lvl: u32 = 0; // 0.1.3 lab bit 131072 (c2): the mute x 2^lvl (at most 60 s) for further ineffective cuts within 30 s
         let mut last_inef_t = Instant::now() - Duration::from_secs(60);
         let mut inef_times: std::collections::VecDeque<Instant> = std::collections::VecDeque::new(); // c3: ineffective cuts of the last 30 s
+        let mut moved_until = Instant::now() - Duration::from_secs(60); // c3' (lab bit 1048576): until then the probe may run every 2 s (a candidate moved > 3 ms)
+        let mut probe_quiet_until = Instant::now() - Duration::from_secs(60); // c3': no cut-effect judging during a drain probe and one srtt after its end
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
         let mut lossonly_until = Instant::now() - Duration::from_secs(1); // 0.0.56: until then delay cuts and floor probes are off (the queue is the line's, not ours)
         let mut last_probe = Instant::now() - Duration::from_secs(60);
@@ -2260,7 +2262,10 @@ impl Session {
                 } else {
                     (10u32, 0.9)
                 };
-                if self.cfg.cap_rule == 4 && w[i].eff_left > 0 {
+                if self.cfg.cap_rule == 4
+                    && w[i].eff_left > 0
+                    && !(xmask & 1048576 != 0 && (probe.is_some() || now < probe_quiet_until))
+                {
                     w[i].eff_left -= 1;
                     if w[i].eff_left == 0 && xmask & 128 != 0 && qcur <= eff_f * w[i].eff_q {
                         inef = 0;
@@ -2540,7 +2545,14 @@ impl Session {
                         {
                             inef_times.pop_front();
                         }
-                        let probe_gap = if xmask & 524288 != 0 && inef_times.len() >= 2 {
+                        let probe_gap = if xmask & 1048576 != 0 {
+                            // c3': only the probe's own evidence raises the rate (guard candidates never move)
+                            if now < moved_until {
+                                Duration::from_secs(2)
+                            } else {
+                                Duration::from_secs(10)
+                            }
+                        } else if xmask & 524288 != 0 && inef_times.len() >= 2 {
                             Duration::from_secs(2)
                         } else {
                             Duration::from_secs(10)
@@ -2582,6 +2594,13 @@ impl Session {
                                 if self.lanes[i].alive.load(Relaxed) && pm != u32::MAX {
                                     let cand = pm as f64 / 1000.0;
                                     self.lanes[i].cap_cand_us.store(pm as u64, Relaxed);
+                                    if xmask & 1048576 != 0 {
+                                        // c3': the path moved if this candidate differs by > 3 ms from the previous one (or, for the first, from the floor)
+                                        let refv = w[i].cring.back().cloned().unwrap_or(w[i].fkeep);
+                                        if refv.is_finite() && (cand - refv).abs() > 3.0 {
+                                            moved_until = now + Duration::from_secs(30);
+                                        }
+                                    }
                                     if xmask & 524288 != 0 {
                                         w[i].cring.push_back(cand); // c3
                                         if w[i].cring.len() > 8 {
@@ -2595,6 +2614,12 @@ impl Session {
                                 }
                                 w[i].fkeep_t = now;
                             }
+                            let smax_now = (0..n)
+                                .filter(|&j| self.lanes[j].alive.load(Relaxed))
+                                .map(|j| self.lanes[j].rtt_us.load(Relaxed) as u64)
+                                .max()
+                                .unwrap_or(0);
+                            probe_quiet_until = now + Duration::from_micros(smax_now.max(20_000));
                             probe = None;
                         }
                     }

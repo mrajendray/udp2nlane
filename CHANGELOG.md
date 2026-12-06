@@ -28,6 +28,10 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
   the end of a drain, our queue removed); fewer than 3 = 0. While the cap shows ineffective cuts (2 in 30 s) the drain probe may
   run every 2 s instead of every 10 s. A shows in `udp2nlane_lane_cap_wander_seconds`, the probes in
   `udp2nlane_lane_cap_drains_total`, the candidates in `udp2nlane_lane_cap_floor_candidate_seconds`.
+- 1048576 (c3', with c3): the probe rate rises (one per 2 s, for 30 s) only on the probe's own evidence: a candidate that
+  differs by more than 3 ms from the lane's previous one (the first one: from the floor). Guard candidates never move, so
+  guard keeps one probe per 10 s. Cut effects are not judged during a drain probe or for one srtt after it, since the refill
+  made cuts look ineffective (job 337: guard restores 0.5 -> 1.0 per 5 s, line queue 4.4 -> 10.4 ms).
 - Lab result so far: c1 and c1' raised the guard threshold (they learn our own queue); c2 failed guard (its mute let our queue grow
   to 100-200 ms, and every cut then looked ineffective). See the consult design "capfault".
 
