@@ -52,7 +52,7 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-transport auto` | the fibre site (UDP, TCP, ws, wss with probe-back) | derived from the addresses given | `auto` needs several addresses to fall back to; a single-address deployment has nothing to switch to |
 | `-lanes 2` | small router (MT7981B, 2 cores) | 4 | a router has two cores; more lanes only add per-lane work |
 | `-hedge 0` | small router | 1 | hedging doubles fast-path datagrams, which costs CPU the router does not have; the default is for hosts with spare cores |
-| `-threads 1` | router | 1 | same as the default |
+| `-threads 1` | router | auto (1 on a 2-core router) | same as the default |
 
 All other recipe flags (`-lowat 65536 -fast 150 -batch 32 -hedge 1 -cc bbr`) are the defaults, so a recipe line only needs the addresses, the keys and the line-specific rate.
 

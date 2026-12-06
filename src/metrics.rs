@@ -6,6 +6,12 @@ use std::sync::atomic::Ordering::Relaxed;
 
 /// sessions of a client process (a server reads its session map instead)
 pub static CLIENT_SESSIONS: Mutex<Vec<Arc<Session>>> = Mutex::new(Vec::new());
+/// the server's UDP lane listen sockets (shared by every UDP lane of every session): socket_drops_total{socket="listen"}
+pub static LISTEN_UDP_FDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// D12: 1 when the worker count was chosen by the auto rule (no -threads, no valid TOKIO_WORKER_THREADS)
+pub static WORKERS_AUTO: AtomicBool = AtomicBool::new(false);
+/// D11: 0 when clock reads are syscalls (a static musl build on a vDSO without DT_HASH), 1 otherwise
+pub static VDSO_CLOCK_FAST: AtomicBool = AtomicBool::new(true);
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 type Labeled = (String, Arc<Session>);
@@ -55,6 +61,27 @@ impl Out {
                     "{name}{{{l},lane=\"{}\",port=\"{}\"}} {}",
                     ln.idx,
                     ln.lport.load(Relaxed),
+                    num(f(s, ln))
+                );
+            }
+        }
+    }
+    /// a family with one sample per lane, labelled by the lane index only (0.1.2-obs: no `port` label, so a re-dial creates no series)
+    fn per_lane_idx(
+        &mut self,
+        name: &str,
+        typ: &str,
+        help: &str,
+        ss: &[Labeled],
+        f: impl Fn(&Session, &Lane) -> f64,
+    ) {
+        self.head(name, typ, help);
+        for (l, s) in ss {
+            for ln in &s.lanes {
+                let _ = writeln!(
+                    self.s,
+                    "{name}{{{l},lane=\"{}\"}} {}",
+                    ln.idx,
                     num(f(s, ln))
                 );
             }
@@ -141,6 +168,35 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
             num(sy)
         );
     }
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        let m = h.metrics();
+        o.head("udp2nlane_workers", "gauge", "tokio worker threads");
+        let _ = writeln!(o.s, "udp2nlane_workers {}", m.num_workers());
+        o.head(
+            "udp2nlane_worker_busy_seconds_total",
+            "counter",
+            "time each tokio worker spent busy (rate near 1 = that worker is the ceiling)",
+        );
+        for i in 0..m.num_workers() {
+            let _ = writeln!(
+                o.s,
+                "udp2nlane_worker_busy_seconds_total{{worker=\"{i}\"}} {}",
+                num(m.worker_total_busy_duration(i).as_secs_f64())
+            );
+        }
+    }
+    o.head("udp2nlane_workers_auto", "gauge", "1 if the worker count was chosen by the auto rule (no -threads, no valid TOKIO_WORKER_THREADS)");
+    let _ = writeln!(
+        o.s,
+        "udp2nlane_workers_auto {}",
+        WORKERS_AUTO.load(Relaxed) as u8
+    );
+    o.head("udp2nlane_vdso_clock_fast", "gauge", "0 if clock reads are system calls (a static musl build on a kernel whose vDSO has no DT_HASH: use the -gnu build), else 1");
+    let _ = writeln!(
+        o.s,
+        "udp2nlane_vdso_clock_fast {}",
+        VDSO_CLOCK_FAST.load(Relaxed) as u8
+    );
     o.head(
         "udp2nlane_uptime_seconds",
         "gauge",
@@ -243,8 +299,23 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ),
         (
             "udp2nlane_intake_queue_peak_bytes",
-            "peak bytes in the intake queue",
-            |s| s.iq_peak.load(Relaxed) as f64,
+            "bytes, peak over the last 5-10 s (up to 0.1.2: since start; that value is udp2nlane_intake_queue_peak_bytes_total_max)",
+            |s| s.iq_peak.get() as f64,
+        ),
+        (
+            "udp2nlane_intake_queue_peak_bytes_total_max",
+            "bytes, peak of the intake queue since start",
+            |s| s.iq_peak_all_now() as f64,
+        ),
+        (
+            "udp2nlane_intake_sojourn_max_seconds",
+            "longest time a datagram waited in the intake queue, over the last 5-10 s",
+            |s| s.iq_sojourn_max.get() as f64 / 1e9,
+        ),
+        (
+            "udp2nlane_cap_loss_only",
+            "1 while the lane cap is in loss-only mode (delay cuts and drain probes off: the queue is judged the line's, not ours)",
+            |s| s.cap_lossonly.load(Relaxed) as u8 as f64,
         ),
         (
             "udp2nlane_hold_max_seconds",
@@ -411,6 +482,134 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ),
     ] {
         o.per_lane(name, "counter", help, ss, f);
+    }
+    // 0.1.2-obs A1/A2: per lane, labelled by the lane index only
+    o.head("udp2nlane_lane_cap_lane_cuts_total", "counter", "this lane's cap cuts by kind (delay, loss, shared = a session-wide cut); a cut for both loss and delay counts in both");
+    for (lb, s) in ss {
+        for ln in &s.lanes {
+            for (k, kind) in ["delay", "loss", "shared"].iter().enumerate() {
+                let _ = writeln!(
+                    o.s,
+                    "udp2nlane_lane_cap_lane_cuts_total{{{lb},lane=\"{}\",kind=\"{kind}\"}} {}",
+                    ln.idx,
+                    ln.cap_lane_cuts[k].load(Relaxed)
+                );
+            }
+        }
+    }
+    for (name, typ, help, f) in [
+        ("udp2nlane_lane_cap_lane_restores_total", "counter", "effect checks that gave this lane its pre-cut cap back (the cut did not lower the delay)", (|_: &Session, l: &Lane| l.cap_lane_restores.load(Relaxed) as f64) as fn(&Session, &Lane) -> f64),
+        ("udp2nlane_lane_cap_delay_muted", "gauge", "1 while delay cuts are muted for this lane (its last cut did not lower the delay)", |_, l| l.cap_muted.load(Relaxed) as u8 as f64),
+        ("udp2nlane_lane_cap_floor_hits_total", "counter", "cap cuts of this lane that the floor clamped", |_, l| l.cap_floor_hits.load(Relaxed) as f64),
+        ("udp2nlane_lane_cap_at_floor", "gauge", "1 if this lane's cap is within 1 % of its floor", |_, l| l.cap_at_floor.load(Relaxed) as u8 as f64),
+        ("udp2nlane_lane_state", "gauge", "lane state: 0 down, 1 dialing, 2 up, 3 resting, 4 parked (up, parked by the re-dial rule)", |_, l| crate::lane_state(l.alive.load(Relaxed), l.dialing.load(Relaxed), l.resting.load(Relaxed), l.parked_until.load(Relaxed) > mono_ns()) as f64),
+        ("udp2nlane_lane_remote_port", "gauge", "the far end's port of the lane's current connection (0 = none yet)", |_, l| l.remote.lock().unwrap().map(|a| a.port()).unwrap_or(0) as f64),
+    ] {
+        o.per_lane_idx(name, typ, help, ss, f);
+    }
+    o.head("udp2nlane_lane_remote_info", "gauge", "the far end's address of the lane's current connection (behind -behind-proxy: the proxy); value 1");
+    for (lb, s) in ss {
+        for ln in &s.lanes {
+            if let Some(a) = *ln.remote.lock().unwrap() {
+                let _ = writeln!(
+                    o.s,
+                    "udp2nlane_lane_remote_info{{{lb},lane=\"{}\",remote_ip=\"{}\"}} 1",
+                    ln.idx,
+                    a.ip().to_canonical()
+                );
+            }
+        }
+    }
+    // A2: transport fallback (client sessions only)
+    let fbs: Vec<(&String, Arc<crate::Fb>)> = ss
+        .iter()
+        .filter_map(|(l, s)| s.fb.get().map(|f| (l, f.clone())))
+        .collect();
+    for (name, typ, help, f) in [
+        (
+            "udp2nlane_transport_level",
+            "gauge",
+            "the session's transport, by rank: 0 udp, 1 tcp, 2 ws, 3 wss",
+            (|f: &crate::Fb| crate::rank(f.level.load(Relaxed)) as f64) as fn(&crate::Fb) -> f64,
+        ),
+        (
+            "udp2nlane_transport_best_level",
+            "gauge",
+            "the best configured transport, same ranks: transport_level above it = fallen back",
+            |f| crate::rank(f.best) as f64,
+        ),
+        (
+            "udp2nlane_transport_fallbacks_total",
+            "counter",
+            "steps down to a worse transport",
+            |f| f.fallbacks.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_transport_next_probe_seconds",
+            "gauge",
+            "seconds until the next probe of a better transport (0 = none due)",
+            |f| {
+                let d = f.next_probe.load(Relaxed);
+                if d == 0 {
+                    0.0
+                } else {
+                    (d - mono_ns()).max(0) as f64 / 1e9
+                }
+            },
+        ),
+    ] {
+        o.head(name, typ, help);
+        for (l, fb) in &fbs {
+            let _ = writeln!(o.s, "{name}{{{l}}} {}", num(f(fb)));
+        }
+    }
+    o.head(
+        "udp2nlane_transport_probes_total",
+        "counter",
+        "probes of a better transport by result",
+    );
+    for (l, fb) in &fbs {
+        for (k, r) in ["ok", "fail"].iter().enumerate() {
+            let _ = writeln!(
+                o.s,
+                "udp2nlane_transport_probes_total{{{l},result=\"{r}\"}} {}",
+                fb.probes[k].load(Relaxed)
+            );
+        }
+    }
+    // A2: kernel drops on our own UDP sockets only (/proc/self/net/udp lists every socket of the network namespace)
+    let mut drops = std::collections::HashMap::new();
+    for f in ["/proc/self/net/udp", "/proc/self/net/udp6"] {
+        if let Ok(t) = std::fs::read_to_string(f) {
+            parse_udp_drops(&t, &mut drops);
+        }
+    }
+    o.head("udp2nlane_socket_drops_total", "counter", "datagrams the kernel dropped on our own UDP sockets before we read them (receive buffer full): local = the WireGuard side, lane = a client UDP lane's socket, listen = the server's UDP lane socket");
+    let dr = |fd: i32| sock_inode(fd).and_then(|i| drops.get(&i).copied());
+    for (lb, s) in ss {
+        if let Some(d) = dr(s.udp.as_raw_fd()) {
+            let _ = writeln!(
+                o.s,
+                "udp2nlane_socket_drops_total{{{lb},socket=\"local\"}} {d}"
+            );
+        }
+        for ln in &s.lanes {
+            if let Some(d) = dr(ln.ufd.load(Relaxed)) {
+                let _ = writeln!(
+                    o.s,
+                    "udp2nlane_socket_drops_total{{{lb},socket=\"lane\",lane=\"{}\"}} {d}",
+                    ln.idx
+                );
+            }
+        }
+    }
+    for fd in LISTEN_UDP_FDS.lock().unwrap().iter() {
+        if let Some(d) = dr(*fd) {
+            let _ = writeln!(
+                o.s,
+                "udp2nlane_socket_drops_total{{socket=\"listen\",fd=\"{fd}\"}} {d}"
+            );
+        }
     }
     // transport of each lane's current connection (one series per lane, value 1)
     o.head("udp2nlane_lane_transport", "gauge", "transport of the lane's current connection (tcp, ws, wss); proxied=1 when -behind-proxy is on");
@@ -696,6 +895,30 @@ pub async fn serve(
             let _ = c.write_all(resp.as_bytes()).await;
             let _ = c.shutdown().await;
         });
+    }
+}
+
+/// the inode of a socket fd (the key of /proc/net/udp); None for -1 or a closed fd
+fn sock_inode(fd: i32) -> Option<u64> {
+    if fd < 0 {
+        return None;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st.st_ino as u64)
+}
+
+/// /proc/net/udp or udp6 text -> inode: drops (columns: sl local rem st tx:rx tr:when retrnsmt uid timeout inode ref pointer drops)
+pub(crate) fn parse_udp_drops(text: &str, out: &mut std::collections::HashMap<u64, u64>) {
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 13 {
+            continue;
+        }
+        if let (Ok(ino), Ok(d)) = (f[9].parse::<u64>(), f[12].parse::<u64>()) {
+            if ino != 0 {
+                out.insert(ino, d);
+            }
+        }
     }
 }
 

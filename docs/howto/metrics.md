@@ -36,6 +36,28 @@ scrape_configs:
 | `udp2nlane_lane_transport{lane,transport,proxied}` | | the current tier of each lane |
 | `udp2nlane_relay_*`, `udp2nlane_site_info` | | relay mode: routes, channels, connected sites |
 
+### Health facts (0.1.2-obs)
+
+New families are labelled by the session labels plus `lane` (no `port`, so a re-dial creates no new series).
+
+| Metric | Healthy | Meaning |
+|---|---|---|
+| `udp2nlane_lane_state{lane}` | 2 | 0 down, 1 dialing, 2 up, 3 resting, 4 parked (up, but the re-dial rule parked it) |
+| `udp2nlane_lane_cap_lane_cuts_total{lane,kind}` | a few per minute under load | this lane's cap cuts, `kind` = `delay`, `loss` or `shared` (a session-wide cut). More than 1/s for 30 s = the cap is flapping |
+| `udp2nlane_lane_cap_lane_restores_total{lane}` | rare | cuts given back because they did not lower the delay |
+| `udp2nlane_lane_cap_delay_muted{lane}`, `udp2nlane_cap_loss_only` | 0 most of the time | delay cuts are off for the lane / the session (the queue is judged the line's) |
+| `udp2nlane_lane_cap_floor_hits_total{lane}`, `udp2nlane_lane_cap_at_floor{lane}` | flat / 0 | cuts the floor clamped; the cap sits at its floor. Rising for long = the cap is stuck low |
+| `udp2nlane_lane_remote_info{lane,remote_ip}`, `udp2nlane_lane_remote_port{lane}` | | the far end of each lane (the port is the value) |
+| `udp2nlane_transport_level`, `_best_level` | equal | transport rank (0 udp, 1 tcp, 2 ws, 3 wss) now and the best configured; level above best = fallen back (client) |
+| `udp2nlane_transport_fallbacks_total`, `_probes_total{result}`, `_next_probe_seconds` | | fallback steps, probes of the better transport, time to the next probe (client) |
+| `udp2nlane_socket_drops_total{socket}` | 0 | datagrams the kernel dropped on OUR UDP sockets before we read them (`local`, `lane`, `listen`): the host is the ceiling |
+| `udp2nlane_worker_busy_seconds_total{worker}` | rate below 0.9 | busy time per tokio worker; a worker near 1.0 is the ceiling (try `-threads 2` on a multi-core host) |
+| `udp2nlane_workers`, `udp2nlane_workers_auto` | | worker threads; 1 if the count came from the auto rule |
+| `udp2nlane_process_cpu_seconds_total{mode}` | | CPU of the process, user and system |
+| `udp2nlane_intake_queue_peak_bytes` | | peak bytes in the intake queue over the last 5-10 s (up to 0.1.2: since start, now `_total_max`) |
+| `udp2nlane_intake_sojourn_max_seconds` | below 20 ms | the longest wait in the intake queue over the last 5-10 s: queueing delay inside the tool |
+| `udp2nlane_vdso_clock_fast` | 1 | 0 = clock reads are system calls (static musl build on a kernel whose vDSO lacks DT_HASH): use the `-gnu` build |
+
 Histograms have buckets 1, 2, 5, 10, 20, 50, 100, 200, 500 ms and no `_sum`.
 
 ## The stats line

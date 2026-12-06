@@ -9,6 +9,33 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.2-obs (prerelease, 2026-12-06)
+Observability for 0.1.3, plus two startup changes. No wire change: a 0.1.2-obs end talks to a 0.1.2 end.
+- **Cap (A1):** per lane, `udp2nlane_lane_cap_lane_cuts_total{kind=delay|loss|shared}`, `_lane_restores_total`,
+  `_floor_hits_total`, and the gauges `udp2nlane_lane_cap_delay_muted`, `udp2nlane_lane_cap_at_floor`,
+  `udp2nlane_cap_loss_only`; the far end of each lane as `udp2nlane_lane_remote_info{remote_ip}` and
+  `udp2nlane_lane_remote_port` (the port is the value, so a re-dial makes no series).
+- **Health (A2):** `udp2nlane_lane_state` (0 down, 1 dialing, 2 up, 3 resting, 4 parked); the client's transport fallback
+  (`udp2nlane_transport_level`, `_best_level`, `_fallbacks_total`, `_probes_total{result}`, `_next_probe_seconds`);
+  `udp2nlane_socket_drops_total` (kernel drops on this process's own UDP sockets only, from `/proc/self/net/udp{,6}`);
+  `udp2nlane_worker_busy_seconds_total{worker}` and `udp2nlane_workers`.
+- **Intake (A3):** `udp2nlane_intake_queue_peak_bytes` and `iq_peak=` in the stats line **now mean the peak over the last
+  5-10 s** (they were the peak since start and never decayed, so one stall showed forever); the since-start value is
+  `udp2nlane_intake_queue_peak_bytes_total_max`. New: `udp2nlane_intake_sojourn_max_seconds` (longest intake wait over
+  5-10 s; one relaxed atomic per dequeued datagram, the only per-packet addition). The intake cap check is one atomic
+  step, so concurrent callers can no longer push the queue a few datagrams past its cap.
+- **Workers (D12):** with neither `-threads` nor `TOKIO_WORKER_THREADS`, the count is chosen at start: 1 on x86;
+  on other arches **2 from 4 cpus up** (a Pi 4 went 146 -> 195 Mbit with two), else 1 (a 2-core router keeps a core
+  for WireGuard). x86 and 2-core routers do not change; **aarch64 hosts with 4+ cpus now default to 2 workers**.
+  `-threads` still wins, then `TOKIO_WORKER_THREADS`; **an invalid `TOKIO_WORKER_THREADS` (not a number, or 0) now falls
+  to the auto rule instead of to 1**. `udp2nlane_workers_auto` is 1 when the rule chose.
+- **Startup line:** client and server print one line at start: version, commit, worker count and where it came from
+  (`[start] udp2nlane 0.1.2-obs (...) client: 2 workers (auto: aarch64, 4 cpus)`).
+- **Wrong-build warning (D11):** a static musl build on a kernel whose vDSO has no DT_HASH (GNU_HASH only, e.g. Ubuntu's
+  raspi kernels) prints one warning at start: clock reads are system calls there, use `udp2nlane-aarch64-gnu`. No
+  behaviour change; gauge `udp2nlane_vdso_clock_fast`.
+- **Comment:** the cap-rule field's comment said the default was 2; it is 4.
+
 ## 0.1.2 (2026-12-06)
 0.1.1 plus the 0.1.1 prereleases (weightfix, 3fix, burstfix, paceoff, clockfix, clockcut, monoclock), described one by one
 below. No wire change. Not in it: the lane cap ceiling without `-rate-total` (3fix's third fix) and the cap trap change; both

@@ -368,7 +368,7 @@ struct Cfg {
     transport: String, // -transport tcp|ws|wss|auto (client): auto starts at the lowest transport that has an address and falls back upward
     probe_s: u64, // -probe-s N (test knob): the first probe of a better transport N seconds after a fallback (default 60); later 2x, 4x, 8x, capped at 10x
     behind_proxy: bool, // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
-    cap_rule: u8, // -cap-rule 0|1|2|3 (default 2; 3 = the delay branch anchors the cap on the lane's delivery rate: cap = min(cap, 0.95 x best of the last 8 windows) when delay > floor + 5 ms, 2 windows of hold, growth only below floor + 3 ms): 1 = the cap cuts on loss only with a delay rise (> 2 % and delay > floor + 5 ms over two 1 MB judgements) or on loss > 10 % (policer), and climbs back to the pre-cut level at x1.1 per window after ANY cut (memory 60 s); 2 = the same signal, the fast climb only after a loss cut (a delay cut means the queue was real: no fast climb); 0 = the 0.0.50 rule (> 2 % twice)
+    cap_rule: u8, // -cap-rule 0|1|2|3|4 (default 4 = the jitter-robust delay signal with a drifting floor, see lane_cap_loop; 3 = the delay branch anchors the cap on the lane's delivery rate: cap = min(cap, 0.95 x best of the last 8 windows) when delay > floor + 5 ms, 2 windows of hold, growth only below floor + 3 ms): 1 = the cap cuts on loss only with a delay rise (> 2 % and delay > floor + 5 ms over two 1 MB judgements) or on loss > 10 % (policer), and climbs back to the pre-cut level at x1.1 per window after ANY cut (memory 60 s); 2 = the same signal, the fast climb only after a loss cut (a delay cut means the queue was real: no fast climb); 0 = the 0.0.50 rule (> 2 % twice)
     lanes_udp: usize, // -lanes-udp K: with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP (default: all lanes UDP while the session is on UDP)
     lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
@@ -485,7 +485,7 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("lanes", "N", "client: number of lanes"),
     ("udp-gso", "0|1", "equal-sized datagrams towards the local UDP socket go out with UDP_SEGMENT"),
     ("metrics", "ADDR", "Prometheus text over HTTP on this address"),
-    ("threads", "N", "worker threads, N >= 1 (also TOKIO_WORKER_THREADS)"),
+    ("threads", "N", "worker threads, N >= 1 (also TOKIO_WORKER_THREADS; default: 1 on x86, 2 on other arches with 4+ cpus, else 1)"),
     ("device-forward", "ADDR", "client: where the frames of dynamic channels go"),
     ("key-file", "PATH", "this end's private key (udp2nlane genkey)"),
     ("server-key", "PUBLIC", "client: the server's public key"),
@@ -584,7 +584,7 @@ fn default_of(c: &Cfg, name: &str) -> String {
         "lanes" => c.lanes.to_string(),
         "udp-gso" => b(c.udp_gso),
         "metrics" => o(&c.metrics),
-        "threads" => "1".to_string(),
+        "threads" => "auto".to_string(),
         "device-forward" => o(&c.device_forward),
         "key-file" => o(&c.key_file),
         "server-key" => o(&c.server_key),
@@ -1156,11 +1156,19 @@ struct Lane {
     cap_loss_milli: AtomicU64, // the loss share (% x 1000) the cap's growth test reads: the last 1 MB judgement, however old (metrics only)
     rcvbuf: AtomicU64, // SO_RCVBUF of the lane's own UDP socket as the kernel reports it (client UDP lanes; 0 = none; metrics only)
     cap_grow_lim: AtomicBool, // the lane counted as limited (its own signal, the growth gate) in its last window (metrics only)
-    cap_w: AtomicUsize,       // pick() weight x256 from the caps (0 = rule off, neutral)
-    cap_allow: AtomicU64,     // bytes the lane may take per 10 ms tick (0 = no cap)
-    cap_base: AtomicU64,      // d_bsent at the start of the tick
-    penalty: AtomicUsize,     // -lane-weight: extra queue-depth score for a degrading lane
-    lowat_cur: AtomicU64,     // last TCP_NOTSENT_LOWAT applied by -lowat-ms
+    cap_lane_cuts: [AtomicU64; 3], // 0.1.2-obs A1: this lane's cap cuts by kind (0 delay, 1 loss, 2 shared), metrics only
+    cap_lane_restores: AtomicU64,  // A1: effect checks that gave this lane its pre-cut cap back
+    cap_muted: AtomicBool, // A1: delay cuts are muted for this lane (copied from the cap loop each tick)
+    cap_floor_hits: AtomicU64, // A1: cuts that the floor clamped
+    cap_at_floor: AtomicBool, // A1: the cap is within 1 % of its floor
+    remote: Mutex<Option<SocketAddr>>, // A1: the far end of the lane's current connection (set on connect)
+    dialing: AtomicBool, // A2: the client's dial loop is between a dial and its result
+    ufd: AtomicI32, // A2: the lane's own UDP socket (client UDP lanes; -1 = none or shared): socket_drops_total
+    cap_w: AtomicUsize, // pick() weight x256 from the caps (0 = rule off, neutral)
+    cap_allow: AtomicU64, // bytes the lane may take per 10 ms tick (0 = no cap)
+    cap_base: AtomicU64, // d_bsent at the start of the tick
+    penalty: AtomicUsize, // -lane-weight: extra queue-depth score for a degrading lane
+    lowat_cur: AtomicU64, // last TCP_NOTSENT_LOWAT applied by -lowat-ms
 }
 
 impl Lane {
@@ -1238,6 +1246,14 @@ impl Lane {
             cap_bw_kbit: AtomicU64::new(0),
             cap_loss_milli: AtomicU64::new(0),
             cap_grow_lim: AtomicBool::new(false),
+            cap_lane_cuts: Default::default(),
+            cap_lane_restores: AtomicU64::new(0),
+            cap_muted: AtomicBool::new(false),
+            cap_floor_hits: AtomicU64::new(0),
+            cap_at_floor: AtomicBool::new(false),
+            remote: Mutex::new(None),
+            dialing: AtomicBool::new(false),
+            ufd: AtomicI32::new(-1),
             rcvbuf: AtomicU64::new(0),
             cap_w: AtomicUsize::new(0),
             cap_allow: AtomicU64::new(0),
@@ -1327,6 +1343,30 @@ fn window_share(hist: &mut VecDeque<(u64, u64)>, cur: (u64, u64)) -> Option<(f64
 }
 
 // ------------------------------------------------------------------ CoDel (RFC 8289), one decision per dequeued packet
+/// 0.1.2-obs A3: a peak over the last 5-10 s, in two slots. Writers `note` a value (one Relaxed fetch_max); every 5 s one task `roll`s
+/// (the current slot becomes the previous one); readers `get` the larger of the two, so a peak is shown for at least 5 s and at most 10 s.
+#[derive(Default)]
+pub(crate) struct PeakWin {
+    cur: AtomicU64,
+    prev: AtomicU64,
+}
+
+impl PeakWin {
+    #[inline]
+    pub(crate) fn note(&self, v: u64) {
+        self.cur.fetch_max(v, Relaxed);
+    }
+    /// start a new slot; returns the peak of the slot that ended
+    pub(crate) fn roll(&self) -> u64 {
+        let p = self.cur.swap(0, Relaxed);
+        self.prev.store(p, Relaxed);
+        p
+    }
+    pub(crate) fn get(&self) -> u64 {
+        self.cur.load(Relaxed).max(self.prev.load(Relaxed))
+    }
+}
+
 struct Codel {
     target: i64,
     interval: i64,
@@ -1428,6 +1468,8 @@ struct Session {
     cap_shared: AtomicU64, // cap rule 4: session cuts because every lane showed the same queue (a shared bottleneck)
     cap_restores: AtomicU64, // cap rule 4 (bit 128): effect checks that gave the pre-cut caps back (the cut did not lower the delay)
     cap_drains: AtomicU64, // cap rule 4: drain probes run (bucket at half the delivered rate for 2 x queue + 2 x srtt)
+    cap_lossonly: AtomicBool, // 0.1.2-obs A1: the cap is in loss-only mode (delay cuts and floor probes off), copied from the cap loop
+    fb: std::sync::OnceLock<Arc<Fb>>, // A2: a client session's transport fallback state (none on a server)
     late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
     skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
     lane_end_n: AtomicU64, // lanes that ended (bumped in requeue when -lane-redial-wait is on): the reorder task extends the wait once per change
@@ -1459,7 +1501,9 @@ struct Session {
     iq_wake: Notify,
     iq_codel: AtomicU64,
     iq_cap: AtomicU64,
-    iq_peak: AtomicUsize,
+    iq_peak: PeakWin, // 0.1.2-obs A3: peak intake bytes over the last 5-10 s (rolled every 5 s by poll_lanes)
+    iq_peak_all: AtomicUsize, // the all-time peak (the meaning iq_peak had up to 0.1.2)
+    iq_sojourn_max: PeakWin, // A3: longest intake sojourn (ns) over the last 5-10 s
     iq_hist: Vec<AtomicU64>,
     oversize: AtomicU64,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>, // background tasks of the session, aborted when the server removes it
@@ -1526,6 +1570,8 @@ impl Session {
             cap_cuts: AtomicU64::new(0),
             cap_grows: AtomicU64::new(0),
             cap_drains: AtomicU64::new(0),
+            cap_lossonly: AtomicBool::new(false),
+            fb: std::sync::OnceLock::new(),
             cap_shared: AtomicU64::new(0),
             cap_restores: AtomicU64::new(0),
             late_skip: [
@@ -1571,7 +1617,9 @@ impl Session {
             iq_wake: Notify::new(),
             iq_codel: AtomicU64::new(0),
             iq_cap: AtomicU64::new(0),
-            iq_peak: AtomicUsize::new(0),
+            iq_peak: PeakWin::default(),
+            iq_peak_all: AtomicUsize::new(0),
+            iq_sojourn_max: PeakWin::default(),
             iq_hist: (0..10).map(|_| AtomicU64::new(0)).collect(),
             oversize: AtomicU64::new(0),
             tasks: Mutex::new(Vec::new()),
@@ -1821,9 +1869,12 @@ impl Session {
                     .all(|l| l.transport.load(Relaxed) == 3);
             if !all_udp {
                 self.cap_on.store(false, Relaxed);
+                self.cap_lossonly.store(false, Relaxed);
                 for l in &self.lanes {
                     l.cap_w.store(0, Relaxed);
                     l.cap_allow.store(0, Relaxed);
+                    l.cap_muted.store(false, Relaxed);
+                    l.cap_at_floor.store(false, Relaxed);
                 }
                 continue;
             }
@@ -1840,6 +1891,8 @@ impl Session {
                     w[i].lost0 = l.d_bretx.load(Relaxed);
                     l.cap_kbit.store(cap[i] as u64, Relaxed);
                     l.rtt_min_slot.store(u32::MAX, Relaxed);
+                    l.cap_at_floor.store(false, Relaxed);
+                    l.cap_muted.store(false, Relaxed);
                     continue;
                 }
                 let sent = l.d_bsent.load(Relaxed);
@@ -1893,6 +1946,7 @@ impl Session {
                     w[i].slot_t0 = now;
                     l.rtt_min_slot.store(u32::MAX, Relaxed);
                 }
+                l.cap_muted.store(now < w[i].mute, Relaxed); // A1 (metrics only)
                 let el = now.duration_since(w[i].t0);
                 if el < win {
                     continue;
@@ -2068,6 +2122,7 @@ impl Session {
                                 if xmask & 8192 == 0 && w[j].cap_pre > cap[j] {
                                     cap[j] = w[j].cap_pre;
                                     self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed);
+                                    self.lanes[j].cap_lane_restores.fetch_add(1, Relaxed);
                                     restored = true;
                                 }
                                 w[j].cap_pre = 0.0;
@@ -2153,13 +2208,17 @@ impl Session {
                     for &j in &alive {
                         let bwj = w[j].bw.iter().cloned().fold(0.0f64, f64::max);
                         w[j].cap_pre = cap[j];
-                        if sync_cut {
-                            cap[j] = (cap[j] * 0.8).max(floor_kbit.max(0.5 * bwj)).min(cap[j]);
+                        let fl = floor_kbit.max(0.5 * bwj);
+                        let want = if sync_cut {
+                            cap[j] * 0.8
                         } else {
-                            cap[j] = (newsum * (0.5 / alive.len() as f64 + 0.5 * bwj / sbw))
-                                .max(floor_kbit.max(0.5 * bwj))
-                                .min(cap[j]);
-                        } // half equal, half in proportion to the delivered rate (sync_cut: every lane its own 20 %): a pure proportional split starves the lane that was cut first (its delivered rate shrinks with its cap and it never recovers: lanes 10-20 M against 200-400 M in the 180 s run)
+                            newsum * (0.5 / alive.len() as f64 + 0.5 * bwj / sbw)
+                        };
+                        if want < fl {
+                            self.lanes[j].cap_floor_hits.fetch_add(1, Relaxed);
+                        }
+                        self.lanes[j].cap_lane_cuts[2].fetch_add(1, Relaxed);
+                        cap[j] = want.max(fl).min(cap[j]); // half equal, half in proportion to the delivered rate (sync_cut: every lane its own 20 %): a pure proportional split starves the lane that was cut first (its delivered rate shrinks with its cap and it never recovers: lanes 10-20 M against 200-400 M in the 180 s run)
                         self.lanes[j].cap_kbit.store(cap[j] as u64, Relaxed);
                         w[j].q_run = 0;
                         peak[j] = 0.0;
@@ -2177,6 +2236,10 @@ impl Session {
                     // rule 3: a queue is building (delay above the floor + 5 ms): anchor the cap on what the lane actually delivers (0.95 x the best of the last 8 windows), so the queue drains, and hold the growth for 2 windows
                     self.cap_cuts_delay.fetch_add(1, Relaxed);
                     self.cap_cuts.fetch_add(1, Relaxed);
+                    l.cap_lane_cuts[0].fetch_add(1, Relaxed);
+                    if cap[i].min(0.95 * bwmax) < floor_kbit {
+                        l.cap_floor_hits.fetch_add(1, Relaxed);
+                    }
                     cap[i] = cap[i].min(0.95 * bwmax).max(floor_kbit);
                     peak[i] = 0.0;
                     w[i].hold = 2;
@@ -2184,9 +2247,14 @@ impl Session {
                 } else if by_loss || by_delay {
                     if by_loss {
                         self.cap_cuts_loss.fetch_add(1, Relaxed);
+                        l.cap_lane_cuts[1].fetch_add(1, Relaxed);
                     }
                     if by_delay {
                         self.cap_cuts_delay.fetch_add(1, Relaxed);
+                        l.cap_lane_cuts[0].fetch_add(1, Relaxed);
+                    }
+                    if cap[i] * 0.8 < floor_eff {
+                        l.cap_floor_hits.fetch_add(1, Relaxed);
                     }
                     if self.cfg.cap_rule == 1 || (self.cfg.cap_rule == 2 && by_loss) {
                         // remember the level to climb back to (any cut; rule 2: loss cuts only); a cut while still recovering lets the remembered level fade
@@ -2258,7 +2326,9 @@ impl Session {
                     self.cap_grows.fetch_add(1, Relaxed);
                 }
                 l.cap_kbit.store(cap[i] as u64, Relaxed);
+                l.cap_at_floor.store(cap[i] <= 1.01 * floor_eff, Relaxed); // A1 (metrics only)
             }
+            self.cap_lossonly.store(now < lossonly_until, Relaxed); // A1 (metrics only)
             if self.cfg.cap_rule == 4 {
                 // drain probe (BBR's min_rtt idea scaled to our window): a standing queue that outlives the 60 s slots must not become the floor. While some lane has had its queue estimate above the threshold for 3 windows, at most every 10 s the bucket is paced at half the delivered rate for 2 x queue + 2 x srtt (half rate drains a queue of q in 2 q); the minimum ack rtt of the last srtt of the probe is the candidate: near the floor = the queue was ours (the cuts go on), well above = the path rtt moved and the candidate becomes the floor
                 match probe {
@@ -2701,14 +2771,11 @@ impl Session {
         } else {
             16 << 20
         }); // 250 ms of the current rate, or 16 MB
-        if self.iq_bytes.load(Relaxed) + p.len() > cap {
-            self.iq_cap.fetch_add(1, Relaxed);
+        if !self.iq_reserve(p.len(), cap) {
             return;
         }
         let mut v = self.frame();
         v.extend_from_slice(p);
-        let n = self.iq_bytes.fetch_add(p.len(), Relaxed) + p.len();
-        self.iq_peak.fetch_max(n, Relaxed);
         self.iq.lock().unwrap().push_back((clk.ns(), v, chan));
         self.iq_wake.notify_one();
     }
@@ -2739,16 +2806,43 @@ impl Session {
         } else {
             16 << 20
         });
-        if self.iq_bytes.load(Relaxed) + p.len() > cap {
-            self.iq_cap.fetch_add(1, Relaxed);
+        if !self.iq_reserve(p.len(), cap) {
             return;
         }
         let mut v = self.frame();
         v.extend_from_slice(p);
-        let n = self.iq_bytes.fetch_add(p.len(), Relaxed) + p.len();
-        self.iq_peak.fetch_max(n, Relaxed);
         self.iq.lock().unwrap().push_back((mono_ns(), v, chan));
         self.iq_wake.notify_one();
+    }
+
+    /// reserve `len` bytes of the intake queue (cap: its byte limit): one atomic step, so concurrent callers can never take the queue past the cap
+    /// (0.1.2-obs A3; before it a load-then-add let the peak overshoot by a few datagrams); counts the refusal and notes the window peak
+    fn iq_reserve(&self, len: usize, cap: usize) -> bool {
+        match self
+            .iq_bytes
+            .try_update(Relaxed, Relaxed, |b| (b + len <= cap).then_some(b + len))
+        {
+            Ok(prev) => {
+                self.iq_peak.note((prev + len) as u64);
+                true
+            }
+            Err(_) => {
+                self.iq_cap.fetch_add(1, Relaxed);
+                false
+            }
+        }
+    }
+
+    /// every 5 s (poll_lanes): roll the A3 window peaks; the all-time intake peak takes the window that ends
+    fn roll_windows(&self) {
+        let p = self.iq_peak.roll();
+        self.iq_peak_all.fetch_max(p as usize, Relaxed);
+        self.iq_sojourn_max.roll();
+    }
+
+    /// the all-time intake peak in bytes (the slots not yet rolled included)
+    fn iq_peak_all_now(&self) -> u64 {
+        (self.iq_peak_all.load(Relaxed) as u64).max(self.iq_peak.get())
     }
 
     /// dispatcher: takes the head of the intake queue, CoDel decides whether to drop it (RFC 8289: target = -intake-delay, interval 100 ms), then bucket + send_wait
@@ -2774,6 +2868,7 @@ impl Session {
                 cd.interval = (100_000_000i64).max(5 * 1000 * self.max_rtt_us.load(Relaxed) as i64);
             }
             let sojourn = now - arr;
+            self.iq_sojourn_max.note(sojourn as u64); // A3: the only per-packet addition of 0.1.2-obs (one Relaxed fetch_max)
             let empty = self.iq.lock().unwrap().is_empty();
             const B: [i64; 9] = [
                 1_000_000,
@@ -2798,8 +2893,13 @@ impl Session {
 
     /// every 25 ms: read TCP_INFO of each live lane (lane-state counters, RTT, queue limit from the pacing rate)
     async fn poll_lanes(self: Arc<Self>) {
+        let mut last_roll = Instant::now();
         loop {
             sleep(LANE_POLL).await;
+            if last_roll.elapsed() >= Duration::from_secs(5) {
+                last_roll = Instant::now();
+                self.roll_windows();
+            }
             for l in &self.lanes {
                 let fd = l.fd.load(Relaxed);
                 if fd < 0 || !l.alive.load(Relaxed) {
@@ -4583,6 +4683,7 @@ async fn run_lane<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     l.room.notify_waiters();
     l.fd.store(fd, Relaxed);
     l.lport.store(lport, Relaxed);
+    *l.remote.lock().unwrap() = peer_of_fd(fd);
     let rd = reader(r, s.clone(), l.clone());
     let wr = writer(w, l.clone(), s.clone(), s.cfg.kill0, s.cfg.testdrop, wsh);
     tokio::select! { _ = rd => {}, _ = wr => {}, _ = l.kick.notified() => {} }
@@ -4880,6 +4981,9 @@ struct Fb {
     gap_s: AtomicU64,      // current probe interval: 60, 120, 240, 480, 600 (x probe_s/60)
     base: u64,             // -probe-s
     up_at: AtomicI64,      // mono_ns() of the last switch to a better transport
+    best: u8, // A2: the best configured transport (the level a healthy network stays on)
+    fallbacks: AtomicU64, // A2: steps down to a worse transport
+    probes: [AtomicU64; 2], // A2: probes of a better transport (0 ok, 1 fail)
 }
 
 impl Fb {
@@ -4890,6 +4994,9 @@ impl Fb {
             gap_s: AtomicU64::new(base),
             base,
             up_at: AtomicI64::new(0),
+            best: level,
+            fallbacks: AtomicU64::new(0),
+            probes: Default::default(),
         }
     }
 
@@ -4923,6 +5030,7 @@ impl Fb {
         self.gap_s.store(gap, Relaxed);
         self.next_probe
             .store(now + gap as i64 * 1_000_000_000, Relaxed);
+        self.fallbacks.fetch_add(1, Relaxed);
         eprintln!("[transport] lane {lane}: two failures on {}, the session falls back to {}; next probe of the better transport in {gap} s", tname(lvl), tname(next));
     }
 }
@@ -4939,6 +5047,28 @@ fn lane_addr(cfg: &Cfg, level: u8, idx: usize) -> String {
         2 => cfg.connect_wss.clone(),
         1 => cfg.connect_ws.clone(),
         _ => cfg.connect.clone(),
+    }
+}
+
+/// the far end of a connected stream socket (A1 lane_remote_info; behind -behind-proxy it is the proxy)
+fn peer_of_fd(fd: i32) -> Option<SocketAddr> {
+    if fd < 0 {
+        return None;
+    }
+    use std::os::fd::FromRawFd;
+    // borrowed, never closed here: ManuallyDrop keeps the lane's socket open
+    let t = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(fd) });
+    t.peer_addr().ok()
+}
+
+/// A2 lane state for the metrics: 0 down, 1 dialing, 2 up, 3 resting, 4 parked (up but parked by the re-dial rule)
+pub(crate) fn lane_state(alive: bool, dialing: bool, resting: bool, parked: bool) -> u8 {
+    match (alive, resting, parked, dialing) {
+        (false, _, _, true) => 1,
+        (false, _, _, false) => 0,
+        (true, true, _, _) => 3,
+        (true, false, true, _) => 4,
+        (true, false, false, _) => 2,
     }
 }
 
@@ -5023,7 +5153,9 @@ async fn probe_back(cfg: Cfg, s: Arc<Session>, fb: Arc<Fb>, _sid: [u8; 8]) {
             fb.next_probe.store(0, Relaxed);
             continue;
         };
-        match probe_once(&cfg, better).await {
+        let r = probe_once(&cfg, better).await;
+        fb.probes[r.is_err() as usize].fetch_add(1, Relaxed);
+        match r {
             Ok(()) => {
                 eprintln!(
                     "[transport] probe of {} succeeded: lanes move back from {}",
@@ -5125,6 +5257,7 @@ async fn run_client_session(cfg: Cfg) {
         s.tasks.lock().unwrap().push(h.abort_handle());
     }
     let fb = Arc::new(Fb::new(start_level(&cfg), cfg.probe_s));
+    let _ = s.fb.set(fb.clone());
     if cfg.transport == "auto" && levels(&cfg).len() > 1 {
         tokio::spawn(probe_back(cfg.clone(), s.clone(), fb.clone(), sid));
     }
@@ -5151,7 +5284,9 @@ async fn run_client_session(cfg: Cfg) {
                     );
                 }
                 let up_before = l.reconnects.load(Relaxed);
+                l.dialing.store(true, Relaxed);
                 let r = client_lane_once(&cfg, &s, &l, &sid, lvl).await;
+                l.dialing.store(false, Relaxed);
                 if l.reconnects.load(Relaxed) != up_before {
                     // the lane was up during this call: it ended now
                     match &r {
@@ -5981,7 +6116,7 @@ fn print_stats(name: &str, s: &Session) {
         .map(|h| h.load(Relaxed).to_string())
         .collect();
     let mut line = format!("[{}] delivered={} reordered={} late={} (dropped {}, dup {}) skipped={} drops={} held={} fast_tx={} fast_rx={} wait={}ms oversize={} hold_hist={} hold_max_ms={:.1} overflow={} rate_blocked_ms={} iq_codel={} iq_cap={} iq_peak={} iq_hist={} rate_now={} rate_min={} rate_max={} rate_changes={} resets={} redials={} rests={} rest_ok={} rest_bad={} rest_ms={} retx_segs={} retx_bytes={} cwnd4_ep={} cwnd4_max_ms={:.0} loss_entries={} recov_entries={} fast_drop={} udp_out_drop={} chan_drop={} relay_fwd={} relay_no_route={} relay_down={} site_takeover={} lanes:", name, s.delivered.load(Relaxed), s.reordered.load(Relaxed),
-        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, s.iq_codel.load(Relaxed), s.iq_cap.load(Relaxed), s.iq_peak.load(Relaxed), s.iq_hist.iter().map(|h| h.load(Relaxed).to_string()).collect::<Vec<_>>().join(","), s.rate_kbit.load(Relaxed) / 1000, s.ra_min.load(Relaxed) / 1000, s.ra_max.load(Relaxed) / 1000, s.ra_changes.load(Relaxed), s.resets.load(Relaxed), s.redials.load(Relaxed), s.rests.load(Relaxed), s.rest_ok.load(Relaxed), s.rest_bad.load(Relaxed), s.rest_ms.load(Relaxed), rsegs, rbytes,
+        s.late.load(Relaxed), s.late_dropped.load(Relaxed), s.dup_dropped.load(Relaxed), s.skipped.load(Relaxed), s.drops.load(Relaxed), held, s.fast_tx.load(Relaxed), s.fast_rx.load(Relaxed), s.wait_ns.load(Relaxed) / 1_000_000, s.oversize.load(Relaxed), hist.join(","), s.hold_max_ns.load(Relaxed) as f64 / 1e6, s.overflow_skips.load(Relaxed), s.bucket_blocked_ns.load(Relaxed) / 1_000_000, s.iq_codel.load(Relaxed), s.iq_cap.load(Relaxed), s.iq_peak.get(), s.iq_hist.iter().map(|h| h.load(Relaxed).to_string()).collect::<Vec<_>>().join(","), s.rate_kbit.load(Relaxed) / 1000, s.ra_min.load(Relaxed) / 1000, s.ra_max.load(Relaxed) / 1000, s.ra_changes.load(Relaxed), s.resets.load(Relaxed), s.redials.load(Relaxed), s.rests.load(Relaxed), s.rest_ok.load(Relaxed), s.rest_bad.load(Relaxed), s.rest_ms.load(Relaxed), rsegs, rbytes,
         s.lanes.iter().map(|l| l.cw4_episodes.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.cw4_longest_ns.load(Relaxed)).max().unwrap_or(0) as f64 / 1e6,
         s.lanes.iter().map(|l| l.loss_entries.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.recov_entries.load(Relaxed)).sum::<u64>(), s.lanes.iter().map(|l| l.fdrop.load(Relaxed)).sum::<u64>(), s.udp_out_drop.load(Relaxed), s.chan_drop.load(Relaxed), s.relay.get().map(|r| r.fwd.load(Relaxed)).unwrap_or(0), s.relay.get().map(|r| r.no_route.load(Relaxed)).unwrap_or(0), s.relay.get().map(|r| r.route_down.load(Relaxed)).unwrap_or(0), s.relay.get().map(|r| r.takeover.load(Relaxed)).unwrap_or(0));
     for l in &s.lanes {
@@ -5989,6 +6124,96 @@ fn print_stats(name: &str, s: &Session) {
             l.qlen.load(Relaxed), l.cap.load(Relaxed), l.reconnects.load(Relaxed), l.wr.load(Relaxed), l.wb.load(Relaxed), l.d_busy.load(Relaxed), l.d_rwnd.load(Relaxed), l.d_sndl.load(Relaxed), l.d_dr.load(Relaxed), l.d_pr.load(Relaxed), l.d_cw.load(Relaxed), l.d_ua.load(Relaxed), l.d_ca.load(Relaxed), l.d_ns.load(Relaxed), l.lport.load(Relaxed), l.d_bretx.load(Relaxed), l.d_bsent.load(Relaxed), tname(l.transport.load(Relaxed)));
     }
     eprintln!("{line}");
+}
+
+/// where the worker count came from (D12)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ThreadSource {
+    Flag,
+    Env,
+    Auto,
+}
+
+/// D12, the default when neither -threads nor TOKIO_WORKER_THREADS is given. x86: 1 (S17: one worker costs 15-17 us per received packet,
+/// two 20-33; an x86 reaches ~500 Mbit on one). Other arches: 2 from 4 cpus up (Pi 4: 146 -> 195 Mbit with 2, nothing more with 3), else 1
+/// (a 2-core router needs its other core for WireGuard). Never more than 2. `cpus` None (available_parallelism failed): 1.
+fn auto_threads(arch: &str, cpus: Option<usize>) -> usize {
+    match cpus {
+        Some(n) if n >= 4 && !matches!(arch, "x86_64" | "x86") => 2,
+        _ => 1,
+    }
+}
+
+/// -threads wins, then a valid TOKIO_WORKER_THREADS (a number >= 1; anything else is ignored), then the auto rule
+fn choose_threads(
+    flag: Option<usize>,
+    env: Option<&str>,
+    arch: &str,
+    cpus: Option<usize>,
+) -> (usize, ThreadSource) {
+    if let Some(n) = flag {
+        return (n.max(1), ThreadSource::Flag);
+    }
+    if let Some(n) = env
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return (n, ThreadSource::Env);
+    }
+    (auto_threads(arch, cpus), ThreadSource::Auto)
+}
+
+/// D11: on a static musl build, warn once when the kernel's vDSO has no DT_HASH (GNU_HASH only, e.g. Ubuntu's raspi kernels): musl's vDSO
+/// lookup needs DT_HASH, so every clock read becomes a system call. No behaviour change; exported as udp2nlane_vdso_clock_fast.
+fn vdso_check() {
+    if !cfg!(target_env = "musl") {
+        return;
+    }
+    let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) } as usize;
+    if base == 0 {
+        return;
+    }
+    // the vDSO is the kernel's own ELF image mapped into this process: read it in place
+    let rd = |off: usize, len: usize| -> Option<&'static [u8]> {
+        (off < 1 << 20 && len < 1 << 20)
+            .then(|| unsafe { std::slice::from_raw_parts((base + off) as *const u8, len) })
+    };
+    if elf_dyn_has_hash(rd) == Some(false) {
+        metrics::VDSO_CLOCK_FAST.store(false, Relaxed);
+        eprintln!("[start] warning: this kernel's vDSO has no DT_HASH (GNU_HASH only), so this static musl build reads the clock by system call (more CPU under load); use the glibc build (udp2nlane-aarch64-gnu) on this host");
+    }
+}
+
+/// does an ELF64 little-endian image have DT_HASH in its dynamic section? `rd(offset, len)` returns those bytes of the image (None = out of range).
+/// None if it is not such an image or has no PT_DYNAMIC.
+fn elf_dyn_has_hash<'a>(rd: impl Fn(usize, usize) -> Option<&'a [u8]>) -> Option<bool> {
+    let h = rd(0, 64)?;
+    if &h[..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
+        return None; // not ELF64 LE
+    }
+    let u16at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let (phoff, phent, phnum) = (u64at(h, 0x20) as usize, u16at(h, 0x36), u16at(h, 0x38));
+    if phent < 56 || phnum > 64 {
+        return None;
+    }
+    for i in 0..phnum {
+        let ph = rd(phoff + i * phent, 56)?;
+        if u32::from_le_bytes(ph[..4].try_into().unwrap()) != 2 {
+            continue; // not PT_DYNAMIC
+        }
+        let (off, size) = (u64at(ph, 8) as usize, u64at(ph, 0x20) as usize);
+        let d = rd(off, size.min(16 * 256))?;
+        for e in d.as_chunks::<16>().0 {
+            match u64at(&e[..], 0) {
+                0 => break,             // DT_NULL
+                4 => return Some(true), // DT_HASH
+                _ => {}
+            }
+        }
+        return Some(false);
+    }
+    None
 }
 
 fn main() {
@@ -6002,15 +6227,44 @@ fn main() {
     }
     // the lane clock's origin: process start
     let _ = mono_ns();
-    // worker threads: -threads N, else TOKIO_WORKER_THREADS, else 1: on the link one worker cost 15-17 us per received packet against 20-33 with two and 25-45 with one per core (S17), and it does not fight WireGuard
+    // worker threads: -threads N, else TOKIO_WORKER_THREADS, else the auto rule (D12): on the link one worker cost 15-17 us per received packet against 20-33 with two and 25-45 with one per core (S17), and it does not fight WireGuard
     // for the cores of a small router; use 2 above about 500 Mbit on x86, above about 150 Mbit on a Pi-class aarch64 host (Pi 4: 146 -> 195 Mbit
     // with 2, 3 gave no more and cost about 10 % more CPU per MB), or on a relay that serves several sites at once
+    // 0.1.2-obs D12: with neither given, the count comes from the arch and the cores (auto_threads)
     let args: Vec<String> = std::env::args().collect();
-    let from_flag = thread_arg(&args);
-    let from_env = std::env::var("TOKIO_WORKER_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    let threads = from_flag.or(from_env).unwrap_or(1).max(1);
+    let env = std::env::var("TOKIO_WORKER_THREADS").ok();
+    let (threads, src) = choose_threads(
+        thread_arg(&args),
+        env.as_deref(),
+        std::env::consts::ARCH,
+        std::thread::available_parallelism().ok().map(|n| n.get()),
+    );
+    metrics::WORKERS_AUTO.store(src == ThreadSource::Auto, Relaxed);
+    let help = args
+        .iter()
+        .skip(1)
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-help"));
+    if matches!(args.get(1).map(|a| a.as_str()), Some("client" | "server")) && !help {
+        let why = match src {
+            ThreadSource::Flag => "-threads".to_string(),
+            ThreadSource::Env => "TOKIO_WORKER_THREADS".to_string(),
+            ThreadSource::Auto => format!(
+                "auto: {}, {} cpus",
+                std::env::consts::ARCH,
+                std::thread::available_parallelism()
+                    .map(|n| n.get().to_string())
+                    .unwrap_or_else(|_| "?".into())
+            ),
+        };
+        eprintln!(
+            "[start] udp2nlane {} ({}) {}: {threads} worker{} ({why})",
+            env!("CARGO_PKG_VERSION"),
+            env!("U2N_GIT"),
+            args[1],
+            if threads == 1 { "" } else { "s" }
+        );
+        vdso_check();
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .enable_all()
@@ -7029,6 +7283,228 @@ mod tests {
                 true,
                 0
             )
+        );
+    }
+
+    // ---------------------------------------------------------------- 0.1.2-obs
+    #[test]
+    fn peak_window_keeps_a_peak_for_one_to_two_rolls() {
+        let w = PeakWin::default();
+        w.note(700);
+        w.note(300);
+        assert_eq!(w.get(), 700);
+        assert_eq!(w.roll(), 700); // the slot ends: still shown from prev
+        assert_eq!(w.get(), 700);
+        w.note(200);
+        assert_eq!(w.get(), 700, "max across the roll");
+        assert_eq!(w.roll(), 200);
+        assert_eq!(w.get(), 200, "gone after the second roll");
+        w.roll();
+        assert_eq!(w.get(), 0);
+    }
+
+    #[test]
+    fn intake_reserve_never_exceeds_the_cap_with_two_producers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let s = rt.block_on(async {
+            let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            Session::new(&cfg(), 1, Arc::new(tx), true)
+        });
+        let cap = 100_000usize;
+        std::thread::scope(|sc| {
+            for _ in 0..2 {
+                let s = &s;
+                sc.spawn(move || {
+                    for i in 0..200_000 {
+                        if s.iq_reserve(1400, cap) {
+                            assert!(s.iq_bytes.load(Relaxed) <= cap);
+                            if i % 3 == 0 {
+                                s.iq_bytes.fetch_sub(1400, Relaxed); // a dequeue
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert!(
+            s.iq_peak.get() as usize <= cap,
+            "peak {} cap {cap}",
+            s.iq_peak.get()
+        );
+        assert!(s.iq_bytes.load(Relaxed) <= cap);
+        assert!(s.iq_cap.load(Relaxed) > 0);
+        s.roll_windows();
+        assert!(s.iq_peak_all_now() as usize <= cap && s.iq_peak_all_now() > 0);
+    }
+
+    #[test]
+    fn lane_state_mapping() {
+        // (alive, dialing, resting, parked)
+        assert_eq!(lane_state(false, false, false, false), 0);
+        assert_eq!(lane_state(false, true, false, false), 1);
+        assert_eq!(
+            lane_state(false, false, true, true),
+            0,
+            "down wins over stale rest/park flags"
+        );
+        assert_eq!(
+            lane_state(true, true, false, false),
+            2,
+            "up wins over a stale dialing flag"
+        );
+        assert_eq!(lane_state(true, false, true, false), 3);
+        assert_eq!(lane_state(true, false, false, true), 4);
+        assert_eq!(lane_state(true, false, true, true), 3);
+    }
+
+    #[test]
+    fn udp_drops_parser_reads_v4_and_v6_and_keys_by_inode() {
+        let v4 = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
+  123: 0100007F:B798 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 4242 2 0000000000000000 17\n\
+  456: 00000000:CA6C 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 9999 2 0000000000000000 500\n";
+        let v6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
+  789: 00000000000000000000000001000000:B7A2 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 5151 2 0000000000000000 3\n";
+        let mut m = std::collections::HashMap::new();
+        metrics::parse_udp_drops(v4, &mut m);
+        metrics::parse_udp_drops(v6, &mut m);
+        assert_eq!(m.get(&4242), Some(&17));
+        assert_eq!(m.get(&5151), Some(&3));
+        // a foreign socket (another process in the netns, e.g. WireGuard) is in the table but only counted if its inode is ours
+        let ours = [4242u64, 5151];
+        let total: u64 = ours.iter().filter_map(|i| m.get(i)).sum();
+        assert_eq!(total, 20, "inode 9999 (500 drops) is not ours");
+    }
+
+    #[test]
+    fn auto_threads_rule() {
+        assert_eq!(auto_threads("x86_64", Some(1)), 1);
+        assert_eq!(auto_threads("x86_64", Some(16)), 1);
+        assert_eq!(auto_threads("aarch64", Some(1)), 1);
+        assert_eq!(
+            auto_threads("aarch64", Some(2)),
+            1,
+            "a 2-core router: WireGuard needs the other core"
+        );
+        assert_eq!(auto_threads("aarch64", Some(3)), 1);
+        assert_eq!(auto_threads("aarch64", Some(4)), 2, "a Pi 4");
+        assert_eq!(auto_threads("aarch64", Some(64)), 2, "never 3+");
+        assert_eq!(auto_threads("riscv64", Some(8)), 2);
+        assert_eq!(
+            auto_threads("aarch64", None),
+            1,
+            "available_parallelism failed"
+        );
+    }
+
+    #[test]
+    fn thread_precedence_flag_env_auto() {
+        use ThreadSource::*;
+        assert_eq!(
+            choose_threads(Some(3), Some("5"), "aarch64", Some(4)),
+            (3, Flag)
+        );
+        assert_eq!(choose_threads(Some(0), None, "x86_64", Some(4)), (1, Flag));
+        assert_eq!(
+            choose_threads(None, Some("5"), "aarch64", Some(4)),
+            (5, Env)
+        );
+        assert_eq!(
+            choose_threads(None, Some("0"), "aarch64", Some(4)),
+            (2, Auto),
+            "env 0 is invalid: auto"
+        );
+        assert_eq!(
+            choose_threads(None, Some("x"), "aarch64", Some(4)),
+            (2, Auto)
+        );
+        assert_eq!(choose_threads(None, None, "x86_64", Some(8)), (1, Auto));
+        assert_eq!(choose_threads(None, None, "aarch64", None), (1, Auto));
+    }
+
+    /// a minimal ELF64 LE image: header, one PT_DYNAMIC program header, a dynamic section with the given tags
+    fn elf_with_dyn(tags: &[u64]) -> Vec<u8> {
+        let mut b = vec![0u8; 64 + 56];
+        b[..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        b[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let off = b.len() as u64;
+        b[64..68].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        b[64 + 8..64 + 16].copy_from_slice(&off.to_le_bytes());
+        b[64 + 0x20..64 + 0x28].copy_from_slice(&((tags.len() as u64 + 1) * 16).to_le_bytes());
+        for t in tags.iter().chain(std::iter::once(&0u64)) {
+            b.extend_from_slice(&t.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn vdso_hash_detection_on_crafted_images() {
+        fn rd(img: &[u8]) -> Option<bool> {
+            elf_dyn_has_hash(|o, l| img.get(o..o.checked_add(l)?))
+        }
+        // both tables (x86, OpenWrt): fine; GNU_HASH only (Ubuntu raspi): the warning case
+        assert_eq!(rd(&elf_with_dyn(&[0x6ffffef5, 4, 5, 6])), Some(true));
+        assert_eq!(rd(&elf_with_dyn(&[0x6ffffef5, 5, 6])), Some(false));
+        // a DT_HASH after DT_NULL does not count; garbage is not judged
+        let mut img = elf_with_dyn(&[5]);
+        img.extend_from_slice(&4u64.to_le_bytes());
+        assert_eq!(rd(&img), Some(false));
+        assert_eq!(rd(&[0u8; 200]), None);
+        assert_eq!(rd(&elf_with_dyn(&[4])[..100]), None, "truncated");
+    }
+
+    #[test]
+    fn vdso_of_this_host_parses() {
+        let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) } as usize;
+        if base == 0 {
+            return;
+        }
+        let r = elf_dyn_has_hash(|o, l| {
+            Some(unsafe { std::slice::from_raw_parts((base + o) as *const u8, l) })
+        });
+        assert!(
+            r.is_some(),
+            "the live vDSO is an ELF64 LE image with PT_DYNAMIC"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_render_matches_the_golden_list() {
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let s = Session::new(&cfg(), 4, Arc::new(tx), true);
+        let _ = s.fb.set(Arc::new(Fb::new(3, 60)));
+        let out = metrics::render(&[("session=\"client\"".to_string(), s)], None);
+        let got: Vec<String> = out
+            .lines()
+            .filter_map(|l| l.strip_prefix("# TYPE "))
+            .map(|l| l.to_string())
+            .collect();
+        if std::env::var("U2N_BLESS").is_ok() {
+            let head = "# metrics_render_matches_the_golden_list: \"# TYPE\" lines for a client session without UDP lane state, in render order\n";
+            std::fs::write(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/unit/metrics_golden.txt"),
+                head.to_string() + &got.join("\n") + "\n",
+            )
+            .unwrap();
+            return;
+        }
+        let want: Vec<String> = include_str!("../tests/unit/metrics_golden.txt")
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(got, want, "a metric family was added, renamed or retyped: update tests/unit/metrics_golden.txt on purpose");
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            got.iter().all(|f| seen.insert(f.clone())),
+            "a family is emitted twice"
         );
     }
 }

@@ -1873,6 +1873,15 @@ pub async fn run(
     l.room.notify_waiters();
     l.fd.store(-1, Relaxed); // no tcp_info for this lane
     l.lport.store(lport, Relaxed);
+    *l.remote.lock().unwrap() = tx.peer.or_else(|| tx.sock.peer_addr().ok());
+    l.ufd.store(
+        if rd.is_some() {
+            tx.sock.as_raw_fd()
+        } else {
+            -1
+        },
+        Relaxed,
+    ); // a client lane's own socket; a server lane shares the listen socket (counted as socket="listen")
     l.transport.store(3, Relaxed);
     *l.ustate.lock().unwrap() = Some(u.clone());
     let wr = writer(s.clone(), l.clone(), u.clone(), tx);
@@ -1885,6 +1894,7 @@ pub async fn run(
     tokio::select! { _ = wr => {}, _ = reader => {}, _ = l.kick.notified() => {} }
     if l.gen.load(Relaxed) == my {
         l.alive.store(false, Relaxed);
+        l.ufd.store(-1, Relaxed); // the socket closes with this connection: its fd number may be reused
         u.handover(&s, &l, mono_ns());
         s.requeue(&l).await;
     }
@@ -2104,6 +2114,10 @@ pub async fn serve(
     let Some(sk) = cfg.ident.clone() else {
         return;
     };
+    crate::metrics::LISTEN_UDP_FDS
+        .lock()
+        .unwrap()
+        .push(sock.as_raw_fd());
     let table: Arc<Mutex<Table>> = Arc::new(Mutex::new(Table::default()));
     let mut secret = [0u8; 32]; // the cookie key of this process: a HELLO allocates nothing
     getrandom::getrandom(&mut secret).unwrap();
