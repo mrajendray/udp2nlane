@@ -56,6 +56,7 @@ New families are labelled by the session labels plus `lane` (no `port`, so a re-
 | `udp2nlane_process_cpu_seconds_total{mode}` | | CPU of the process, user and system |
 | `udp2nlane_intake_queue_peak_bytes` | | peak bytes in the intake queue over the last 5-10 s (up to 0.1.2: since start, now `_total_max`) |
 | `udp2nlane_intake_sojourn_max_seconds` | below 20 ms | the longest wait in the intake queue over the last 5-10 s: queueing delay inside the tool |
+| `udp2nlane_rate_follow_kbit`, `_line_est_kbit`, `_queue_est_seconds`, `_phase`, `_probes_total`, `_drains_total` | phase mostly 0 | `-rate-follow 1` only: the follower's rate, line and queue estimates, phase (0 cruise, 1 probe, 2 drain); drains should be rare once the queue is gone |
 | `udp2nlane_vdso_clock_fast` | 1 | 0 = clock reads are system calls (static musl build on a kernel whose vDSO lacks DT_HASH): use the `-gnu` build |
 
 Histograms have buckets 1, 2, 5, 10, 20, 50, 100, 200, 500 ms and no `_sum`.

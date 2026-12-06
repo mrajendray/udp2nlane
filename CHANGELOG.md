@@ -9,6 +9,23 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.2-follow (prerelease candidate, 2026-12-06)
+0.1.2-obs plus `-rate-follow` (item B4 of 0.1.3), **off by default**. No wire change; only the sending end's rate changes.
+- **What:** with UDP lanes under the lane cap, `-rate-follow 1` makes the session send rate follow the measured line instead of
+  the sum of the lane caps. The rate is 0.97 x the delivered rate (B: the max over 10 x srtt, at least 1 s). Every 8 x srtt there is
+  a probe of 1.15 x B lasting one srtt. When the queue estimate (the median over lanes of srtt minus the cap's floor) stays above
+  4 ms for 2 x srtt, the rate drains at 0.90 x B until the queue is under 2 ms, for at most 8 x srtt. A drain that does not lower
+  the queue ends, and the follower leaves the queue to the cap for 8 x srtt.
+- **With the cap:** the bucket is min(ceiling, the cap sum, the follower's rate), so the follower can only lower the rate, never below
+  the cap floor. At most one of them cuts on a sample: a cap delay cut holds the follower's drain for 2 x srtt, and a drain mutes the
+  cap's delay cuts while it lasts. Loss cuts are never held. In the cap's loss-only mode the follower runs at 1.0 x B with no drain
+  or probe.
+- **Why:** under full load the distance to raw is +12..+20 ms (guard +13.4). The caps cut only above their delay threshold and grow
+  back into the queue between cuts, about one delay cut per second per lane, all the time (0.1.2-obs metrics).
+- **Metrics:** `udp2nlane_rate_follow_kbit`, `_line_est_kbit`, `_queue_est_seconds`, `_phase` (0 cruise, 1 probe, 2 drain),
+  `_probes_total`, `_drains_total`; the cap trace line gets `rf=Mbit/phase/q_ms`.
+- **Needs** the lane cap: `-rate-follow 1` with `-lane-cap 0` or `-rate-auto` is an error.
+
 ## 0.1.2-obs (prerelease, 2026-12-06)
 Observability for 0.1.3, plus two startup changes. No wire change: a 0.1.2-obs end talks to a 0.1.2 end.
 - **Cap (A1):** per lane, `udp2nlane_lane_cap_lane_cuts_total{kind=delay|loss|shared}`, `_lane_restores_total`,

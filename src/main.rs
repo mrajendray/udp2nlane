@@ -10,6 +10,7 @@
 //!
 //! Frame: len u16 | seq u32 | payload. Each datagram goes to the least loaded live lane; the receiver restores the order
 //! (bounded wait). Per-socket options: congestion control, TCP_NODELAY, TCP_NOTSENT_LOWAT, SO_SNDBUF/SO_RCVBUF.
+mod follow;
 mod metrics;
 mod tls;
 mod ulane;
@@ -370,6 +371,7 @@ struct Cfg {
     behind_proxy: bool, // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
     cap_rule: u8, // -cap-rule 0|1|2|3|4 (default 4 = the jitter-robust delay signal with a drifting floor, see lane_cap_loop; 3 = the delay branch anchors the cap on the lane's delivery rate: cap = min(cap, 0.95 x best of the last 8 windows) when delay > floor + 5 ms, 2 windows of hold, growth only below floor + 3 ms): 1 = the cap cuts on loss only with a delay rise (> 2 % and delay > floor + 5 ms over two 1 MB judgements) or on loss > 10 % (policer), and climbs back to the pre-cut level at x1.1 per window after ANY cut (memory 60 s); 2 = the same signal, the fast climb only after a loss cut (a delay cut means the queue was real: no fast climb); 0 = the 0.0.50 rule (> 2 % twice)
     lanes_udp: usize, // -lanes-udp K: with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP (default: all lanes UDP while the session is on UDP)
+    rate_follow: bool, // -rate-follow 0|1 (default 0, 0.1.3 B4): the session rate follows the measured line (follow.rs); needs the lane cap (UDP lanes)
     lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
@@ -521,6 +523,7 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("test-kill-rst", "0|1", "test only: -kill-lane0-after closes with a reset"),
     ("epoch", "0|1", "always on (accepted for old command lines)"),
     ("test-seq-start", "N", "test only: first sequence number"),
+    ("rate-follow", "0|1", "UDP lanes under the lane cap: the session rate follows the measured line (0.97 x delivered, short probes, drains a standing queue)"),
     ("rate-total", "MBIT", "one token bucket at the intake for all lanes (0 = off)"),
     ("user-timeout", "MS", "TCP_USER_TIMEOUT on every lane (0 = off)"),
     ("session-idle", "S", "server: seconds before a session with no live lane and no traffic is removed"),
@@ -620,6 +623,7 @@ fn default_of(c: &Cfg, name: &str) -> String {
         "test-kill-rst" => b(c.kill_rst),
         "epoch" => "1".to_string(),
         "test-seq-start" => c.seq_start.to_string(),
+        "rate-follow" => b(c.rate_follow),
         "rate-total" => c.rate.to_string(),
         "user-timeout" => c.user_timeout.to_string(),
         "session-idle" => c.session_idle.as_secs().to_string(),
@@ -698,6 +702,7 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
         cap_rule: 4,
         lanes_udp: usize::MAX,
         lane_cap: true,
+        rate_follow: false,
         gather_us: 1000,
         lane_gro: true,
         lane_reorder_adapt: false,
@@ -905,6 +910,7 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
                 flag_bool(&k, &v)?; // always on since U2N4; the value is checked and ignored
             }
             "test-seq-start" => c.seq_start = num(&k, &v)?,
+            "rate-follow" => c.rate_follow = flag_bool(&k, &v)?,
             "rate-total" => c.rate = num(&k, &v)?,
             "user-timeout" => c.user_timeout = num(&k, &v)?,
             "session-idle" => c.session_idle = Duration::from_secs(num(&k, &v)?),
@@ -913,6 +919,9 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
             _ => return Err(format!("unknown flag -{k}")),
         }
         i += 2;
+    }
+    if c.rate_follow && (!c.lane_cap || c.rate_auto.is_some()) {
+        return Err("-rate-follow needs the lane cap (-lane-cap 1, no -rate-auto)".into());
     }
     if !c.intake.is_zero() && !udp_set {
         c.udpbuf = 4 << 20; // the kernel buffer no longer holds a standing queue
@@ -1468,6 +1477,12 @@ struct Session {
     cap_shared: AtomicU64, // cap rule 4: session cuts because every lane showed the same queue (a shared bottleneck)
     cap_restores: AtomicU64, // cap rule 4 (bit 128): effect checks that gave the pre-cut caps back (the cut did not lower the delay)
     cap_drains: AtomicU64, // cap rule 4: drain probes run (bucket at half the delivered rate for 2 x queue + 2 x srtt)
+    rf_kbit: AtomicU64, // -rate-follow: the follower's rate limit (kbit/s, 0 = none), metrics only
+    rf_line_kbit: AtomicU64, // its line estimate B
+    rf_q_us: AtomicU64, // its queue estimate Q (us)
+    rf_phase: AtomicU8, // 0 cruise, 1 probe, 2 drain
+    rf_probes: AtomicU64,
+    rf_drains: AtomicU64,
     cap_lossonly: AtomicBool, // 0.1.2-obs A1: the cap is in loss-only mode (delay cuts and floor probes off), copied from the cap loop
     fb: std::sync::OnceLock<Arc<Fb>>, // A2: a client session's transport fallback state (none on a server)
     late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
@@ -1571,6 +1586,12 @@ impl Session {
             cap_grows: AtomicU64::new(0),
             cap_drains: AtomicU64::new(0),
             cap_lossonly: AtomicBool::new(false),
+            rf_kbit: AtomicU64::new(0),
+            rf_line_kbit: AtomicU64::new(0),
+            rf_q_us: AtomicU64::new(0),
+            rf_phase: AtomicU8::new(0),
+            rf_probes: AtomicU64::new(0),
+            rf_drains: AtomicU64::new(0),
             fb: std::sync::OnceLock::new(),
             cap_shared: AtomicU64::new(0),
             cap_restores: AtomicU64::new(0),
@@ -1857,6 +1878,9 @@ impl Session {
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
         let mut lossonly_until = Instant::now() - Duration::from_secs(1); // 0.0.56: until then delay cuts and floor probes are off (the queue is the line's, not ours)
         let mut last_probe = Instant::now() - Duration::from_secs(60);
+        let mut fol = follow::Follow::new(); // -rate-follow (B4)
+        let mut fol_drain = false; // the follower drained in the last tick: the cap's delay cuts wait (one cut per sample)
+        let t_base = Instant::now();
         let mut last_shared = Instant::now() - Duration::from_secs(60); // the last session-wide cut: the next one waits for the effect (2 x the largest srtt, at least 400 ms)
         loop {
             sleep(Duration::from_millis(10)).await;
@@ -1880,6 +1904,7 @@ impl Session {
             }
             self.cap_on.store(true, Relaxed);
             let now = Instant::now();
+            let mut delay_cut_tick = false; // a delay cut fired in this tick (the follower holds its drain)
             for (i, l) in self.lanes.iter().enumerate() {
                 if !l.alive.load(Relaxed) {
                     cap[i] = start; // a lane that comes back is a fresh path
@@ -2153,7 +2178,11 @@ impl Session {
                     }
                 }
                 let by_delay = if self.cfg.cap_rule == 4 {
-                    w[i].q_run >= 3 && limited && now >= w[i].mute && now >= lossonly_until
+                    w[i].q_run >= 3
+                        && limited
+                        && now >= w[i].mute
+                        && now >= lossonly_until
+                        && !(self.cfg.rate_follow && fol_drain)
                 } else if self.cfg.cap_rule == 3 {
                     delay > 5.0
                 } else {
@@ -2225,6 +2254,7 @@ impl Session {
                     }
                     clean[i] = 0;
                     last_shared = now;
+                    delay_cut_tick = true;
                     self.cap_shared.fetch_add(1, Relaxed);
                     self.cap_cuts_delay.fetch_add(1, Relaxed);
                     self.cap_cuts.fetch_add(1, Relaxed);
@@ -2237,6 +2267,7 @@ impl Session {
                     self.cap_cuts_delay.fetch_add(1, Relaxed);
                     self.cap_cuts.fetch_add(1, Relaxed);
                     l.cap_lane_cuts[0].fetch_add(1, Relaxed);
+                    delay_cut_tick = true;
                     if cap[i].min(0.95 * bwmax) < floor_kbit {
                         l.cap_floor_hits.fetch_add(1, Relaxed);
                     }
@@ -2252,6 +2283,7 @@ impl Session {
                     if by_delay {
                         self.cap_cuts_delay.fetch_add(1, Relaxed);
                         l.cap_lane_cuts[0].fetch_add(1, Relaxed);
+                        delay_cut_tick = true;
                     }
                     if cap[i] * 0.8 < floor_eff {
                         l.cap_floor_hits.fetch_add(1, Relaxed);
@@ -2399,6 +2431,48 @@ impl Session {
                 );
             }
             let mut want = (sum.min(ceiling) as u64).max(floor_kbit as u64);
+            if self.cfg.rate_follow {
+                // B4: the follower may only lower the bucket (min), never below the cap floor
+                let live: Vec<usize> = (0..n)
+                    .filter(|&j| self.lanes[j].alive.load(Relaxed))
+                    .collect();
+                let delivered: f64 = live
+                    .iter()
+                    .map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max))
+                    .sum();
+                let mut qs: Vec<f64> = live
+                    .iter()
+                    .map(|&j| self.lanes[j].cap_q_us.load(Relaxed) as f64 / 1000.0)
+                    .collect();
+                let srtt_max = live
+                    .iter()
+                    .map(|&j| self.lanes[j].rtt_us.load(Relaxed) as f64 / 1000.0)
+                    .fold(0.0f64, f64::max);
+                let q = follow::median(&mut qs);
+                let o = fol.step(follow::Input {
+                    now_ms: now.duration_since(t_base).as_secs_f64() * 1000.0,
+                    delivered_kbit: delivered,
+                    q_ms: q,
+                    srtt_max_ms: srtt_max,
+                    loss_only: now < lossonly_until,
+                    cap_delay_cut: delay_cut_tick,
+                });
+                fol_drain = fol.draining();
+                if let Some(r) = o.rate_kbit {
+                    want = want.min((r as u64).max(floor_kbit as u64));
+                }
+                self.rf_kbit
+                    .store(o.rate_kbit.map(|r| r as u64).unwrap_or(0), Relaxed);
+                self.rf_line_kbit.store(o.line_kbit as u64, Relaxed);
+                self.rf_q_us.store((q * 1000.0) as u64, Relaxed);
+                self.rf_phase.store(o.phase as u8, Relaxed);
+                if o.probe_started {
+                    self.rf_probes.fetch_add(1, Relaxed);
+                }
+                if o.drain_started {
+                    self.rf_drains.fetch_add(1, Relaxed);
+                }
+            }
             if probe.is_some() {
                 let dsum: f64 = (0..n)
                     .map(|i| w[i].bw.iter().cloned().fold(0.0f64, f64::max))
@@ -2415,7 +2489,7 @@ impl Session {
             if last_trace.elapsed() >= Duration::from_secs(1) {
                 last_trace = Instant::now();
                 if std::path::Path::new("/tmp/u2n-trace-cap").exists() {
-                    eprintln!("lane_cap {} q/jit/thr/bw {} floor/cand {} drains={} shared={} bucket={}Mbit cuts={} grows={} codel={} icap={}", (0..n).map(|i| format!("L{}={:.0}M", i, cap[i] / 1000.0)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}/{:.1}/{}", l.cap_q_us.load(Relaxed) as f64 / 1000.0, l.cap_jit_us.load(Relaxed) as f64 / 1000.0, l.cap_thr_us.load(Relaxed) as f64 / 1000.0, l.cap_bw_kbit.load(Relaxed) / 1000)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}", l.cap_floor_us.load(Relaxed) as f64 / 1000.0, l.cap_cand_us.load(Relaxed) as f64 / 1000.0)).collect::<Vec<_>>().join(" "), self.cap_drains.load(Relaxed), self.cap_shared.load(Relaxed), want / 1000, self.cap_cuts.load(Relaxed), self.cap_grows.load(Relaxed), self.iq_codel.load(Relaxed), self.iq_cap.load(Relaxed));
+                    eprintln!("lane_cap {} q/jit/thr/bw {} floor/cand {} drains={} shared={} bucket={}Mbit cuts={} grows={} codel={} icap={} rf={}/{}/{}", (0..n).map(|i| format!("L{}={:.0}M", i, cap[i] / 1000.0)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}/{:.1}/{}", l.cap_q_us.load(Relaxed) as f64 / 1000.0, l.cap_jit_us.load(Relaxed) as f64 / 1000.0, l.cap_thr_us.load(Relaxed) as f64 / 1000.0, l.cap_bw_kbit.load(Relaxed) / 1000)).collect::<Vec<_>>().join(" "), self.lanes.iter().map(|l| format!("{:.1}/{:.1}", l.cap_floor_us.load(Relaxed) as f64 / 1000.0, l.cap_cand_us.load(Relaxed) as f64 / 1000.0)).collect::<Vec<_>>().join(" "), self.cap_drains.load(Relaxed), self.cap_shared.load(Relaxed), want / 1000, self.cap_cuts.load(Relaxed), self.cap_grows.load(Relaxed), self.iq_codel.load(Relaxed), self.iq_cap.load(Relaxed), self.rf_kbit.load(Relaxed) / 1000, self.rf_phase.load(Relaxed), self.rf_q_us.load(Relaxed) / 1000);
                 }
             }
         }
@@ -6674,6 +6748,11 @@ mod tests {
                 && c(&["-udp-gso", "on"]).udp_gso
         );
         assert!(c(&["-lane-cap", "1"]).lane_cap && !c(&["-lane-cap", "0"]).lane_cap);
+        assert!(!c(&[]).rate_follow && c(&["-rate-follow", "1"]).rate_follow);
+        assert!(perr(&["-rate-follow", "1", "-lane-cap", "0"])
+            .contains("-rate-follow needs the lane cap"));
+        assert!(perr(&["-rate-follow", "1", "-rate-auto", "100:400"])
+            .contains("-rate-follow needs the lane cap"));
         assert!(c(&["-lane-gro", "1"]).lane_gro && !c(&["-lane-gro", "0"]).lane_gro);
         assert!(
             c(&["-behind-proxy", "1"]).behind_proxy && !c(&["-behind-proxy", "0"]).behind_proxy

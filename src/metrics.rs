@@ -227,6 +227,8 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_lane_cap_grows_total", "UDP lane cap increases", |s| s.cap_grows.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_shared_cuts_total", "cap rule 4 session cuts because every lane showed the queue", |s| s.cap_shared.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_drains_total", "cap rule 4 drain probes run", |s| s.cap_drains.load(Relaxed) as f64),
+        ("udp2nlane_rate_follow_probes_total", "-rate-follow: probes of more line (1.15 x B for one srtt)", |s| s.rf_probes.load(Relaxed) as f64),
+        ("udp2nlane_rate_follow_drains_total", "-rate-follow: drains of a standing queue (0.90 x B until Q < 2 ms)", |s| s.rf_drains.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_restores_total", "cap rule 4 effect checks that gave the pre-cut caps back (the cut did not lower the delay)", |s| s.cap_restores.load(Relaxed) as f64),
         ("udp2nlane_late_after_skip_lt100ms_total", "frames that arrived after their gap was skipped, by delay since the skip (under 100 ms)", |s| s.late_skip[0].load(Relaxed) as f64),
         ("udp2nlane_late_after_skip_lt250ms_total", "frames that arrived after their gap was skipped, by delay since the skip (100-250 ms)", |s| s.late_skip[1].load(Relaxed) as f64),
@@ -311,6 +313,26 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
             "udp2nlane_intake_sojourn_max_seconds",
             "longest time a datagram waited in the intake queue, over the last 5-10 s",
             |s| s.iq_sojourn_max.get() as f64 / 1e9,
+        ),
+        (
+            "udp2nlane_rate_follow_kbit",
+            "-rate-follow: the follower's rate limit, kbit/s (0 = none: off, idle or nothing measured)",
+            |s| s.rf_kbit.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_rate_follow_line_est_kbit",
+            "-rate-follow: the line estimate B (max of the delivered rate over 10 x srtt, >= 1 s), kbit/s",
+            |s| s.rf_line_kbit.load(Relaxed) as f64,
+        ),
+        (
+            "udp2nlane_rate_follow_queue_est_seconds",
+            "-rate-follow: the queue estimate Q (median over live lanes of srtt - floor)",
+            |s| s.rf_q_us.load(Relaxed) as f64 / 1e6,
+        ),
+        (
+            "udp2nlane_rate_follow_phase",
+            "-rate-follow: 0 cruise (0.97 x B), 1 probe (1.15 x B), 2 drain (0.90 x B)",
+            |s| s.rf_phase.load(Relaxed) as f64,
         ),
         (
             "udp2nlane_cap_loss_only",
