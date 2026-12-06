@@ -9,7 +9,18 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
-## 0.1.2-qtarget2 (prerelease, 2026-12-06)
+## 0.1.2-capfix (lab build, 2026-12-06)
+0.1.2-qtarget2 plus four cap lab bits for the wander faults (consult design "capfault"). All are off by default and added to `U2N_CAPX`
+(default 464). Behaviour without them is unchanged. No wire change.
+- 16384 (a1): loss arms loss-only mode only when judged after the lane's cap has opened: limited for 8 windows in a row while its
+  8-window best rate grew less than 10 %. A start-up overshoot no longer trips it.
+- 32768 (b1): loss-only exits when the shared queue rises above 2 x max(lowest queue since entry, 5 ms) for 3 checks in a row. Before,
+  it was judged against the queue at entry, which may be the start-up overshoot.
+- 65536 (c1): after an ineffective delay cut, each lane's p90 - p10 queue spread over the last 3 s becomes a floor on the rule 4
+  threshold, decaying with a 10 s half-life. Path wander stops reading as our queue.
+- 131072 (c2, comparison only): each further ineffective cut within 30 s doubles the delay-cut mute, at most 60 s.
+
+## 0.1.2-qtarget2 (lab build, not released: fails the relative wander gate in its usual mode; 2026-12-06)
 0.1.2-obs plus a faster intake CoDel with UDP lanes. No wire change.
 - **`-codel-interval-auto` is now on by default.** With UDP lanes and `-rtt-auto` (default on), the intake CoDel interval is max(2 x the
   largest lane RTT, 20 ms) instead of max(100 ms, 5 x RTT). CoDel answers the burst each cap cut pushes into the intake within about

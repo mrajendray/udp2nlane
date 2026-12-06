@@ -1817,6 +1817,16 @@ impl Session {
             slots: [f64; 12],
             slot_t0: Instant,
             slot_i: usize,
+            // 0.1.3 lab bit 16384 (a1): the lane's cap has "opened" (8 limited windows with the 8-window best grown < 10 %); only then does its loss arm loss-only
+            open_run: u32,
+            open_ref: f64,
+            opened: bool,
+            last_deliv: Instant,
+            loss_open: f64, // last_loss as judged while the lane was opened (a start-up overshoot never counts)
+            // 0.1.3 lab bit 65536 (c1): the queue estimate of the last 3 s, and the path's own swing seen when a cut proved ineffective
+            qring: std::collections::VecDeque<(Instant, f64)>,
+            wander: f64,
+            wander_t: Instant,
         }
         let now0 = Instant::now();
         let mut w: Vec<Win> = (0..n)
@@ -1855,6 +1865,14 @@ impl Session {
                 fm_cur: f64::INFINITY,
                 fm_prev: f64::INFINITY,
                 fm_t: now0,
+                open_run: 0,
+                open_ref: 0.0,
+                opened: false,
+                last_deliv: now0,
+                loss_open: 0.0,
+                qring: std::collections::VecDeque::new(),
+                wander: 0.0,
+                wander_t: now0,
             })
             .collect();
         for (i, l) in self.lanes.iter().enumerate() {
@@ -1864,6 +1882,10 @@ impl Session {
         let xmask: u32 = capx();
         let mut probe: Option<(Instant, Instant, Instant, bool)> = None; // drain probe (start, sample from, end, probe_min reset done)
         let mut lossonly_q0: f64 = 0.0; // shared queue (ms) when loss-only mode was entered
+        let mut lossonly_qmin: f64 = f64::INFINITY; // 0.1.3 lab bit 32768 (b1): the lowest shared queue since loss-only was entered
+        let mut lossonly_grow: u32 = 0; // b1: consecutive checks with the shared queue above 2 x max(qmin, 5 ms)
+        let mut mute_lvl: u32 = 0; // 0.1.3 lab bit 131072 (c2): the mute x 2^lvl (at most 60 s) for further ineffective cuts within 30 s
+        let mut last_inef_t = Instant::now() - Duration::from_secs(60);
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
         let mut lossonly_until = Instant::now() - Duration::from_secs(1); // 0.0.56: until then delay cuts and floor probes are off (the queue is the line's, not ours)
         let mut last_probe = Instant::now() - Duration::from_secs(60);
@@ -1896,6 +1918,11 @@ impl Session {
                     clean[i] = 0;
                     l.cap_grow_lim.store(false, Relaxed);
                     w[i].slots = [f64::INFINITY; 12];
+                    w[i].opened = false;
+                    w[i].open_run = 0;
+                    w[i].loss_open = 0.0;
+                    w[i].qring.clear();
+                    w[i].wander = 0.0;
                     w[i].t0 = now;
                     w[i].sent0 = l.d_bsent.load(Relaxed);
                     w[i].lost0 = l.d_bretx.load(Relaxed);
@@ -1995,6 +2022,7 @@ impl Session {
                 let mut loss_eval = false;
                 if w[i].acc_sent >= 1_000_000 {
                     w[i].last_loss = w[i].acc_lost as f64 / w[i].acc_sent as f64 * 100.0;
+                    w[i].loss_open = if w[i].opened { w[i].last_loss } else { 0.0 };
                     w[i].acc_sent = 0;
                     w[i].acc_lost = 0;
                     loss_eval = true;
@@ -2037,6 +2065,35 @@ impl Session {
                     w[i].slot_unlim = false;
                 }
                 l.cap_grow_lim.store(limited, Relaxed);
+                // a1: the cap has opened once the lane was limited for 8 windows in a row while its best rate grew < 10 %; idle for 1 s closes it again
+                if bw_now > 0.0 {
+                    w[i].last_deliv = now;
+                } else if now.duration_since(w[i].last_deliv) >= Duration::from_secs(1) {
+                    w[i].opened = false;
+                    w[i].open_run = 0;
+                }
+                if limited {
+                    if w[i].open_run == 0 || bwmax > 1.1 * w[i].open_ref {
+                        w[i].open_ref = bwmax;
+                        w[i].open_run = 1;
+                    } else {
+                        w[i].open_run += 1;
+                    }
+                    if w[i].open_run >= 8 {
+                        w[i].opened = true;
+                    }
+                } else {
+                    w[i].open_run = 0;
+                }
+                // c1: keep the queue estimate of the last 3 s
+                w[i].qring.push_back((now, delay));
+                while w[i]
+                    .qring
+                    .front()
+                    .is_some_and(|x| now.duration_since(x.0) > Duration::from_secs(3))
+                {
+                    w[i].qring.pop_front();
+                }
                 l.cap_loss_milli
                     .store((w[i].last_loss * 1000.0) as u64, Relaxed);
                 let prev_cap = cap[i];
@@ -2066,6 +2123,11 @@ impl Session {
                     js.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     jitter4 = js[10];
                     thr4 = self.cfg.cap_qfloor_ms.max(2.0 * jitter4);
+                    if xmask & 65536 != 0 {
+                        // c1: the path's own slow swing (measured when our cut did not move the queue), decaying with a 10 s half-life
+                        let age = now.duration_since(w[i].wander_t).as_secs_f64();
+                        thr4 = thr4.max(w[i].wander * 0.5f64.powf(age / 10.0));
+                    }
                     let qi = w[i].qi;
                     let q3_ago = w[i].qh[(qi + 1) % 4]; // oldest of the 4 stored (3 windows before the one being added)
                     w[i].qh[qi] = delay;
@@ -2085,9 +2147,22 @@ impl Session {
                     .filter(|l| l.alive.load(Relaxed))
                     .map(|l| l.cap_q_us.load(Relaxed) as f64 / 1000.0)
                     .sum();
-                if xmask & 128 != 0 && now < lossonly_until && qsum_ms > 2.0 * lossonly_q0.max(5.0)
-                {
-                    lossonly_until = now;
+                if xmask & 128 != 0 && now < lossonly_until {
+                    if xmask & 32768 != 0 {
+                        // b1: growth is judged against the lowest shared queue since entry (the queue at entry may be a start-up overshoot), 3 checks in a row
+                        lossonly_qmin = lossonly_qmin.min(qsum_ms);
+                        lossonly_grow = if qsum_ms > 2.0 * lossonly_qmin.max(5.0) {
+                            lossonly_grow + 1
+                        } else {
+                            0
+                        };
+                        if lossonly_grow >= 3 {
+                            lossonly_until = now;
+                            lossonly_grow = 0;
+                        }
+                    } else if qsum_ms > 2.0 * lossonly_q0.max(5.0) {
+                        lossonly_until = now;
+                    }
                 } // the queue grew while we stopped cutting: it is ours, leave loss-only mode
                 let qcur = if xmask & 2048 != 0 {
                     self.lanes
@@ -2123,6 +2198,7 @@ impl Session {
                     w[i].eff_left -= 1;
                     if w[i].eff_left == 0 && xmask & 128 != 0 && qcur <= eff_f * w[i].eff_q {
                         inef = 0;
+                        mute_lvl = 0; // c2: an effective cut resets the escalation
                     }
                     if w[i].eff_left == 0 && qcur > eff_f * w[i].eff_q {
                         if xmask & 128 != 0 {
@@ -2142,18 +2218,49 @@ impl Session {
                                 self.cap_restores.fetch_add(1, Relaxed);
                             }
                             inef += 1;
-                            if inef >= 2 && xmask & 4096 == 0 && w.iter().any(|x| x.last_loss > 0.0)
-                            {
+                            if xmask & 65536 != 0 {
+                                // c1: the cut did not move the queue, so the swing of the last 3 s is the path's: p90 - p10 of each lane's queue estimate
+                                for x in w.iter_mut() {
+                                    if x.qring.len() >= 5 {
+                                        let mut v: Vec<f64> = x.qring.iter().map(|e| e.1).collect();
+                                        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                        let k = v.len() - 1;
+                                        let spread = v[k * 9 / 10] - v[k / 10];
+                                        let age = now.duration_since(x.wander_t).as_secs_f64();
+                                        x.wander = (x.wander * 0.5f64.powf(age / 10.0)).max(spread);
+                                        x.wander_t = now;
+                                    }
+                                }
+                            }
+                            let lossy = if xmask & 16384 != 0 {
+                                w.iter().any(|x| x.loss_open > 0.0) // a1: only loss judged after the lane's cap opened
+                            } else {
+                                w.iter().any(|x| x.last_loss > 0.0)
+                            };
+                            if inef >= 2 && xmask & 4096 == 0 && lossy {
                                 lossonly_until = now + Duration::from_secs(30);
                                 lossonly_q0 = qsum_ms;
+                                lossonly_qmin = qsum_ms;
+                                lossonly_grow = 0;
                                 inef = 0;
                             } // entry needs real loss (retransmits minus spurious ones) on some lane: a shared buffer under cross traffic drops, our own standing queue does not
                         }
-                        let mute_for = if xmask & 64 != 0 && floor.is_finite() {
+                        let mut mute_for = if xmask & 64 != 0 && floor.is_finite() {
                             Duration::from_millis(((20.0 * floor) as u64).max(1000))
                         } else {
                             Duration::from_secs(5)
                         };
+                        if xmask & 131072 != 0 {
+                            // c2 (comparison arm): each further ineffective cut within 30 s doubles the mute (from the default above), at most 60 s
+                            mute_lvl = if now.duration_since(last_inef_t) < Duration::from_secs(30)
+                            {
+                                (mute_lvl + 1).min(4)
+                            } else {
+                                0
+                            };
+                            last_inef_t = now;
+                            mute_for = (mute_for * (1u32 << mute_lvl)).min(Duration::from_secs(60));
+                        }
                         for j in 0..n {
                             if xmask & 1 != 0 && j != i {
                                 continue;
