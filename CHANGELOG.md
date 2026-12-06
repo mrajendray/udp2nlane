@@ -19,6 +19,11 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
 - 65536 (c1): after an ineffective delay cut, each lane's p90 - p10 queue spread over the last 3 s becomes a floor on the rule 4
   threshold, decaying with a 10 s half-life. Path wander stops reading as our queue.
 - 131072 (c2, comparison only): each further ineffective cut within 30 s doubles the delay-cut mute, at most 60 s.
+- 262144 (c1', replaces c1 if it wins): the same threshold floor, but A is the p90 - p10 spread over 10 s of PATH samples: each
+  window's minimum raw RTT, taken only when the lane used < 70 % of its best rate or in the window right after an ineffective
+  cut. Five samples at least, otherwise A decays with a 10 s half-life. c1 (65536) measured the spread of srtt - floor, which includes
+  our own queue's sawtooth: on wander its threshold rose to 44-62 ms (job 334). New metrics: `udp2nlane_lane_cap_wander_seconds`
+  and `udp2nlane_lane_cap_wander_samples_total`.
 
 ## 0.1.2-qtarget2 (lab build, not released: fails the relative wander gate in its usual mode; 2026-12-06)
 0.1.2-obs plus a faster intake CoDel with UDP lanes. No wire change.

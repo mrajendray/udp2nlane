@@ -1168,6 +1168,8 @@ struct Lane {
     cap_grow_lim: AtomicBool, // the lane counted as limited (its own signal, the growth gate) in its last window (metrics only)
     cap_lane_cuts: [AtomicU64; 3], // 0.1.2-obs A1: this lane's cap cuts by kind (0 delay, 1 loss, 2 shared), metrics only
     cap_lane_restores: AtomicU64,  // A1: effect checks that gave this lane its pre-cut cap back
+    cap_wander_us: AtomicU64, // 0.1.3 lab bit 262144 (c1'): the path's slow RTT swing A in use (after decay)
+    cap_wander_n: AtomicU64, // c1': path samples taken (windows not queue-limited by us, or right after an ineffective cut)
     cap_muted: AtomicBool, // A1: delay cuts are muted for this lane (copied from the cap loop each tick)
     cap_floor_hits: AtomicU64, // A1: cuts that the floor clamped
     cap_at_floor: AtomicBool, // A1: the cap is within 1 % of its floor
@@ -1258,6 +1260,8 @@ impl Lane {
             cap_grow_lim: AtomicBool::new(false),
             cap_lane_cuts: Default::default(),
             cap_lane_restores: AtomicU64::new(0),
+            cap_wander_us: AtomicU64::new(0),
+            cap_wander_n: AtomicU64::new(0),
             cap_muted: AtomicBool::new(false),
             cap_floor_hits: AtomicU64::new(0),
             cap_at_floor: AtomicBool::new(false),
@@ -1827,6 +1831,10 @@ impl Session {
             qring: std::collections::VecDeque<(Instant, f64)>,
             wander: f64,
             wander_t: Instant,
+            // c1' (lab bit 262144): the window's minimum raw RTT, path samples of the last 10 s, and the "window right after an ineffective cut" flag
+            wmin: f64,
+            pring: std::collections::VecDeque<(Instant, f64)>,
+            after_inef: bool,
         }
         let now0 = Instant::now();
         let mut w: Vec<Win> = (0..n)
@@ -1873,6 +1881,9 @@ impl Session {
                 qring: std::collections::VecDeque::new(),
                 wander: 0.0,
                 wander_t: now0,
+                wmin: f64::INFINITY,
+                pring: std::collections::VecDeque::new(),
+                after_inef: false,
             })
             .collect();
         for (i, l) in self.lanes.iter().enumerate() {
@@ -1922,6 +1933,9 @@ impl Session {
                     w[i].open_run = 0;
                     w[i].loss_open = 0.0;
                     w[i].qring.clear();
+                    w[i].pring.clear();
+                    w[i].wmin = f64::INFINITY;
+                    w[i].after_inef = false;
                     w[i].wander = 0.0;
                     w[i].t0 = now;
                     w[i].sent0 = l.d_bsent.load(Relaxed);
@@ -1984,6 +1998,12 @@ impl Session {
                     l.rtt_min_slot.store(u32::MAX, Relaxed);
                 }
                 l.cap_muted.store(now < w[i].mute, Relaxed); // A1 (metrics only)
+                if xmask & 262144 != 0 {
+                    let r = l.rtt_raw.load(Relaxed) as f64 / 1000.0;
+                    if r > 0.0 {
+                        w[i].wmin = w[i].wmin.min(r); // c1': the window's minimum raw RTT, sampled every tick
+                    }
+                }
                 let el = now.duration_since(w[i].t0);
                 if el < win {
                     continue;
@@ -2085,6 +2105,32 @@ impl Session {
                 } else {
                     w[i].open_run = 0;
                 }
+                if xmask & 262144 != 0 {
+                    // c1': a window's minimum raw RTT is the PATH's when we did not queue it: the lane used < 70 % of its best rate, or it is the
+                    // window right after an ineffective cut (the cut did not move the delay). A = p90 - p10 of those samples over 10 s (>= 5 of them),
+                    // else the last A decays with a 10 s half-life. The threshold becomes max(qfloor, 2 x jitter, A).
+                    if w[i].wmin.is_finite() && (bw_now < 0.7 * bwmax || w[i].after_inef) {
+                        let s = w[i].wmin;
+                        w[i].pring.push_back((now, s));
+                        l.cap_wander_n.fetch_add(1, Relaxed);
+                    }
+                    w[i].after_inef = false;
+                    w[i].wmin = f64::INFINITY;
+                    while w[i]
+                        .pring
+                        .front()
+                        .is_some_and(|x| now.duration_since(x.0) > Duration::from_secs(10))
+                    {
+                        w[i].pring.pop_front();
+                    }
+                    if w[i].pring.len() >= 5 {
+                        let mut v: Vec<f64> = w[i].pring.iter().map(|e| e.1).collect();
+                        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        let k = v.len() - 1;
+                        w[i].wander = v[k * 9 / 10] - v[k / 10];
+                        w[i].wander_t = now;
+                    }
+                }
                 // c1: keep the queue estimate of the last 3 s
                 w[i].qring.push_back((now, delay));
                 while w[i]
@@ -2123,10 +2169,12 @@ impl Session {
                     js.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     jitter4 = js[10];
                     thr4 = self.cfg.cap_qfloor_ms.max(2.0 * jitter4);
-                    if xmask & 65536 != 0 {
-                        // c1: the path's own slow swing (measured when our cut did not move the queue), decaying with a 10 s half-life
+                    if xmask & (65536 | 262144) != 0 {
+                        // c1 / c1': the path's own slow swing, decaying with a 10 s half-life
                         let age = now.duration_since(w[i].wander_t).as_secs_f64();
-                        thr4 = thr4.max(w[i].wander * 0.5f64.powf(age / 10.0));
+                        let a = w[i].wander * 0.5f64.powf(age / 10.0);
+                        l.cap_wander_us.store((a * 1000.0) as u64, Relaxed);
+                        thr4 = thr4.max(a);
                     }
                     let qi = w[i].qi;
                     let q3_ago = w[i].qh[(qi + 1) % 4]; // oldest of the 4 stored (3 windows before the one being added)
@@ -2218,6 +2266,11 @@ impl Session {
                                 self.cap_restores.fetch_add(1, Relaxed);
                             }
                             inef += 1;
+                            if xmask & 262144 != 0 {
+                                for x in w.iter_mut() {
+                                    x.after_inef = true; // c1': the next window of every lane samples the path
+                                }
+                            }
                             if xmask & 65536 != 0 {
                                 // c1: the cut did not move the queue, so the swing of the last 3 s is the path's: p90 - p10 of each lane's queue estimate
                                 for x in w.iter_mut() {
