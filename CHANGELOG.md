@@ -24,6 +24,12 @@ The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go protot
   cut. Five samples at least, otherwise A decays with a 10 s half-life. c1 (65536) measured the spread of srtt - floor, which includes
   our own queue's sawtooth: on wander its threshold rose to 44-62 ms (job 334). New metrics: `udp2nlane_lane_cap_wander_seconds`
   and `udp2nlane_lane_cap_wander_samples_total`.
+- 524288 (c3): the threshold floor A is the p90 - p10 spread of the lane's last 3-8 drain-probe candidates (the min raw RTT at
+  the end of a drain, our queue removed); fewer than 3 = 0. While the cap shows ineffective cuts (2 in 30 s) the drain probe may
+  run every 2 s instead of every 10 s. A shows in `udp2nlane_lane_cap_wander_seconds`, the probes in
+  `udp2nlane_lane_cap_drains_total`, the candidates in `udp2nlane_lane_cap_floor_candidate_seconds`.
+- Lab result so far: c1 and c1' raised the guard threshold (they learn our own queue); c2 failed guard (its mute let our queue grow
+  to 100-200 ms, and every cut then looked ineffective). See the consult design "capfault".
 
 ## 0.1.2-qtarget2 (lab build, not released: fails the relative wander gate in its usual mode; 2026-12-06)
 0.1.2-obs plus a faster intake CoDel with UDP lanes. No wire change.

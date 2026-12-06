@@ -1835,6 +1835,7 @@ impl Session {
             wmin: f64,
             pring: std::collections::VecDeque<(Instant, f64)>,
             after_inef: bool,
+            cring: std::collections::VecDeque<f64>, // c3 (lab bit 524288): the last 8 drain-probe candidates (min raw RTT after our queue was drained), ms
         }
         let now0 = Instant::now();
         let mut w: Vec<Win> = (0..n)
@@ -1884,6 +1885,7 @@ impl Session {
                 wmin: f64::INFINITY,
                 pring: std::collections::VecDeque::new(),
                 after_inef: false,
+                cring: std::collections::VecDeque::new(),
             })
             .collect();
         for (i, l) in self.lanes.iter().enumerate() {
@@ -1897,6 +1899,7 @@ impl Session {
         let mut lossonly_grow: u32 = 0; // b1: consecutive checks with the shared queue above 2 x max(qmin, 5 ms)
         let mut mute_lvl: u32 = 0; // 0.1.3 lab bit 131072 (c2): the mute x 2^lvl (at most 60 s) for further ineffective cuts within 30 s
         let mut last_inef_t = Instant::now() - Duration::from_secs(60);
+        let mut inef_times: std::collections::VecDeque<Instant> = std::collections::VecDeque::new(); // c3: ineffective cuts of the last 30 s
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
         let mut lossonly_until = Instant::now() - Duration::from_secs(1); // 0.0.56: until then delay cuts and floor probes are off (the queue is the line's, not ours)
         let mut last_probe = Instant::now() - Duration::from_secs(60);
@@ -1937,6 +1940,7 @@ impl Session {
                     w[i].wmin = f64::INFINITY;
                     w[i].after_inef = false;
                     w[i].wander = 0.0;
+                    w[i].cring.clear();
                     w[i].t0 = now;
                     w[i].sent0 = l.d_bsent.load(Relaxed);
                     w[i].lost0 = l.d_bretx.load(Relaxed);
@@ -2176,6 +2180,20 @@ impl Session {
                         l.cap_wander_us.store((a * 1000.0) as u64, Relaxed);
                         thr4 = thr4.max(a);
                     }
+                    if xmask & 524288 != 0 {
+                        // c3: the path's swing from drain-probe candidates only (each one taken with our queue drained): p90 - p10 of the last
+                        // 3-8 candidates; fewer than 3 = 0 (today's threshold)
+                        let a = if w[i].cring.len() >= 3 {
+                            let mut v: Vec<f64> = w[i].cring.iter().cloned().collect();
+                            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                            let k = v.len() - 1;
+                            v[k * 9 / 10] - v[k / 10]
+                        } else {
+                            0.0
+                        };
+                        l.cap_wander_us.store((a * 1000.0) as u64, Relaxed);
+                        thr4 = thr4.max(a);
+                    }
                     let qi = w[i].qi;
                     let q3_ago = w[i].qh[(qi + 1) % 4]; // oldest of the 4 stored (3 windows before the one being added)
                     w[i].qh[qi] = delay;
@@ -2266,6 +2284,9 @@ impl Session {
                                 self.cap_restores.fetch_add(1, Relaxed);
                             }
                             inef += 1;
+                            if xmask & 524288 != 0 {
+                                inef_times.push_back(now); // c3: evidence that raises the probe rate
+                            }
                             if xmask & 262144 != 0 {
                                 for x in w.iter_mut() {
                                     x.after_inef = true; // c1': the next window of every lane samples the path
@@ -2512,7 +2533,19 @@ impl Session {
                                     && !w[i].slot_unlim
                                     && now.duration_since(w[i].fkeep_t) >= Duration::from_secs(10)
                             });
-                        if now.duration_since(last_probe) >= Duration::from_secs(10)
+                        // c3: while the cap shows ineffective cuts (2 in 30 s), probe up to every 2 s to collect path samples; otherwise every 10 s as before
+                        while inef_times
+                            .front()
+                            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(30))
+                        {
+                            inef_times.pop_front();
+                        }
+                        let probe_gap = if xmask & 524288 != 0 && inef_times.len() >= 2 {
+                            Duration::from_secs(2)
+                        } else {
+                            Duration::from_secs(10)
+                        };
+                        if now.duration_since(last_probe) >= probe_gap
                             && (by_q || by_age)
                             && now >= lossonly_until
                         {
@@ -2549,6 +2582,12 @@ impl Session {
                                 if self.lanes[i].alive.load(Relaxed) && pm != u32::MAX {
                                     let cand = pm as f64 / 1000.0;
                                     self.lanes[i].cap_cand_us.store(pm as u64, Relaxed);
+                                    if xmask & 524288 != 0 {
+                                        w[i].cring.push_back(cand); // c3
+                                        if w[i].cring.len() > 8 {
+                                            w[i].cring.pop_front();
+                                        }
+                                    }
                                     if cand > w[i].fkeep + 5.0 {
                                         w[i].fkeep = cand; // it did not come back down: the path moved, not a queue of ours
                                     }
