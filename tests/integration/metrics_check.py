@@ -14,6 +14,7 @@ NEW = {  # family: type (both sides)
     "udp2nlane_lane_cap_lane_cuts_total": "counter", "udp2nlane_lane_cap_lane_restores_total": "counter",
     "udp2nlane_lane_cap_delay_muted": "gauge", "udp2nlane_cap_loss_only": "gauge",
     "udp2nlane_lane_cap_floor_hits_total": "counter", "udp2nlane_lane_cap_at_floor": "gauge",
+    "udp2nlane_lane_cap_wander_seconds": "gauge",
     "udp2nlane_lane_remote_info": "gauge", "udp2nlane_lane_remote_port": "gauge",
     "udp2nlane_lane_state": "gauge", "udp2nlane_socket_drops_total": "counter",
     "udp2nlane_worker_busy_seconds_total": "counter", "udp2nlane_workers": "gauge", "udp2nlane_workers_auto": "gauge",
