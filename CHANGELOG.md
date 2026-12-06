@@ -9,6 +9,24 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.2-qtarget2 (prerelease, 2026-12-06)
+0.1.2-obs plus a faster intake CoDel with UDP lanes. No wire change.
+- **`-codel-interval-auto` is now on by default.** With UDP lanes and `-rtt-auto` (default on), the intake CoDel interval is max(2 x the
+  largest lane RTT, 20 ms) instead of max(100 ms, 5 x RTT). CoDel answers the burst each cap cut pushes into the intake within about
+  one round trip instead of five. With TCP or WebSocket lanes nothing changes. `-codel-interval-auto 0` restores 0.1.2's interval.
+- `-cap-qfloor-ms MS` (default 5) stays a test knob, the floor of cap rule 4's delay threshold. It is not a recommended setting.
+- **Lab (guard cell, 450 Mbit, 3 rounds):**
+  - 8 streams: ping p50 33.2 -> 29.6 ms, p95 45.8 -> 41.0 ms, goodput equal (385 Mbit).
+  - Server intake p90: 16 -> 9 ms.
+  - 1 stream: goodput equal (395 vs 393 Mbit), p95 lower in every round.
+- **The trade, stated plainly.** On a drifting path with a single flow (lab wander cell: 130 Mbit, 3 MB buffer, jitter + wander),
+  0.1.2 and this build both land in one of two cap modes:
+  - **Loss-only with the line buffer full:** about 110 Mbit at 175-215 ms.
+  - **The cap holding the queue:** 40-58 Mbit at 40-65 ms.
+  This build lands in the second mode more often (5 of 6 arms against 2 of 6). It catches the flow's start-up burst at the intake, so the
+  cap no longer mistakes it for cross traffic. Delay is lower, and single-flow goodput on such paths is in the cap's hands until the cap
+  faults behind both modes are fixed (planned for 0.1.3).
+
 ## 0.1.2-qtarget (lab build, 2026-12-06)
 0.1.2-obs plus two test knobs for the latency budget of 0.1.3 (both default to today's behaviour; no wire change):
 - `-codel-interval-auto 1`: with UDP lanes and `-rtt-auto` (default on), the intake CoDel interval is max(2 x the largest lane

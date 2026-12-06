@@ -13,7 +13,8 @@ measurement before and after (`tests/realworld/measure.sh`), one at a time. `1`/
 | `-queue FRAMES` | 256 | ceiling of a lane's queue in frames; `-queue-ms` sets the length below it |
 | `-udpbuf BYTES` | 4 MiB (1 MiB with `-intake-delay 0`) | kernel UDP buffer of the local socket towards WireGuard; with the intake delay on, the larger default keeps the kernel buffer from holding a standing queue; an explicit value wins. The kernel caps it at `net.core.rmem_max` / `wmem_max` without a warning (stock Ubuntu: about 416 KB); raise both to at least 8 MiB, see [limits](limits.md) |
 | `-lowat-ms MS` | 4 | `TCP_NOTSENT_LOWAT` as time at the lane rate (4..256 KB) |
-| `-rtt-auto` | 1 | reorder wait clamp(8 x RTT, 500 ms, 1 s); CoDel interval max(100 ms, 5 x RTT) |
+| `-rtt-auto` | 1 | reorder wait clamp(8 x RTT, 500 ms, 1 s); CoDel interval max(100 ms, 5 x RTT), or with UDP lanes max(2 x RTT, 20 ms) (see `-codel-interval-auto`) |
+| `-codel-interval-auto` | 1 (since 0.1.2-qtarget2) | with UDP lanes and `-rtt-auto`: CoDel interval max(2 x largest lane RTT, 20 ms), so the intake answers a burst within about a round trip. Guard: ping p50 -2.4 ms, intake p90 16.5 -> 8.9 ms, goodput unchanged. `0` restores the 100 ms floor |
 | `-wait MS` | 500 | reorder wait without `-rtt-auto` |
 | `-udp-wait-auto` | 0 | shorter reorder wait when every lane is UDP |
 | `-lane-rest` | 1 | rest a TCP lane across BBR ProbeRTT |
