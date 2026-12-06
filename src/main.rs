@@ -2438,7 +2438,7 @@ impl Session {
                     .collect();
                 let delivered: f64 = live
                     .iter()
-                    .map(|&j| w[j].bw.iter().cloned().fold(0.0f64, f64::max))
+                    .map(|&j| w[j].bw[(w[j].bw_i + 7) % 8]) // each lane's latest window (follow.rs: not the 8-window best)
                     .sum();
                 let mut qs: Vec<f64> = live
                     .iter()

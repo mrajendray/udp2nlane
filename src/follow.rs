@@ -2,9 +2,13 @@
 //! lane caps. The cap loop calls [`Follow::step`] once per 10 ms tick with what it already computes; the session bucket becomes
 //! `min(ceiling, cap sum, follow rate)`, so the follower can only lower the rate, never lift a lane above its cap.
 //!
-//! - Line estimate B: the max of the delivered rate (the sum of the lanes' 8-window bests) over the last 10 x srtt_max, >= 1 s.
+//! - Line estimate B: the max of the delivered rate (the sum over live lanes of each lane's LATEST cap-window rate) over the last
+//!   10 x srtt_max, >= 1 s. Not the lanes' 8-window bests: under a queue the cap windows stretch to the srtt, so a stale best
+//!   would hold B above a line that dropped for seconds. When a drain starts, B is reset to the current delivered rate (a queue
+//!   means we send above the line, so the line is what is delivered now).
 //! - Queue estimate Q: the median over live lanes of srtt - floor (the cap's own floor, so both agree on "empty").
-//! - Rate = g x B. Cruise g = 0.97; every 8 x srtt_max one probe of 1 x srtt_max at g = 1.15 (finds more line);
+//! - Rate = g x B. Cruise g = 0.97; one probe at g = 1.15 (finds more line) of max(srtt_max, 50 ms) every 8 probe lengths: the
+//!   probe must fill at least one cap window (50 ms) or it cannot lift B, and B would ratchet down on a short-rtt path;
 //!   Q above the target (4 ms) for 2 x srtt_max: drain at g = 0.90 until Q < target / 2, at most 8 x srtt_max: a drain that has not
 //!   brought Q down by then is not draining our queue (a floor read too low, someone else's queue), so the follower cruises and
 //!   holds its drains for 8 x srtt_max, which also frees the cap's delay cuts it suppressed.
@@ -30,12 +34,14 @@ pub const Q_TARGET_MS: f64 = 4.0;
 pub const B_MIN_KBIT: f64 = 1000.0;
 /// the smallest srtt the timings use (a loopback or LAN srtt of 0.1 ms would make every period one tick)
 pub const SRTT_MIN_MS: f64 = 10.0;
+/// the shortest probe: the cap's shortest window (lane_cap_loop judges every max(srtt, 50 ms)), so a probe shows in B
+pub const PROBE_MIN_MS: f64 = 50.0;
 
 /// one tick's input
 #[derive(Clone, Copy, Debug)]
 pub struct Input {
     pub now_ms: f64,
-    /// the summed delivered-rate estimate of the live lanes this tick, kbit/s
+    /// the delivered rate of the live lanes, kbit/s: the sum of each lane's latest cap-window rate
     pub delivered_kbit: f64,
     /// the session queue estimate, ms (median over live lanes of srtt - floor)
     pub q_ms: f64,
@@ -112,7 +118,8 @@ impl Follow {
             self.slot_t0 = i.now_ms;
         }
         self.slot_cur = self.slot_cur.max(i.delivered_kbit);
-        let b = self.slot_cur.max(self.slot_prev);
+        let mut b = self.slot_cur.max(self.slot_prev);
+        let probe_len = srtt.max(PROBE_MIN_MS);
         let mut out = Output {
             rate_kbit: None,
             phase: self.phase,
@@ -161,7 +168,7 @@ impl Follow {
                 }
             }
             Phase::Probe => {
-                if i.now_ms - self.phase_t0 >= srtt {
+                if i.now_ms - self.phase_t0 >= probe_len {
                     self.enter(Phase::Cruise, i.now_ms);
                 }
             }
@@ -175,9 +182,14 @@ impl Follow {
         {
             self.enter(Phase::Drain, i.now_ms);
             out.drain_started = true;
+            // a queue: we send above the line, and the line is what is delivered now; drop the filter's older, higher samples
+            self.slot_cur = i.delivered_kbit;
+            self.slot_prev = 0.0;
+            b = i.delivered_kbit;
+            out.line_kbit = b;
         } else if self.phase == Phase::Cruise
             && i.q_ms <= Q_TARGET_MS
-            && i.now_ms - self.last_probe >= 8.0 * srtt
+            && i.now_ms - self.last_probe >= 8.0 * probe_len
         {
             self.enter(Phase::Probe, i.now_ms);
             self.last_probe = i.now_ms;
@@ -256,12 +268,12 @@ mod tests {
         let mut f = Follow::new();
         let v = run(&mut f, 0.0, 4000.0, 400_000.0, 1.0);
         let probes = v.iter().filter(|o| o.probe_started).count();
-        // srtt 20 ms: a probe every 160 ms over 4 s = about 25, each 20 ms long
-        assert!((20..=26).contains(&probes), "{probes}");
+        // srtt 20 ms: probes last max(srtt, 50 ms) = 50 ms, one every 8 x 50 = 400 ms: about 10-11 in 4 s
+        assert!((9..=11).contains(&probes), "{probes}");
         let in_probe = v.iter().filter(|o| o.phase == Phase::Probe).count();
         assert!(
-            in_probe <= 2 * probes + 1,
-            "probes last one srtt: {in_probe} ticks"
+            in_probe <= 5 * probes + 1,
+            "probes last 50 ms: {in_probe} ticks"
         );
         for o in &v {
             let r = o.rate_kbit.unwrap();
@@ -411,6 +423,80 @@ mod tests {
             "drain at most about half the time: {drain_ticks} of {}",
             v.len()
         );
+    }
+
+    /// the closed loop (thinker's review of B4): a line of L, demand without end, the rate through `step`, the delivered rate per
+    /// tick min(rate, L) unless a queue stands (then L); the lane's cap window averages what was delivered over max(50 ms, srtt + q),
+    /// as lane_cap_loop does, and the follower reads the latest window. Returns (t, B, q) per tick.
+    const L0: f64 = 100_000.0; // kbit/s: well above B_MIN_KBIT, so B never reads as idle
+
+    fn closed_loop(srtt: f64, b0: f64, drop_at: Option<f64>, secs: f64) -> Vec<(f64, f64, f64)> {
+        let l0 = L0;
+        let mut f = Follow::new();
+        let (mut q, mut last_win, mut acc, mut n, mut wt0) = (0.0f64, b0 * l0, 0.0, 0.0, 0.0);
+        let mut out = Vec::new();
+        let mut t = 0.0;
+        while t < secs * 1000.0 {
+            let l = if drop_at.is_some_and(|d| t >= d) {
+                l0 / 2.0
+            } else {
+                l0
+            };
+            let o = f.step(Input {
+                now_ms: t,
+                delivered_kbit: last_win,
+                q_ms: q,
+                srtt_max_ms: srtt,
+                loss_only: false,
+                cap_delay_cut: false,
+            });
+            let rate = o.rate_kbit.unwrap_or(2.0 * l0);
+            let dl = if q > 0.0 || rate > l {
+                q = (q + (rate - l) / l * 10.0).max(0.0);
+                l
+            } else {
+                rate
+            };
+            acc += dl;
+            n += 1.0;
+            if t - wt0 >= 50.0f64.max(srtt + q) - 1e-9 {
+                last_win = acc / n;
+                acc = 0.0;
+                n = 0.0;
+                wt0 = t + 10.0;
+            }
+            out.push((t, o.line_kbit, q));
+            t += 10.0;
+        }
+        out
+    }
+
+    #[test]
+    fn closed_loop_b_finds_the_line_and_stays_there() {
+        for srtt in [10.0, 20.0, 50.0] {
+            for b0 in [0.5, 1.5] {
+                let v = closed_loop(srtt, b0, None, 10.0);
+                for &(t, b, _) in v.iter().filter(|x| x.0 >= 3000.0) {
+                    assert!(
+                        (0.95 * L0..=1.05 * L0).contains(&b),
+                        "srtt {srtt} start {b0} L: B = {b} at {t} ms"
+                    );
+                }
+                if b0 < 1.0 {
+                    // starting below the line no queue builds beyond a probe's
+                    let qmax = v.iter().map(|x| x.2).fold(0.0, f64::max);
+                    assert!(qmax < 10.0, "srtt {srtt}: queue {qmax} ms");
+                }
+            }
+            // the line halves at 4 s: B follows (the queue that builds meanwhile is the cap's to cut; see the design note)
+            let v = closed_loop(srtt, 1.0, Some(4000.0), 10.0);
+            for &(t, b, _) in v.iter().filter(|x| x.0 >= 7000.0) {
+                assert!(
+                    (0.475 * L0..=0.525 * L0).contains(&b),
+                    "srtt {srtt} after the drop: B = {b} at {t} ms"
+                );
+            }
+        }
     }
 
     #[test]
