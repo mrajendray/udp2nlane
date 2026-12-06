@@ -1491,6 +1491,8 @@ struct Session {
     cap_drain_us: AtomicU64, // capfix2: total planned drain-probe time (us)
     cap_drains_budget_skip: AtomicU64, // capfix2 (bit 2097152): drains held back by the 5 % time budget
     cap_lossonly: AtomicBool, // 0.1.2-obs A1: the cap is in loss-only mode (delay cuts and floor probes off), copied from the cap loop
+    cap_lossonly_entries: AtomicU64, // capfix2: loss-only entries (a spell between two scrapes shows here, not in the gauge)
+    cap_lossonly_us: AtomicU64,      // capfix2: time spent in loss-only mode (us)
     fb: std::sync::OnceLock<Arc<Fb>>, // A2: a client session's transport fallback state (none on a server)
     late_skip: [AtomicU64; 5], // frames that arrived after their gap was skipped, by delay since the skip: < 100 ms, < 250 ms, < 500 ms, >= 500 ms, not found in the recent ranges
     skip_applied: AtomicU64, // sequence numbers skipped at once because the sender announced them as given up
@@ -1595,6 +1597,8 @@ impl Session {
             cap_drain_us: AtomicU64::new(0),
             cap_drains_budget_skip: AtomicU64::new(0),
             cap_lossonly: AtomicBool::new(false),
+            cap_lossonly_entries: AtomicU64::new(0),
+            cap_lossonly_us: AtomicU64::new(0),
             fb: std::sync::OnceLock::new(),
             cap_shared: AtomicU64::new(0),
             cap_restores: AtomicU64::new(0),
@@ -1911,6 +1915,7 @@ impl Session {
         let mut last_inef_t = Instant::now() - Duration::from_secs(60);
         let mut inef_times: std::collections::VecDeque<Instant> = std::collections::VecDeque::new(); // c3: ineffective cuts of the last 30 s
         let mut moved_until = Instant::now() - Duration::from_secs(60); // c3' (lab bit 1048576): until then the probe may run every 2 s (a candidate moved > 3 ms)
+        let mut lo_tick = Instant::now(); // capfix2: the previous tick, for the loss-only time counter
         let mut drain_log: VecDeque<(Instant, Duration)> = VecDeque::new(); // capfix2: (start, planned length) of the drains of the last 30 s
         let mut probe_quiet_until = Instant::now() - Duration::from_secs(60); // c3': no cut-effect judging during a drain probe and one srtt after its end
         let mut inef: u32 = 0; // 0.0.56: consecutive ineffective cuts
@@ -2329,6 +2334,7 @@ impl Session {
                             };
                             if inef >= 2 && xmask & 4096 == 0 && lossy {
                                 lossonly_until = now + Duration::from_secs(30);
+                                self.cap_lossonly_entries.fetch_add(1, Relaxed);
                                 lossonly_q0 = qsum_ms;
                                 lossonly_qmin = qsum_ms;
                                 lossonly_grow = 0;
@@ -2536,6 +2542,10 @@ impl Session {
                 l.cap_at_floor.store(cap[i] <= 1.01 * floor_eff, Relaxed); // A1 (metrics only)
             }
             self.cap_lossonly.store(now < lossonly_until, Relaxed); // A1 (metrics only)
+            if now < lossonly_until {
+                self.cap_lossonly_us.fetch_add(now.duration_since(lo_tick).as_micros() as u64, Relaxed);
+            }
+            lo_tick = now;
             if self.cfg.cap_rule == 4 {
                 // drain probe (BBR's min_rtt idea scaled to our window): a standing queue that outlives the 60 s slots must not become the floor. While some lane has had its queue estimate above the threshold for 3 windows, at most every 10 s the bucket is paced at half the delivered rate for 2 x queue + 2 x srtt (half rate drains a queue of q in 2 q); the minimum ack rtt of the last srtt of the probe is the candidate: near the floor = the queue was ours (the cuts go on), well above = the path rtt moved and the candidate becomes the floor
                 match probe {

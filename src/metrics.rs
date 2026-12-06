@@ -227,6 +227,8 @@ pub fn render(ss: &[Labeled], relay: Option<&Relay>) -> String {
         ("udp2nlane_lane_cap_grows_total", "UDP lane cap increases", |s| s.cap_grows.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_shared_cuts_total", "cap rule 4 session cuts because every lane showed the queue", |s| s.cap_shared.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_drains_total", "cap rule 4 drain probes run", |s| s.cap_drains.load(Relaxed) as f64),
+        ("udp2nlane_cap_loss_only_entries_total", "times the lane cap entered loss-only mode", |s| s.cap_lossonly_entries.load(Relaxed) as f64),
+        ("udp2nlane_cap_loss_only_seconds_total", "time the lane cap spent in loss-only mode", |s| s.cap_lossonly_us.load(Relaxed) as f64 / 1e6),
         ("udp2nlane_lane_cap_drain_seconds_total", "cap rule 4: total planned drain-probe time (the bucket at half rate)", |s| s.cap_drain_us.load(Relaxed) as f64 / 1e6),
         ("udp2nlane_lane_cap_drains_budget_skipped_total", "cap rule 4: drain probes held back by the drain-time budget (lab bit 2097152)", |s| s.cap_drains_budget_skip.load(Relaxed) as f64),
         ("udp2nlane_lane_cap_restores_total", "cap rule 4 effect checks that gave the pre-cut caps back (the cut did not lower the delay)", |s| s.cap_restores.load(Relaxed) as f64),
