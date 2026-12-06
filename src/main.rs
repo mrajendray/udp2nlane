@@ -370,6 +370,8 @@ struct Cfg {
     behind_proxy: bool, // -behind-proxy 1: the lane socket ends at a reverse proxy, so the path-steering socket options and rules are off
     cap_rule: u8, // -cap-rule 0|1|2|3|4 (default 4 = the jitter-robust delay signal with a drifting floor, see lane_cap_loop; 3 = the delay branch anchors the cap on the lane's delivery rate: cap = min(cap, 0.95 x best of the last 8 windows) when delay > floor + 5 ms, 2 windows of hold, growth only below floor + 3 ms): 1 = the cap cuts on loss only with a delay rise (> 2 % and delay > floor + 5 ms over two 1 MB judgements) or on loss > 10 % (policer), and climbs back to the pre-cut level at x1.1 per window after ANY cut (memory 60 s); 2 = the same signal, the fast climb only after a loss cut (a delay cut means the queue was real: no fast climb); 0 = the 0.0.50 rule (> 2 % twice)
     lanes_udp: usize, // -lanes-udp K: with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP (default: all lanes UDP while the session is on UDP)
+    codel_interval_auto: bool, // -codel-interval-auto 0|1 (default 0, test knob, 0.1.3 D13b): with UDP lanes and -rtt-auto, the intake CoDel interval is max(2 x largest lane RTT, 20 ms) instead of max(100 ms, 5 x RTT)
+    cap_qfloor_ms: f64, // -cap-qfloor-ms MS (default 5, test knob): the floor of cap rule 4's delay threshold, max(MS, 2 x jitter)
     lane_cap: bool, // -lane-cap 0|1 (default 1): per-lane send-rate caps for UDP lanes (needs -rate-total, no -rate-auto): see UDP2NLANE-STEP4-DESIGN.md section 2
     gather_us: u64, // -lane-gather-us N (default 1000, 0 = off): a UDP lane writer waits for more frames when traffic is flowing, so low-rate directions still batch: min(N us, 7 datagrams at the lane's current rate, never more than 8 datagrams)
     lane_gro: bool, // -lane-gro 0|1 (default 1): UDP_GRO on the UDP lane sockets (falls back by itself when the kernel refuses)
@@ -467,6 +469,8 @@ const FLAGS: &[(&str, &str, &str)] = &[
     ("lane-slid-repair", "0|1", "attribution switch: judge a datagram that slid out of the ack window lost (0 frees it unjudged)"),
     ("lane-probe-run", "N", "the most stored datagrams a probe judges lost together once the silence has lasted one more evidence interval (2 = the pre-tail-repair probe)"),
     ("lane-reorder-adapt", "0|1", "experimental: raise the loss thresholds while a lane's judged losses prove spurious"),
+    ("cap-qfloor-ms", "MS", "test knob: floor of cap rule 4's delay threshold max(MS, 2 x jitter)"),
+    ("codel-interval-auto", "0|1", "test knob: with UDP lanes the intake CoDel interval is max(2 x lane RTT, 20 ms) (needs -rtt-auto)"),
     ("cap-rule", "0-4", "UDP lane cap rule (4 = jitter-robust delay signal with a drifting floor)"),
     ("lanes-udp", "K", "with UDP and TCP addresses both given, lanes 0..K-1 use UDP and the others TCP"),
     ("lane-cap", "0|1", "per-lane send-rate caps for UDP lanes (needs -rate-total)"),
@@ -560,6 +564,8 @@ fn default_of(c: &Cfg, name: &str) -> String {
         "lane-slid-repair" => b(c.lane_slid_repair),
         "lane-probe-run" => c.lane_probe_run.to_string(),
         "lane-reorder-adapt" => b(c.lane_reorder_adapt),
+        "cap-qfloor-ms" => c.cap_qfloor_ms.to_string(),
+        "codel-interval-auto" => b(c.codel_interval_auto),
         "cap-rule" => c.cap_rule.to_string(),
         "lanes-udp" => {
             if c.lanes_udp == usize::MAX {
@@ -698,6 +704,8 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
         cap_rule: 4,
         lanes_udp: usize::MAX,
         lane_cap: true,
+        codel_interval_auto: false,
+        cap_qfloor_ms: 5.0,
         gather_us: 1000,
         lane_gro: true,
         lane_reorder_adapt: false,
@@ -802,6 +810,8 @@ fn try_parse(args: &[String]) -> Result<Cfg, String> {
                 }
             }
             "lane-reorder-adapt" => c.lane_reorder_adapt = flag_bool(&k, &v)?,
+            "cap-qfloor-ms" => c.cap_qfloor_ms = num(&k, &v)?,
+            "codel-interval-auto" => c.codel_interval_auto = flag_bool(&k, &v)?,
             "cap-rule" => c.cap_rule = num(&k, &v)?,
             "lanes-udp" => c.lanes_udp = num(&k, &v)?,
             "lane-cap" => c.lane_cap = flag_bool(&k, &v)?,
@@ -2055,7 +2065,7 @@ impl Session {
                     let mut js: Vec<f64> = w[i].jit.to_vec();
                     js.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     jitter4 = js[10];
-                    thr4 = 5.0f64.max(2.0 * jitter4);
+                    thr4 = self.cfg.cap_qfloor_ms.max(2.0 * jitter4);
                     let qi = w[i].qi;
                     let q3_ago = w[i].qh[(qi + 1) % 4]; // oldest of the 4 stored (3 windows before the one being added)
                     w[i].qh[qi] = delay;
@@ -2865,7 +2875,14 @@ impl Session {
             }
             let now = clk.ns().max(arr); // a reading shared by a run can predate a stamp the reader made since: never a negative sojourn
             if self.cfg.rtt_auto {
-                cd.interval = (100_000_000i64).max(5 * 1000 * self.max_rtt_us.load(Relaxed) as i64);
+                let rtt_ns = 1000 * self.max_rtt_us.load(Relaxed) as i64;
+                cd.interval = if self.cfg.codel_interval_auto
+                    && !(self.cfg.connect_udp.is_empty() && self.cfg.listen_udp.is_empty())
+                {
+                    (2 * rtt_ns).max(20_000_000) // D13b: answer a burst within about one round trip
+                } else {
+                    (100_000_000i64).max(5 * rtt_ns)
+                };
             }
             let sojourn = now - arr;
             self.iq_sojourn_max.note(sojourn as u64); // A3: the only per-packet addition of 0.1.2-obs (one Relaxed fetch_max)
@@ -6674,6 +6691,11 @@ mod tests {
                 && c(&["-udp-gso", "on"]).udp_gso
         );
         assert!(c(&["-lane-cap", "1"]).lane_cap && !c(&["-lane-cap", "0"]).lane_cap);
+        assert!(
+            !c(&[]).codel_interval_auto && c(&["-codel-interval-auto", "1"]).codel_interval_auto
+        );
+        assert_eq!(c(&[]).cap_qfloor_ms, 5.0);
+        assert_eq!(c(&["-cap-qfloor-ms", "2.5"]).cap_qfloor_ms, 2.5);
         assert!(c(&["-lane-gro", "1"]).lane_gro && !c(&["-lane-gro", "0"]).lane_gro);
         assert!(
             c(&["-behind-proxy", "1"]).behind_proxy && !c(&["-behind-proxy", "0"]).behind_proxy

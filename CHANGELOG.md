@@ -9,6 +9,14 @@ match, the wire format changed.
 The project started as **udp2ntcp** (one UDP flow over N TCP lanes): a Go prototype, then the Rust port `udp2ntcp-rs`
 (0.0.1-0.0.8), then `udp2ntcp` (0.0.9-0.0.25), renamed **udp2nlane** at 0.0.26 when lanes stopped being TCP-only.
 
+## 0.1.2-qtarget (lab build, 2026-12-06)
+0.1.2-obs plus two test knobs for the latency budget of 0.1.3 (both default to today's behaviour; no wire change):
+- `-codel-interval-auto 1`: with UDP lanes and `-rtt-auto` (default on), the intake CoDel interval is max(2 x the largest lane
+  RTT, 20 ms) instead of max(100 ms, 5 x RTT), so CoDel answers a burst (as each 20 % cap cut pushes into the intake) within
+  about one round trip instead of five.
+- `-cap-qfloor-ms MS` (default 5): the floor of cap rule 4's delay threshold, max(MS, 2 x jitter): the standing line queue the
+  cap tolerates before a delay cut.
+
 ## 0.1.2-obs (prerelease, 2026-12-06)
 Observability for 0.1.3, plus two startup changes. No wire change: a 0.1.2-obs end talks to a 0.1.2 end.
 - **Cap (A1):** per lane, `udp2nlane_lane_cap_lane_cuts_total{kind=delay|loss|shared}`, `_lane_restores_total`,
